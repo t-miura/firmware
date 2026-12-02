@@ -1943,6 +1943,7 @@ void AdminModule::saveChanges(int saveWhat, bool shouldReboot)
 void AdminModule::handleStoreDeviceUIConfig(const meshtastic_DeviceUIConfig &uicfg)
 {
 #if HAS_SCREEN
+    uiconfig = uicfg;
     nodeDB->saveProto("/prefs/uiconfig.proto", meshtastic_DeviceUIConfig_size, &meshtastic_DeviceUIConfig_msg, &uicfg);
 #endif
 }
