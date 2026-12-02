@@ -27,6 +27,8 @@ void earlyInitVariant()
     delay(10);
     io.digitalWrite(EXPANDS_GPS_RST, HIGH);
     delay(150);
+    io.pinMode(EXPANDS_KB_RST, OUTPUT);
+    io.digitalWrite(EXPANDS_KB_RST, HIGH);
     io.pinMode(EXPANDS_KB_EN, OUTPUT);
     io.digitalWrite(EXPANDS_KB_EN, HIGH);
     io.pinMode(EXPANDS_SD_EN, OUTPUT);
@@ -34,4 +36,20 @@ void earlyInitVariant()
     io.pinMode(EXPANDS_GPIO_EN, OUTPUT);
     io.digitalWrite(EXPANDS_GPIO_EN, HIGH);
     io.pinMode(EXPANDS_SD_PULLEN, INPUT);
+}
+
+void resetPagerGpsReceiver()
+{
+    io.digitalWrite(EXPANDS_GPS_RST, LOW);
+    delay(10);
+    io.digitalWrite(EXPANDS_GPS_RST, HIGH);
+    delay(150);
+}
+
+void powerCyclePagerGpsReceiver()
+{
+    io.digitalWrite(EXPANDS_GPS_EN, LOW);
+    delay(250);
+    io.digitalWrite(EXPANDS_GPS_EN, HIGH);
+    delay(500);
 }

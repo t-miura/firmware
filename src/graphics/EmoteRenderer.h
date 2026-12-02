@@ -65,12 +65,13 @@ inline std::string truncateToWidth(OLEDDisplay *display, const std::string &line
 }
 
 void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const char *line, int fontHeight, const Emote *emoteSet = emotes,
-                          int emoteCount = numEmotes, int emoteSpacing = 1, bool fauxBold = true);
+                          int emoteCount = numEmotes, int emoteSpacing = 1, bool fauxBold = true, int cachedTallestHeight = -1);
 inline void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, int fontHeight,
                                  const Emote *emoteSet = emotes, int emoteCount = numEmotes, int emoteSpacing = 1,
-                                 bool fauxBold = true)
+                                 bool fauxBold = true, int cachedTallestHeight = -1)
 {
-    drawStringWithEmotes(display, x, y, line.c_str(), fontHeight, emoteSet, emoteCount, emoteSpacing, fauxBold);
+    drawStringWithEmotes(display, x, y, line.c_str(), fontHeight, emoteSet, emoteCount, emoteSpacing, fauxBold,
+                         cachedTallestHeight);
 }
 
 } // namespace EmoteRenderer

@@ -31,6 +31,9 @@
 #include "detect/ScanI2C.h"
 #include "error.h"
 #include "gps/RTC.h"
+#if defined(HAS_QZSS_DCR)
+#include "gps/QzssDcr.h"
+#endif
 
 #ifdef SENSECAP_INDICATOR // on the indicator run the additional serial port for the RP2040
 #include "IndicatorSerial.h"
@@ -282,7 +285,14 @@ std::pair<uint8_t, TwoWire *> nodeTelemetrySensorsMap[_meshtastic_TelemetrySenso
 
 Router *router = NULL; // Users of router don't care what sort of subclass implements that API
 
+#if defined(T_LORA_PAGER) && defined(HAS_TFT)
+static char pager_firmware_version[64];
+#endif
+#if defined(HAS_QZSS_DCR)
+const char *firmware_version = (xstr(APP_VERSION)[0] ? xstr(APP_VERSION) " + L1S" : "unset + L1S");
+#else
 const char *firmware_version = optstr(APP_VERSION_SHORT);
+#endif
 
 const char *getDeviceName()
 {
@@ -371,6 +381,10 @@ void printInfo()
 #ifndef PIO_UNIT_TESTING
 void setup()
 {
+#if defined(T_LORA_PAGER) && defined(HAS_TFT)
+    snprintf(pager_firmware_version, sizeof(pager_firmware_version), "%s + MUI L1S", optstr(APP_VERSION));
+    firmware_version = pager_firmware_version;
+#endif
 
     // initialize power HAL layer as early as possible
     powerHAL_init();
@@ -1165,6 +1179,14 @@ void setup()
 #elif !MESHTASTIC_EXCLUDE_I2C
     if (screen_found.port != ScanI2C::I2CPort::NO_I2C && screen)
         screen->setup();
+#endif
+
+#if defined(HAS_QZSS_DCR)
+#if HAS_SCREEN
+    if (!screen)
+        messageStore.loadFromFlash();
+#endif
+    QzssDcr::begin();
 #endif
 
 #if defined(SENSECAP_INDICATOR)

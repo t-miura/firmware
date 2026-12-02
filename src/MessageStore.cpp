@@ -8,6 +8,9 @@
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "gps/RTC.h"
+#if defined(HAS_QZSS_DCR)
+#include "gps/QzssDcr.h"
+#endif
 #include "memory/MemAudit.h"
 #include <cstring> // memcpy
 
@@ -237,6 +240,10 @@ const StoredMessage *MessageStore::tryAddFromPacket(const meshtastic_MeshPacket 
 
     sm.type = isDM ? MessageType::DM_TO_US : MessageType::BROADCAST;
     sm.ackStatus = (packet.from == 0) ? AckStatus::NONE : AckStatus::ACKED;
+#if defined(HAS_QZSS_DCR)
+    sm.receivedViaLoRa =
+        packet.transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA && QzssDcr::isMeshText(packet);
+#endif
 
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
     sm.xeddsaSigned = packet.xeddsa_signed;
@@ -262,7 +269,7 @@ struct __attribute__((packed)) StoredMessageRecord {
     uint8_t isBootRelative;
     uint8_t ackStatus;           // static_cast<uint8_t>(AckStatus)
     uint8_t type;                // static_cast<uint8_t>(MessageType)
-    uint8_t xeddsaSigned;        // 1 if packet carried a verified XEdDSA signature
+    uint8_t flags;               // Bit 0: verified signature. Bit 1: received via LoRa.
     uint16_t textLength;         // message length
     char text[MAX_MESSAGE_SIZE]; // store actual text here
 };
@@ -278,7 +285,7 @@ static inline void writeMessageRecord(SafeFile &f, const StoredMessage &m)
     rec.isBootRelative = m.isBootRelative;
     rec.ackStatus = static_cast<uint8_t>(m.ackStatus);
     rec.type = static_cast<uint8_t>(m.type);
-    rec.xeddsaSigned = m.xeddsaSigned ? 1 : 0;
+    rec.flags = (m.xeddsaSigned ? 1 : 0) | (m.receivedViaLoRa ? 2 : 0);
     rec.textLength = m.textLength;
 
     // Copy the actual text into the record from RAM pool
@@ -303,7 +310,8 @@ static inline bool readMessageRecord(File &f, StoredMessage &m)
     m.isBootRelative = rec.isBootRelative;
     m.ackStatus = static_cast<AckStatus>(rec.ackStatus);
     m.type = static_cast<MessageType>(rec.type);
-    m.xeddsaSigned = rec.xeddsaSigned != 0;
+    m.xeddsaSigned = (rec.flags & 1) != 0;
+    m.receivedViaLoRa = (rec.flags & 2) != 0;
     m.textLength = rec.textLength;
 
     // 💡 Re-store text into pool and update offset

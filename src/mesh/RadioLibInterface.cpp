@@ -842,7 +842,7 @@ bool RadioLibInterface::removePendingTXPacket(NodeNum from, PacketId id, uint32_
 meshtastic_MeshPacket *RadioLibInterface::handleTransmitInterrupt()
 {
     // Null if we forced the device into standby, which already completed the send.
-    meshtastic_MeshPacket *sent = detachSentPacket();
+    meshtastic_MeshPacket *sent = detachSentPacket(true);
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // But our transmitter is definitely off now
     return sent;
 }
@@ -855,7 +855,7 @@ void RadioLibInterface::completeSending()
     }
 }
 
-meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
+meshtastic_MeshPacket *RadioLibInterface::detachSentPacket(bool transmitted)
 {
     // Cleared first: printPacket() in finishSentPacket() can take a long time.
     auto p = sendingPacket;
@@ -865,8 +865,11 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
 #endif
     // Keep this behind `if (p)`: completeSending() also runs on every setStandby(), where a hook
     // undoing its own pre-TX switch would recurse back through reconfigure().
-    if (p)
+    if (p) {
+        if (transmitted)
+            RadioTxHooks::onTransmit(p, true);
         RadioTxHooks::packetReleased(this, p);
+    }
     return p;
 }
 
@@ -1588,6 +1591,7 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
         } else {
             // Must be done AFTER, starting transmit, because startTransmit clears (possibly stale) interrupt pending register
             // bits
+            RadioTxHooks::onTransmit(txp, false);
             enableInterrupt(isrTxLevel0);
             // unset-sentinel-ok: busyTx/sendingPacket is the armed flag, so 0 is a legal stamp
             lastTxStart = Time::getMillis();

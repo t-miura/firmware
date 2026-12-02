@@ -14,6 +14,9 @@
 #include "TypeConversions.h"
 #include "UptimeClock.h"
 #include "gps/GPSLog.h"
+#if defined(HAS_QZSS_DCR)
+#include "gps/QzssDcr.h"
+#endif
 #include "gps/RTC.h"
 #include "graphics/draw/MessageRenderer.h"
 #include "main.h"
@@ -121,6 +124,13 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
         LOG_DEBUG("Skip phone echo of our own packet 0x%08x", mp->id);
         return 0;
     }
+
+#if defined(HAS_QZSS_DCR)
+    if (QzssDcr::isMeshText(*mp)) {
+        QzssDcr::handleMeshText(*mp);
+        return 0;
+    }
+#endif
 
     printPacket("Forwarding to phone", mp);
     if (auto *toPhone = packetPool.allocCopy(*mp)) {

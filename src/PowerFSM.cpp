@@ -218,6 +218,9 @@ static void lsIdle()
                 pressed = pressed || !digitalRead(KB_INT);
 #endif
 #endif
+#ifdef ROTARY_PRESS
+                pressed = pressed || !digitalRead(ROTARY_PRESS);
+#endif
                 if (pressed) {
                     powerFSM.trigger(EVENT_PRESS);
                 }

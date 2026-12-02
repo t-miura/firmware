@@ -40,7 +40,42 @@ namespace MessageRenderer
 
 static std::vector<std::string> cachedLines;
 static std::vector<int> cachedHeights;
+
+struct MessageBlock {
+    size_t start;
+    size_t end;
+    bool mine;
+};
+
+static std::vector<bool> cachedIsMine;
+static std::vector<bool> cachedIsHeader;
+static std::vector<AckStatus> cachedAckForLine;
+static std::vector<MessageBlock> cachedMessageBlocks;
+static std::vector<int> cachedLineTop;
+
+struct MessageView {
+    StoredMessage message;
+    char timeLabel[16];
+};
+
+static std::vector<MessageView> filteredMessages;
+
+struct WrappedLinesCacheEntry {
+    uint64_t textHash;
+    int width;
+    const OLEDDisplay *display;
+    const Emote *emoteSet;
+    int emoteCount;
+    std::vector<std::string> lines;
+    std::vector<graphics::EmoteRenderer::LineMetrics> metrics;
+};
+
+static std::vector<WrappedLinesCacheEntry> wrappedLinesCache;
+static std::vector<graphics::EmoteRenderer::LineMetrics> renderedLineMetrics;
 static bool manualScrolling = false;
+static ThreadMode currentMode = ThreadMode::ALL;
+static int currentChannel = -1;
+static uint32_t currentPeer = 0;
 
 // Scroll state (file scope so we can reset on new message)
 float scrollY = 0.0f;
@@ -51,6 +86,86 @@ bool waitingToReset = false;
 bool scrollStarted = false;
 static bool didReset = false;
 static constexpr int MESSAGE_BLOCK_GAP = 6;
+static constexpr size_t MAX_WRAPPED_LINES_PER_MSG = 20U;
+
+static void formatMessageTime(const StoredMessage &message, uint32_t nowSecs, uint32_t bootNow, char *timeBuf)
+{
+    uint32_t seconds = 0;
+    bool invalidTime = true;
+
+    if (message.timestamp > 0 && nowSecs > 0) {
+        if (nowSecs >= message.timestamp) {
+            seconds = nowSecs - message.timestamp;
+            invalidTime = (seconds > 315360000);
+        } else {
+            uint32_t ahead = message.timestamp - nowSecs;
+            if (ahead <= 600) {
+                seconds = 0;
+                invalidTime = false;
+            }
+        }
+    } else if (message.timestamp > 0 && nowSecs == 0) {
+        if (message.isBootRelative && message.timestamp <= bootNow) {
+            seconds = bootNow - message.timestamp;
+            invalidTime = false;
+        }
+    }
+
+    if (invalidTime) {
+        snprintf(timeBuf, 16, "???");
+    } else if (seconds < 60) {
+        snprintf(timeBuf, 16, "%us", seconds);
+    } else if (seconds < 3600) {
+        snprintf(timeBuf, 16, "%um", seconds / 60);
+    } else if (seconds < 86400) {
+        snprintf(timeBuf, 16, "%uh", seconds / 3600);
+    } else {
+        snprintf(timeBuf, 16, "%ud", seconds / 86400);
+    }
+}
+
+static uint64_t hashMessageText(const char *text)
+{
+    uint64_t hash = 14695981039346656037ULL;
+    if (text) {
+        for (const auto *byte = reinterpret_cast<const uint8_t *>(text); *byte; ++byte) {
+            hash ^= *byte;
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
+static const WrappedLinesCacheEntry &getWrappedLines(OLEDDisplay *display, const char *text, int width)
+{
+    const uint64_t textHash = hashMessageText(text);
+    auto entry = std::find_if(wrappedLinesCache.begin(), wrappedLinesCache.end(), [&](const WrappedLinesCacheEntry &cached) {
+        return cached.textHash == textHash && cached.width == width && cached.display == display && cached.emoteSet == emotes &&
+               cached.emoteCount == numEmotes;
+    });
+
+    if (entry != wrappedLinesCache.end()) {
+        if (entry + 1 != wrappedLinesCache.end()) {
+            WrappedLinesCacheEntry recentlyUsed = std::move(*entry);
+            wrappedLinesCache.erase(entry);
+            wrappedLinesCache.push_back(std::move(recentlyUsed));
+        }
+        return wrappedLinesCache.back();
+    }
+
+    constexpr size_t CACHE_LIMIT = MAX_MESSAGES_SAVED > 0 ? MAX_MESSAGES_SAVED : 1;
+    if (wrappedLinesCache.size() >= CACHE_LIMIT)
+        wrappedLinesCache.erase(wrappedLinesCache.begin());
+
+    std::vector<std::string> lines = generateLines(display, "", text, width, MAX_WRAPPED_LINES_PER_MSG);
+    std::vector<graphics::EmoteRenderer::LineMetrics> metrics;
+    metrics.reserve(lines.size());
+    for (const std::string &line : lines)
+        metrics.push_back(graphics::EmoteRenderer::analyzeLine(display, line, FONT_HEIGHT_SMALL, emotes, numEmotes));
+
+    wrappedLinesCache.push_back({textHash, width, display, emotes, numEmotes, std::move(lines), std::move(metrics)});
+    return wrappedLinesCache.back();
+}
 
 void scrollUp()
 {
@@ -84,9 +199,11 @@ void scrollDown()
         scrollY = maxScroll;
 }
 
-void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount)
+void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount,
+                          int cachedTallestHeight)
 {
-    graphics::EmoteRenderer::drawStringWithEmotes(display, x, y, line, FONT_HEIGHT_SMALL, emotes, emoteCount);
+    graphics::EmoteRenderer::drawStringWithEmotes(display, x, y, line, FONT_HEIGHT_SMALL, emotes, emoteCount, 1, true,
+                                                  cachedTallestHeight);
 }
 
 // Reset scroll state when new messages arrive
@@ -151,15 +268,18 @@ void clearMessageCache()
 {
     std::vector<std::string>().swap(cachedLines);
     std::vector<int>().swap(cachedHeights);
+    std::vector<bool>().swap(cachedIsMine);
+    std::vector<bool>().swap(cachedIsHeader);
+    std::vector<AckStatus>().swap(cachedAckForLine);
+    std::vector<MessageBlock>().swap(cachedMessageBlocks);
+    std::vector<int>().swap(cachedLineTop);
+    std::vector<MessageView>().swap(filteredMessages);
+    std::vector<WrappedLinesCacheEntry>().swap(wrappedLinesCache);
+    std::vector<graphics::EmoteRenderer::LineMetrics>().swap(renderedLineMetrics);
 
     // Reset scroll so we rebuild cleanly next time we enter the screen
     resetScrollState();
 }
-
-// Current thread state
-static ThreadMode currentMode = ThreadMode::ALL;
-static int currentChannel = -1;
-static uint32_t currentPeer = 0;
 
 // Registry of seen threads for manual toggle
 static std::vector<int> seenChannels;
@@ -259,17 +379,6 @@ static void drawRelayMark(OLEDDisplay *display, int x, int y, int size = 8)
     display->drawLine(centerX - 1, centerY - 4, centerX + 1, centerY - 4);
 }
 
-static inline int getRenderedLineWidth(OLEDDisplay *display, const std::string &line, const Emote *emotes, int emoteCount)
-{
-    return graphics::EmoteRenderer::analyzeLine(display, line, 0, emotes, emoteCount).width;
-}
-
-struct MessageBlock {
-    size_t start;
-    size_t end;
-    bool mine;
-};
-
 #if GRAPHICS_TFT_COLORING_ENABLED
 static void setDarkModeBubbleRoleColors(uint32_t themeId, bool mine)
 {
@@ -340,13 +449,13 @@ static void registerRoundedBubbleFillRegion(int x, int y, int w, int h, int radi
 }
 #endif
 
-static int getDrawnLinePixelBottom(int lineTopY, const std::string &line, bool isHeaderLine)
+static int getDrawnLinePixelBottom(int lineTopY, bool isHeaderLine, const graphics::EmoteRenderer::LineMetrics &metrics)
 {
     if (isHeaderLine) {
         return lineTopY + (FONT_HEIGHT_SMALL - 1);
     }
 
-    const int tallest = graphics::EmoteRenderer::analyzeLine(nullptr, line, FONT_HEIGHT_SMALL, emotes, numEmotes).tallestHeight;
+    const int tallest = metrics.tallestHeight;
 
     const int lineHeight = std::max(FONT_HEIGHT_SMALL, tallest);
     const int iconTop = lineTopY + (lineHeight - tallest) / 2;
@@ -354,11 +463,14 @@ static int getDrawnLinePixelBottom(int lineTopY, const std::string &line, bool i
     return iconTop + tallest - 1;
 }
 
-static std::vector<MessageBlock> buildMessageBlocks(const std::vector<bool> &isHeaderVec, const std::vector<bool> &isMineVec)
+static void buildMessageBlocks(const std::vector<bool> &isHeaderVec, const std::vector<bool> &isMineVec,
+                               std::vector<MessageBlock> &blocks)
 {
-    std::vector<MessageBlock> blocks;
+    blocks.clear();
     if (isHeaderVec.empty())
-        return blocks;
+        return;
+
+    blocks.reserve(isHeaderVec.size());
 
     size_t start = 0;
     bool mine = isMineVec[0];
@@ -381,8 +493,48 @@ static std::vector<MessageBlock> buildMessageBlocks(const std::vector<bool> &isH
     last.end = isHeaderVec.size() - 1;
     last.mine = mine;
     blocks.push_back(last);
+}
 
-    return blocks;
+static void calculateLineHeightsFromMetrics(const std::vector<graphics::EmoteRenderer::LineMetrics> &lineMetrics,
+                                            const std::vector<bool> &isHeaderVec, std::vector<int> &rowHeights)
+{
+    constexpr int HEADER_UNDERLINE_GAP = 0;
+    constexpr int HEADER_UNDERLINE_PIX = 1;
+    constexpr int BODY_LINE_LEADING = -4;
+    constexpr int EMOTE_PADDING_ABOVE = 4;
+    constexpr int EMOTE_PADDING_BELOW = 3;
+
+    rowHeights.clear();
+    rowHeights.reserve(lineMetrics.size());
+
+    for (size_t idx = 0; idx < lineMetrics.size(); ++idx) {
+        const int baseHeight = FONT_HEIGHT_SMALL;
+        int lineHeight = baseHeight;
+
+        const int tallestEmote = lineMetrics[idx].tallestHeight;
+        const bool hasEmote = lineMetrics[idx].hasEmote;
+        const bool nextHasEmote = (idx + 1 < lineMetrics.size()) && lineMetrics[idx + 1].hasEmote;
+
+        if (isHeaderVec[idx]) {
+            lineHeight = baseHeight + HEADER_UNDERLINE_PIX + HEADER_UNDERLINE_GAP;
+        } else {
+            int desiredBody = baseHeight + BODY_LINE_LEADING;
+
+            if (hasEmote) {
+                int overshoot = std::max(0, tallestEmote - baseHeight);
+                lineHeight = desiredBody + overshoot + EMOTE_PADDING_BELOW;
+            } else {
+                lineHeight = desiredBody;
+                if (nextHasEmote)
+                    lineHeight += EMOTE_PADDING_ABOVE;
+            }
+
+            if (idx + 1 < lineMetrics.size() && isHeaderVec[idx + 1])
+                lineHeight += MESSAGE_BLOCK_GAP;
+        }
+
+        rowHeights.push_back(lineHeight);
+    }
 }
 
 static void drawMessageScrollbar(OLEDDisplay *display, int visibleHeight, int totalHeight, int scrollOffset, int startY)
@@ -415,7 +567,9 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     hasUnreadMessage = false;
 
     // Filter messages based on thread mode
-    std::deque<StoredMessage> filtered;
+    filteredMessages.clear();
+    if (filteredMessages.capacity() < static_cast<size_t>(MAX_MESSAGES_SAVED))
+        filteredMessages.reserve(MAX_MESSAGES_SAVED);
     for (const auto &m : messageStore.getLiveMessages()) {
         if (!messageStore.isMessageVisible(m))
             continue;
@@ -433,8 +587,17 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                 include = true;
             break;
         }
-        if (include)
-            filtered.push_back(m);
+        if (include) {
+            MessageView view{};
+            view.message = m;
+            filteredMessages.push_back(view);
+        }
+    }
+
+    const uint32_t nowSecs = filteredMessages.empty() ? 0 : getValidTime(RTCQuality::RTCQualityDevice, true);
+    const uint32_t bootNow = (nowSecs == 0 && !filteredMessages.empty()) ? Time::getUptimeSecs() : 0;
+    for (MessageView &view : filteredMessages) {
+        formatMessageTime(view.message, nowSecs, bootNow, view.timeLabel);
     }
 
     display->clear();
@@ -494,7 +657,7 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     }
     }
 
-    if (filtered.empty()) {
+    if (filteredMessages.empty()) {
         // If current conversation is empty go back to ALL view
         if (currentMode != ThreadMode::ALL) {
             setThreadMode(ThreadMode::ALL);
@@ -513,10 +676,21 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     }
 
     // Build lines for filtered messages (newest first)
-    std::vector<std::string> allLines;
-    std::vector<bool> isMine;   // track alignment
-    std::vector<bool> isHeader; // track header lines
-    std::vector<AckStatus> ackForLine;
+    size_t lineCount = 0;
+    auto appendLine = [&](const char *value) -> std::string & {
+        if (lineCount >= cachedLines.size())
+            cachedLines.emplace_back();
+        std::string &line = cachedLines[lineCount++];
+        line.assign(value ? value : "");
+        return line;
+    };
+    std::vector<bool> &isMine = cachedIsMine;
+    std::vector<bool> &isHeader = cachedIsHeader;
+    std::vector<AckStatus> &ackForLine = cachedAckForLine;
+    isMine.clear();
+    isHeader.clear();
+    ackForLine.clear();
+    renderedLineMetrics.clear();
     // Hard limit on total cached lines to prevent unbounded growth from a single long message.
     // Reserve to the actual cache cap up front, because a single message can expand to many more
     // wrapped display lines than a small per-message estimate would predict. For a display
@@ -524,13 +698,19 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     // appending once we reach MAX_CACHED_LINES to prevent a single message from blowing out the
     // heap.
     constexpr size_t MAX_CACHED_LINES = 100U; // ~5-6KB for std::string overhead on 32-bit (if each ~50-60 bytes avg)
-    allLines.reserve(MAX_CACHED_LINES);
+    cachedLines.reserve(MAX_CACHED_LINES);
     isMine.reserve(MAX_CACHED_LINES);
     isHeader.reserve(MAX_CACHED_LINES);
     ackForLine.reserve(MAX_CACHED_LINES);
+    renderedLineMetrics.reserve(MAX_CACHED_LINES);
+    const int headerSuffixWidth = graphics::UIRenderer::measureStringWithEmotes(display, compactPanel ? "*@" : "  *@...");
 
-    for (auto it = filtered.rbegin(); it != filtered.rend(); ++it) {
-        const auto &m = *it;
+    for (auto it = filteredMessages.rbegin(); it != filteredMessages.rend(); ++it) {
+        if (lineCount >= MAX_CACHED_LINES)
+            break;
+
+        const MessageView &view = *it;
+        const auto &m = view.message;
 
         // Channel / destination labeling
         char chanType[32] = "";
@@ -563,45 +743,7 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
             }
         }
 
-        // Calculate how long ago
-        uint32_t nowSecs = getValidTime(RTCQuality::RTCQualityDevice, true);
-        uint32_t seconds = 0;
-        bool invalidTime = true;
-
-        if (m.timestamp > 0 && nowSecs > 0) {
-            if (nowSecs >= m.timestamp) {
-                seconds = nowSecs - m.timestamp;
-                invalidTime = (seconds > 315360000); // >10 years
-            } else {
-                uint32_t ahead = m.timestamp - nowSecs;
-                if (ahead <= 600) { // allow small skew
-                    seconds = 0;
-                    invalidTime = false;
-                }
-            }
-        } else if (m.timestamp > 0 && nowSecs == 0) {
-            // RTC not valid: only trust boot-relative if same boot
-            uint32_t bootNow = Time::getUptimeSecs();
-            if (m.isBootRelative && m.timestamp <= bootNow) {
-                seconds = bootNow - m.timestamp;
-                invalidTime = false;
-            } else {
-                invalidTime = true; // old persisted boot-relative, ignore until healed
-            }
-        }
-
-        char timeBuf[16];
-        if (invalidTime) {
-            snprintf(timeBuf, sizeof(timeBuf), "???");
-        } else if (seconds < 60) {
-            snprintf(timeBuf, sizeof(timeBuf), "%us", seconds);
-        } else if (seconds < 3600) {
-            snprintf(timeBuf, sizeof(timeBuf), "%um", seconds / 60);
-        } else if (seconds < 86400) {
-            snprintf(timeBuf, sizeof(timeBuf), "%uh", seconds / 3600);
-        } else {
-            snprintf(timeBuf, sizeof(timeBuf), "%ud", seconds / 86400);
-        }
+        const char *timeBuf = view.timeLabel;
 
         // Build header line for this message
         meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(m.sender);
@@ -640,7 +782,7 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
         int availWidth =
             compactPanel ? textWidth : textWidth - display->getStringWidth(timeBuf) - display->getStringWidth(chanType);
         // Compact panels hard-cut (no "...") so drop its width reservation too.
-        availWidth -= graphics::UIRenderer::measureStringWithEmotes(display, compactPanel ? "*@" : "  *@...");
+        availWidth -= headerSuffixWidth;
         if (availWidth < 0)
             availWidth = 0;
         char truncatedSender[64];
@@ -659,7 +801,9 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
 
         if (compactPanel) {
             // Time and sender don't fit on one line at this width - time first, name below.
-            allLines.push_back(timeBuf);
+            const std::string &timeLine = appendLine(timeBuf);
+            renderedLineMetrics.push_back(
+                graphics::EmoteRenderer::analyzeLine(display, timeLine, FONT_HEIGHT_SMALL, emotes, numEmotes));
             isMine.push_back(mine);
             isHeader.push_back(true);
             ackForLine.push_back(AckStatus::NONE); // ack mark shown on the name line instead
@@ -677,8 +821,10 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                 snprintf(nameLine, sizeof(nameLine), chanType[0] ? "%s%s@%s" : "%s%s", signPrefix, truncatedSender, chanType);
             }
 
-            if (nameLine[0]) {
-                allLines.push_back(nameLine);
+            if (nameLine[0] && lineCount < MAX_CACHED_LINES) {
+                const std::string &nameLineText = appendLine(nameLine);
+                renderedLineMetrics.push_back(
+                    graphics::EmoteRenderer::analyzeLine(display, nameLineText, FONT_HEIGHT_SMALL, emotes, numEmotes));
                 isMine.push_back(mine);
                 isHeader.push_back(true);
                 ackForLine.push_back(m.ackStatus);
@@ -704,7 +850,9 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                          truncatedSender, chanType);
             }
 
-            allLines.push_back(headerStr);
+            const std::string &headerLine = appendLine(headerStr);
+            renderedLineMetrics.push_back(
+                graphics::EmoteRenderer::analyzeLine(display, headerLine, FONT_HEIGHT_SMALL, emotes, numEmotes));
             isMine.push_back(mine);
             isHeader.push_back(true);
             ackForLine.push_back(m.ackStatus);
@@ -712,15 +860,15 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
 
         const char *msgText = MessageStore::getText(m);
 
-        std::vector<std::string> wrapped = generateLines(display, "", msgText, textWidth);
+        const WrappedLinesCacheEntry &wrapped = getWrappedLines(display, msgText, textWidth);
         // Per-message wrap-line limit: even if wrapping produces many lines, cap them to prevent
         // a single long message from consuming most or all of the cache.
-        constexpr size_t MAX_WRAPPED_LINES_PER_MSG = 20U;
         size_t wrappedCount = 0;
-        for (auto &ln : wrapped) {
-            if (allLines.size() >= MAX_CACHED_LINES || wrappedCount >= MAX_WRAPPED_LINES_PER_MSG)
+        for (size_t lineIndex = 0; lineIndex < wrapped.lines.size(); ++lineIndex) {
+            if (lineCount >= MAX_CACHED_LINES || wrappedCount >= MAX_WRAPPED_LINES_PER_MSG)
                 break; // Cache limit or per-message limit reached; stop adding lines from this message
-            allLines.emplace_back(std::move(ln));
+            appendLine(wrapped.lines[lineIndex].c_str());
+            renderedLineMetrics.push_back(wrapped.metrics[lineIndex]);
             isMine.push_back(mine);
             isHeader.push_back(false);
             ackForLine.push_back(AckStatus::NONE);
@@ -729,8 +877,8 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     }
 
     // Cache lines and heights
-    cachedLines.swap(allLines);
-    cachedHeights = calculateLineHeights(cachedLines, emotes, isHeader);
+    cachedLines.resize(lineCount);
+    calculateLineHeightsFromMetrics(renderedLineMetrics, isHeader, cachedHeights);
     if (compactPanel) {
         for (size_t i = 0; i < cachedHeights.size(); ++i) {
             if (isHeader[i]) {
@@ -739,7 +887,8 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
         }
     }
 
-    std::vector<MessageBlock> blocks = buildMessageBlocks(isHeader, isMine);
+    buildMessageBlocks(isHeader, isMine, cachedMessageBlocks);
+    const std::vector<MessageBlock> &blocks = cachedMessageBlocks;
 
     // Scrolling logic (unchanged)
     int totalHeight = 0;
@@ -798,7 +947,7 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     const bool useDarkModeBubbleFill = showBubbles && (!isThemeFullFrameInvert() || themeId == ThemeID::Blue);
 #endif
 
-    std::vector<int> lineTop;
+    std::vector<int> &lineTop = cachedLineTop;
     lineTop.resize(cachedLines.size());
     {
         int acc = 0;
@@ -824,15 +973,14 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                 topY = visualTop - BUBBLE_PAD_TOP_HEADER;
             } else {
                 // Body start
-                const bool thisLineHasEmote =
-                    graphics::EmoteRenderer::analyzeLine(nullptr, cachedLines[b.start].c_str(), 0, emotes, numEmotes).hasEmote;
+                const bool thisLineHasEmote = renderedLineMetrics[b.start].hasEmote;
                 if (thisLineHasEmote) {
                     constexpr int EMOTE_PADDING_ABOVE = 4;
                     visualTop -= EMOTE_PADDING_ABOVE;
                 }
                 topY = visualTop - BUBBLE_PAD_Y;
             }
-            int visualBottom = getDrawnLinePixelBottom(lineTop[b.end], cachedLines[b.end], isHeader[b.end]);
+            int visualBottom = getDrawnLinePixelBottom(lineTop[b.end], isHeader[b.end], renderedLineMetrics[b.end]);
             int bottomY = visualBottom + BUBBLE_PAD_Y;
 
             // On high-res screens, keep a 1px gap under the header
@@ -863,14 +1011,9 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
             int maxLineW = 0;
 
             for (size_t i = b.start; i <= b.end; ++i) {
-                int w = 0;
-                if (isHeader[i]) {
-                    w = graphics::UIRenderer::measureStringWithEmotes(display, cachedLines[i].c_str());
-                    if (b.mine)
-                        w += 12; // room for ACK/NACK/relay mark
-                } else {
-                    w = getRenderedLineWidth(display, cachedLines[i], emotes, numEmotes);
-                }
+                int w = renderedLineMetrics[i].width;
+                if (isHeader[i] && b.mine)
+                    w += 12; // room for ACK/NACK/relay mark
                 if (w > maxLineW)
                     maxLineW = w;
             }
@@ -953,7 +1096,7 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
         if (lineY > -cachedHeights[i] && lineY < scrollBottom) {
             if (isHeader[i]) {
 
-                int w = graphics::UIRenderer::measureStringWithEmotes(display, cachedLines[i].c_str());
+                int w = renderedLineMetrics[i].width;
                 int headerX;
                 if (isMine[i]) {
                     // push header left to avoid overlap with scrollbar
@@ -963,8 +1106,8 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                 } else {
                     headerX = contentLeft + textIndent;
                 }
-                graphics::UIRenderer::drawStringWithEmotes(display, headerX, lineY, cachedLines[i].c_str(), FONT_HEIGHT_SMALL, 1,
-                                                           true);
+                graphics::EmoteRenderer::drawStringWithEmotes(display, headerX, lineY, cachedLines[i].c_str(), FONT_HEIGHT_SMALL,
+                                                              emotes, numEmotes, 1, true, renderedLineMetrics[i].tallestHeight);
 
                 if (!compactPanel) {
                     // Draw underline just under header text
@@ -1003,14 +1146,16 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
                 // Render message line
                 if (isMine[i]) {
                     // Calculate actual rendered width including emotes
-                    int renderedWidth = getRenderedLineWidth(display, cachedLines[i], emotes, numEmotes);
+                    int renderedWidth = renderedLineMetrics[i].width;
                     int rightX = textRight - renderedWidth;
                     if (rightX < LEFT_MARGIN)
                         rightX = LEFT_MARGIN;
 
-                    drawStringWithEmotes(display, rightX, lineY, cachedLines[i], emotes, numEmotes);
+                    drawStringWithEmotes(display, rightX, lineY, cachedLines[i], emotes, numEmotes,
+                                         renderedLineMetrics[i].tallestHeight);
                 } else {
-                    drawStringWithEmotes(display, contentLeft + textIndent, lineY, cachedLines[i], emotes, numEmotes);
+                    drawStringWithEmotes(display, contentLeft + textIndent, lineY, cachedLines[i], emotes, numEmotes,
+                                         renderedLineMetrics[i].tallestHeight);
                 }
             }
         }
@@ -1026,85 +1171,117 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
     graphics::drawCommonFooter(display, x, y);
 }
 
-std::vector<std::string> generateLines(OLEDDisplay *display, const char *headerStr, const char *messageBuf, int textWidth)
+std::vector<std::string> generateLines(OLEDDisplay *display, const char *headerStr, const char *messageBuf, int textWidth,
+                                       size_t maxLines)
 {
     std::vector<std::string> lines;
+    if (headerStr && headerStr[0] != '\0')
+        lines.emplace_back(headerStr);
+    if (maxLines && lines.size() >= maxLines)
+        return lines;
 
-    // Only push headerStr if it's not empty (prevents extra blank line after headers)
-    if (headerStr && headerStr[0] != '\0') {
-        lines.push_back(std::string(headerStr));
-    }
-
-    // Trailing spaces at a break are invisible but still measured, which would shift right-aligned lines
-    auto pushLine = [&lines](std::string &line) {
-        while (!line.empty() && line.back() == ' ')
-            line.pop_back();
-        if (!line.empty())
-            lines.push_back(line);
-        line.clear();
+    auto pushLine = [&lines](std::string &value) {
+        while (!value.empty() && value.back() == ' ')
+            value.pop_back();
+        if (!value.empty())
+            lines.push_back(value);
+        value.clear();
     };
 
     const size_t len = strlen(messageBuf);
-    std::string line, word;
+    std::string line, word, measured;
+    int lineWidth = 0;
+    int wordWidth = 0;
+    bool lineIsAscii = true;
+    bool wordIsAscii = true;
+    const int spaceWidth = graphics::UIRenderer::measureStringWithEmotes(display, " ");
+
     size_t pos = 0;
     while (pos < len) {
-        // Advance one whole unit (emote or UTF-8 char) so a break never lands inside one
         size_t unitLen = 0;
-        if ((unsigned char)messageBuf[pos] == 0xE2 && (unsigned char)messageBuf[pos + 1] == 0x80 &&
-            (unsigned char)messageBuf[pos + 2] == 0x99) {
-            word += '\''; // U+2019 right single quote -> plain apostrophe
+        char ch = messageBuf[pos];
+        bool asciiUnit = false;
+        if ((uint8_t)messageBuf[pos] == 0xE2 && (uint8_t)messageBuf[pos + 1] == 0x80 && (uint8_t)messageBuf[pos + 2] == 0x99) {
+            ch = '\'';
+            word += ch;
             pos += 3;
             unitLen = 1;
+            asciiUnit = true;
         } else {
-            const char ch = messageBuf[pos];
             if (ch == '\n') {
                 line += word;
                 pushLine(line);
                 word.clear();
+                lineWidth = wordWidth = 0;
+                lineIsAscii = wordIsAscii = true;
+                if (maxLines && lines.size() >= maxLines)
+                    return lines;
                 ++pos;
                 continue;
             }
             if (ch == ' ') {
-                line += word + ' ';
+                line += word;
+                line += ' ';
+                lineIsAscii = lineIsAscii && wordIsAscii;
+                lineWidth = lineIsAscii ? lineWidth + wordWidth + spaceWidth
+                                        : graphics::UIRenderer::measureStringWithEmotes(display, line.c_str());
                 word.clear();
+                wordWidth = 0;
+                wordIsAscii = true;
                 ++pos;
                 continue;
             }
-            if (!graphics::EmoteRenderer::findEmoteAt(messageBuf, len, pos, unitLen))
-                unitLen = std::min(graphics::EmoteRenderer::utf8CharLen((uint8_t)ch), len - pos);
+            const bool emote = graphics::EmoteRenderer::findEmoteAt(messageBuf, len, pos, unitLen);
+            if (!emote)
+                unitLen = std::max<size_t>(1, std::min(graphics::EmoteRenderer::utf8CharLen((uint8_t)ch), len - pos));
             word.append(messageBuf + pos, unitLen);
             pos += unitLen;
+            asciiUnit = !emote && unitLen == 1 && (uint8_t)ch >= 0x20 && (uint8_t)ch <= 0x7E;
         }
 
-        if (graphics::UIRenderer::measureStringWithEmotes(display, line + word) <= textWidth)
+        if (asciiUnit && wordIsAscii) {
+            const char charText[] = {ch, '\0'};
+            wordWidth += graphics::UIRenderer::measureStringWithEmotes(display, charText);
+        } else {
+            wordIsAscii = false;
+        }
+
+        int combinedWidth;
+        if (lineIsAscii && wordIsAscii) {
+            combinedWidth = lineWidth + wordWidth;
+        } else {
+            measured.assign(line);
+            measured.append(word);
+            combinedWidth = graphics::UIRenderer::measureStringWithEmotes(display, measured.c_str());
+        }
+        if (combinedWidth <= textWidth)
             continue;
-        // Overflow: move the word to a fresh line
-        if (!line.empty())
+
+        if (!line.empty()) {
             pushLine(line);
-        // Word too long for a line by itself: break it before the unit that overflowed
-        if (word.size() > unitLen && graphics::UIRenderer::measureStringWithEmotes(display, word) > textWidth) {
-            lines.push_back(word.substr(0, word.size() - unitLen));
-            word.erase(0, word.size() - unitLen);
+            lineWidth = 0;
+            lineIsAscii = true;
+            if (maxLines && lines.size() >= maxLines)
+                return lines;
+        }
+        if (word.size() > unitLen && graphics::UIRenderer::measureStringWithEmotes(display, word.c_str()) > textWidth) {
+            const size_t split = word.size() - unitLen;
+            lines.push_back(word.substr(0, split));
+            if (maxLines && lines.size() >= maxLines)
+                return lines;
+            word.erase(0, split);
+            wordWidth = wordIsAscii ? graphics::UIRenderer::measureStringWithEmotes(display, word.c_str()) : 0;
         }
     }
 
     line += word;
     pushLine(line);
-
     return lines;
 }
+
 std::vector<int> calculateLineHeights(const std::vector<std::string> &lines, const Emote *emotes,
                                       const std::vector<bool> &isHeaderVec)
 {
-    // Tunables for layout control
-    constexpr int HEADER_UNDERLINE_GAP = 0; // space between underline and first body line
-    constexpr int HEADER_UNDERLINE_PIX = 1; // underline thickness (1px row drawn)
-    constexpr int BODY_LINE_LEADING = -4;   // default vertical leading for normal body lines
-    constexpr int EMOTE_PADDING_ABOVE = 4;  // space above emote line (added to line above)
-    constexpr int EMOTE_PADDING_BELOW = 3;  // space below emote line (added to emote line)
-
-    std::vector<int> rowHeights;
-    rowHeights.reserve(lines.size());
     std::vector<graphics::EmoteRenderer::LineMetrics> lineMetrics;
     lineMetrics.reserve(lines.size());
 
@@ -1112,44 +1289,8 @@ std::vector<int> calculateLineHeights(const std::vector<std::string> &lines, con
         lineMetrics.push_back(graphics::EmoteRenderer::analyzeLine(nullptr, line, FONT_HEIGHT_SMALL, emotes, numEmotes));
     }
 
-    for (size_t idx = 0; idx < lines.size(); ++idx) {
-        const int baseHeight = FONT_HEIGHT_SMALL;
-        int lineHeight = baseHeight;
-
-        const int tallestEmote = lineMetrics[idx].tallestHeight;
-        const bool hasEmote = lineMetrics[idx].hasEmote;
-        const bool nextHasEmote = (idx + 1 < lines.size()) && lineMetrics[idx + 1].hasEmote;
-
-        if (isHeaderVec[idx]) {
-            // Header line spacing
-            lineHeight = baseHeight + HEADER_UNDERLINE_PIX + HEADER_UNDERLINE_GAP;
-        } else {
-            // Base spacing for normal lines
-            int desiredBody = baseHeight + BODY_LINE_LEADING;
-
-            if (hasEmote) {
-                // Emote line: add overshoot + bottom padding
-                int overshoot = std::max(0, tallestEmote - baseHeight);
-                lineHeight = desiredBody + overshoot + EMOTE_PADDING_BELOW;
-            } else {
-                // Regular line: no emote → standard spacing
-                lineHeight = desiredBody;
-
-                // If next line has an emote → add top padding *here*
-                if (nextHasEmote) {
-                    lineHeight += EMOTE_PADDING_ABOVE;
-                }
-            }
-
-            // Add block gap if next is a header
-            if (idx + 1 < lines.size() && isHeaderVec[idx + 1]) {
-                lineHeight += MESSAGE_BLOCK_GAP;
-            }
-        }
-
-        rowHeights.push_back(lineHeight);
-    }
-
+    std::vector<int> rowHeights;
+    calculateLineHeightsFromMetrics(lineMetrics, isHeaderVec, rowHeights);
     return rowHeights;
 }
 

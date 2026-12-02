@@ -5,6 +5,7 @@
 #include "OLEDDisplayUi.h"
 #include "graphics/emotes.h"
 #include "mesh/generated/meshtastic/mesh.pb.h" // for meshtastic_MeshPacket
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,13 +37,15 @@ const std::vector<uint32_t> &getSeenPeers();
 void clearThreadRegistries();
 
 // Text and emote rendering
-void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount);
+void drawStringWithEmotes(OLEDDisplay *display, int x, int y, const std::string &line, const Emote *emotes, int emoteCount,
+                          int cachedTallestHeight = -1);
 
 /// Draws the text message frame for displaying received messages
 void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y);
 
 // Function to generate lines with word wrapping
-std::vector<std::string> generateLines(OLEDDisplay *display, const char *headerStr, const char *messageBuf, int textWidth);
+std::vector<std::string> generateLines(OLEDDisplay *display, const char *headerStr, const char *messageBuf, int textWidth,
+                                       std::size_t maxLines = 0);
 
 // Function to calculate heights for each line
 std::vector<int> calculateLineHeights(const std::vector<std::string> &lines, const Emote *emotes,

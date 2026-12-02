@@ -404,6 +404,9 @@ class NodeDB
      * A known signer's identity is only learned when xeddsaSigned; defaults false so callers fail closed. */
     bool updateUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex = 0, bool xeddsaSigned = false);
 
+    /// Update a locally generated identity without applying the radio signature policy.
+    bool updateLocalUser(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex = 0);
+
     /*
      * Sets a node either favorite or unfavorite. Returns true if the node ends
      * up in the requested state; false if the node is unknown or favouriting
@@ -723,6 +726,7 @@ class NodeDB
 #endif
 
   private:
+    bool updateUserImpl(uint32_t nodeId, meshtastic_User &p, uint8_t channelIndex, bool xeddsaSigned, bool local);
     mutable concurrency::Lock satelliteMutex;
     bool duplicateWarned = false;
     static constexpr uint32_t REFUSED_IDENTITY_NOTICE_INTERVAL_MS = 60 * 60 * 1000UL;

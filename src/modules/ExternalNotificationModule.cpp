@@ -20,6 +20,7 @@
 #include "NodeDB.h"
 #include "Router.h"
 #include "SPILock.h"
+#include "UptimeClock.h"
 #include "buzz/buzz.h"
 #include "configuration.h"
 #include "gps/RTC.h"
@@ -27,6 +28,8 @@
 #include "mesh/Throttle.h"
 #include "mesh/generated/meshtastic/rtttl.pb.h"
 #include <Arduino.h>
+#include <algorithm>
+#include <vector>
 
 #if HAS_LIBNOTIFY
 #include "meshUtils.h"
@@ -67,6 +70,7 @@ bool ascending = true;
 #define EXT_NOTIFICATION_MODULE_OUTPUT_MS 1000
 
 #define EXT_NOTIFICATION_FAST_THREAD_MS 25
+#define EXT_NOTIFICATION_I2S_THREAD_MS 5
 
 #define ASCII_BELL 0x07
 
@@ -80,6 +84,48 @@ ExternalNotificationModule *externalNotificationModule;
 bool externalCurrentState[3] = {};
 
 uint32_t externalTurnedOn[3] = {};
+
+namespace
+{
+constexpr uint32_t duplicateMessageWindowSecs = 60 * 60;
+
+struct RecentMessageAlert {
+    uint64_t fingerprint;
+    uint32_t receivedAt;
+};
+
+std::vector<RecentMessageAlert> recentMessageAlerts;
+
+bool isRecentDuplicateMessage(const meshtastic_MeshPacket &mp)
+{
+    const uint32_t now = Time::getUptimeSecs();
+    recentMessageAlerts.erase(std::remove_if(recentMessageAlerts.begin(), recentMessageAlerts.end(),
+                                             [now](const auto &entry) {
+                                                 return static_cast<uint32_t>(now - entry.receivedAt) >
+                                                        duplicateMessageWindowSecs;
+                                             }),
+                              recentMessageAlerts.end());
+
+    uint64_t fingerprint = 14695981039346656037ULL;
+    const auto addByte = [&fingerprint](uint8_t byte) { fingerprint = (fingerprint ^ byte) * 1099511628211ULL; };
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        addByte(static_cast<uint8_t>(mp.from >> shift));
+    addByte(mp.channel);
+    const uint16_t size = mp.decoded.payload.size;
+    addByte(static_cast<uint8_t>(size));
+    addByte(static_cast<uint8_t>(size >> 8));
+    for (uint16_t i = 0; i < size; ++i)
+        addByte(mp.decoded.payload.bytes[i]);
+
+    const auto duplicate = std::find_if(recentMessageAlerts.begin(), recentMessageAlerts.end(),
+                                        [fingerprint](const auto &entry) { return entry.fingerprint == fingerprint; });
+    if (duplicate != recentMessageAlerts.end())
+        return true;
+
+    recentMessageAlerts.push_back({fingerprint, now});
+    return false;
+}
+} // namespace
 
 int32_t ExternalNotificationModule::runOnce()
 {
@@ -95,7 +141,8 @@ int32_t ExternalNotificationModule::runOnce()
         bool isRtttlPlaying = rtttl::isPlaying();
 #ifdef HAS_I2S
         // audioThread->isPlaying() also handles actually playing the RTTTL, needs to be called in loop
-        isRtttlPlaying = isRtttlPlaying || audioThread->isPlaying();
+        const bool isI2sPlaying = audioThread->isPlaying();
+        isRtttlPlaying = isRtttlPlaying || isI2sPlaying;
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52)
         isRtttlPlaying = isRtttlPlaying || nrf52RtttlPlayer.isPlaying();
@@ -162,13 +209,13 @@ int32_t ExternalNotificationModule::runOnce()
         // Play RTTTL over i2s audio interface if enabled as buzzer
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
         if (moduleConfig.external_notification.use_i2s_as_buzzer) {
-            if (audioThread->isPlaying()) {
+            if (isI2sPlaying) {
                 // Continue playing
             } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
                 audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
             }
-            // we need fast updates to play the RTTTL
-            delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+            // Keep the producer ahead of the 8 x 128-sample I2S DMA queue.
+            delay = EXT_NOTIFICATION_I2S_THREAD_MS;
         }
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
@@ -431,6 +478,9 @@ ExternalNotificationModule::ExternalNotificationModule()
 
 ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
+    if (!isFromUs(&mp) && isRecentDuplicateMessage(mp))
+        return ProcessMessage::CONTINUE;
+
     // Trigger external notification if enabled and not muted; isSilenced is from temporary mute toggles
     if (moduleConfig.external_notification.enabled && !isSilenced) {
         if (!isFromUs(&mp)) {

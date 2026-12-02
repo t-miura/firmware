@@ -53,6 +53,12 @@ void RadioTxHooks::postTransmit(RadioInterface *iface, const meshtastic_MeshPack
         h->postTransmit(iface, p);
 }
 
+void RadioTxHooks::onTransmit(const meshtastic_MeshPacket *p, bool completed)
+{
+    for (RadioTxHook *h = RadioTxHook::hookList; h; h = h->nextHook)
+        h->onTransmit(p, completed);
+}
+
 void RadioTxHooks::packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p)
 {
     for (RadioTxHook *h = RadioTxHook::hookList; h; h = h->nextHook)

@@ -41,6 +41,8 @@ class RadioTxHook
     /// The driver completed transmitting p.
     virtual void postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p) {}
 
+    virtual void onTransmit(const meshtastic_MeshPacket *p, bool completed) {}
+
     /// The driver is done with p - sent, cancelled or dropped. Release anything held for it.
     virtual void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p) {}
 };
@@ -54,5 +56,6 @@ class RadioTxHooks
     static uint32_t getDeferDelayMs(uint32_t now);
     static bool holdsRadio(const meshtastic_MeshPacket *p);
     static void postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p);
+    static void onTransmit(const meshtastic_MeshPacket *p, bool completed);
     static void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p);
 };

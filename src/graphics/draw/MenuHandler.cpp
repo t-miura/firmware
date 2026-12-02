@@ -5,6 +5,9 @@
 #include "DisplayFormatters.h"
 #include "GPS.h"
 #include "MenuHandler.h"
+#if defined(HAS_QZSS_DCR)
+#include "gps/QzssDcr.h"
+#endif
 #if HAS_HOST_POWEROFF
 #include "platform/portduino/LinuxPower.h"
 #endif
@@ -66,7 +69,8 @@ template <typename X> struct Identity {
     using type = X;
 };
 
-// One banner is live at a time, so the options table and handler for it live in per-T statics.
+// One banner is live at a time, so the options table and handler for it live in
+// per-T statics.
 template <typename T> struct StaticBannerState {
     static const MenuOption<T> *options;
     static void (*onSelection)(const MenuOption<T> &, int);
@@ -139,9 +143,9 @@ const StoredMessage *getNewestMessageForActiveThread()
     return nullptr;
 }
 
-// Freetext compose is offered whenever the device can enter text at all: a physical
-// keyboard, an on-screen keyboard driven by rotary/trackball/joystick, or a touchscreen
-// virtual keyboard.
+// Freetext compose is offered whenever the device can enter text at all: a
+// physical keyboard, an on-screen keyboard driven by rotary/trackball/joystick,
+// or a touchscreen virtual keyboard.
 bool freetextAvailable()
 {
 #if defined(USE_VIRTUAL_KEYBOARD)
@@ -191,8 +195,8 @@ void menuHandler::loraMenu()
         "FEM LNA",
 #endif
     };
-    // NOTE: "FEM LNA" must stay last; it is the only entry that can be hidden at runtime by
-    // trimming optionsCount, which only works for a trailing option.
+    // NOTE: "FEM LNA" must stay last; it is the only entry that can be hidden at
+    // runtime by trimming optionsCount, which only works for a trailing option.
     enum optionsNumbers {
         Back = 0,
         DeviceRolePicker = 1,
@@ -241,11 +245,14 @@ void menuHandler::OnboardMessage()
     enum optionsNumbers { OK, got };
     BannerOverlayOptions bannerOptions;
 #if HAS_TFT
-    bannerOptions.message = "Welcome to Meshtastic!\nSwipe to navigate and\nlong press to select\nor open a menu.";
+    bannerOptions.message = "Welcome to Meshtastic!\nSwipe to navigate and\nlong "
+                            "press to select\nor open a menu.";
 #elif defined(BUTTON_PIN)
-    bannerOptions.message = "Welcome to Meshtastic!\nClick to navigate and\nlong press to select\nor open a menu.";
+    bannerOptions.message = "Welcome to Meshtastic!\nClick to navigate and\nlong "
+                            "press to select\nor open a menu.";
 #else
-    bannerOptions.message = "Welcome to Meshtastic!\nUse the Select button\nto open menus\nand make selections.";
+    bannerOptions.message = "Welcome to Meshtastic!\nUse the Select button\nto "
+                            "open menus\nand make selections.";
 #endif
     bannerOptions.optionsArrayPtr = optionsArray;
     bannerOptions.optionsCount = 2;
@@ -256,9 +263,10 @@ void menuHandler::OnboardMessage()
     screen->showOverlayBanner(bannerOptions);
 }
 
-// Out-of-box US setup starts on LongTurbo rather than the region table's LongFast. Menu-only: the
-// US entry in `regions[]` keeps LongFast, so no other route onto US changes. Anything that already
-// states a preset - a pinned userpref, or a preset moved off the install default - outranks it.
+// Out-of-box US setup starts on LongTurbo rather than the region table's
+// LongFast. Menu-only: the US entry in `regions[]` keeps LongFast, so no other
+// route onto US changes. Anything that already states a preset - a pinned
+// userpref, or a preset moved off the install default - outranks it.
 meshtastic_Config_LoRaConfig_ModemPreset menuHandler::presetForRegionSelection(const meshtastic_Config_LoRaConfig &lora,
                                                                                meshtastic_Config_LoRaConfig_RegionCode selected)
 {
@@ -286,10 +294,11 @@ static void applyLoraRegion(meshtastic_Config_LoRaConfig_RegionCode region, bool
     config.lora.region = region;
     config.lora.channel_num = 0; // Reset to default channel
 
-    // Reconcile the preset with the explicitly chosen region: a preset locked to another
-    // region would leave config.lora invalid until applyModemConfig() repairs it with
-    // error/critical-error side effects - or, for the swappable EU trio, the clamp would
-    // flip the region right back. The user picked the region, so the preset follows it.
+    // Reconcile the preset with the explicitly chosen region: a preset locked to
+    // another region would leave config.lora invalid until applyModemConfig()
+    // repairs it with error/critical-error side effects - or, for the swappable
+    // EU trio, the clamp would flip the region right back. The user picked the
+    // region, so the preset follows it.
     const RegionInfo *newRegion = getRegion(region);
     if (config.lora.use_preset && !newRegion->supportsPreset(config.lora.modem_preset)) {
         LOG_INFO("Preset %s unavailable in %s, use default %s",
@@ -308,7 +317,8 @@ static void applyLoraRegion(meshtastic_Config_LoRaConfig_RegionCode region, bool
     }
     auto changes = SEGMENT_CONFIG;
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)
-    // Minting the key moves our node num with it, and nothing reboots on this path to repair it later.
+    // Minting the key moves our node num with it, and nothing reboots on this
+    // path to repair it later.
     if (nodeDB->ensurePkiIdentity()) {
         changes |= SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE;
     }
@@ -337,7 +347,8 @@ void menuHandler::LoraRegionPicker(uint32_t duration)
 {
 #ifdef HAS_HAM_2M_ONLY
     // Hardware is restricted to the amateur 2m band - offer only the 2m regions
-    // so the user cannot pick a sub-GHz region the RF path cannot emit or receive.
+    // so the user cannot pick a sub-GHz region the RF path cannot emit or
+    // receive.
     static const LoraRegionOption regionOptions[] = {
         {"Back", OptionsAction::Back},
         {"ITU1_2M (144-146)", OptionsAction::Select, meshtastic_Config_LoRaConfig_RegionCode_ITU1_2M},
@@ -408,7 +419,8 @@ void menuHandler::LoraRegionPicker(uint32_t duration)
             bool hamMode = selectedRegionInfo->code == selectedRegion && selectedRegionInfo->profile &&
                            selectedRegionInfo->profile->licensedOnly;
 
-            // Validate radio compatibility for a prospective Ham region before confirmation.
+            // Validate radio compatibility for a prospective Ham region before
+            // confirmation.
             auto candidateLora = config.lora;
             candidateLora.region = selectedRegion;
             char regionErr[160] = {};
@@ -423,7 +435,8 @@ void menuHandler::LoraRegionPicker(uint32_t duration)
                 menuQueue = HamModeConfirm;
                 screen->runNow();
             } else if (owner.is_licensed) {
-                LOG_INFO("Licensed user chose non-ham region; prompt to revert licensed mode");
+                LOG_INFO("Licensed user chose non-ham region; prompt to revert "
+                         "licensed mode");
                 pendingRegion = selectedRegion;
                 menuQueue = LicensedToNormalConfirm;
                 screen->runNow();
@@ -569,7 +582,8 @@ static constexpr int MAX_PRESET_OPTIONS = 16;
 
 static BannerOverlayOptions buildRegionPresetBanner()
 {
-    // Static storage reused each call - safe because the banner is shown immediately after.
+    // Static storage reused each call - safe because the banner is shown
+    // immediately after.
     static const char *optionsArray[MAX_PRESET_OPTIONS];
     static int optionsEnumArray[MAX_PRESET_OPTIONS];
     static char presetLabelBuf[MAX_PRESET_OPTIONS][12]; // scratch space for name copies
@@ -634,7 +648,8 @@ void menuHandler::txEnabledMenu()
     bannerOptions.optionsCount = 3;
     bannerOptions.InitialSelected = config.lora.tx_enabled ? Enabled : Disabled;
     bannerOptions.bannerCallback = [](int selected) -> void {
-        // -1 is the timeout/dismiss case; treat it like Back so we never write config.
+        // -1 is the timeout/dismiss case; treat it like Back so we never write
+        // config.
         if (selected <= Back) {
             menuHandler::menuQueue = menuHandler::LoraMenu;
             screen->runNow();
@@ -682,7 +697,8 @@ void menuHandler::showConfirmationBanner(const char *message, std::function<void
     confirmBanner.optionsArrayPtr = confirmOptions;
     confirmBanner.optionsCount = 2;
     confirmBanner.bannerCallback = [](int confirmSelected) -> void {
-        // Take it out first: the handler may open another confirmation and reassign pendingConfirm.
+        // Take it out first: the handler may open another confirmation and reassign
+        // pendingConfirm.
         std::function<void()> fn = std::move(pendingConfirm);
         pendingConfirm = nullptr;
         if (confirmSelected == 1 && fn) {
@@ -1525,6 +1541,9 @@ void menuHandler::positionBaseMenu()
         GPSSmartPosition,
         GPSUpdateInterval,
         GPSPositionBroadcast,
+#if defined(HAS_QZSS_DCR)
+        QzssDcrToggle
+#endif
     };
 
     static const PositionMenuOption baseOptions[] = {
@@ -1534,6 +1553,9 @@ void menuHandler::positionBaseMenu()
         {"Smart Position", OptionsAction::Select, static_cast<int>(PositionAction::GPSSmartPosition)},
         {"Update Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSUpdateInterval)},
         {"Broadcast Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSPositionBroadcast)},
+#if defined(HAS_QZSS_DCR)
+        {"QZSS", OptionsAction::Select, static_cast<int>(PositionAction::QzssDcrToggle)},
+#endif
         {"Compass", OptionsAction::Select, static_cast<int>(PositionAction::CompassMenu)},
     };
 
@@ -1544,6 +1566,9 @@ void menuHandler::positionBaseMenu()
         {"Smart Position", OptionsAction::Select, static_cast<int>(PositionAction::GPSSmartPosition)},
         {"Update Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSUpdateInterval)},
         {"Broadcast Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSPositionBroadcast)},
+#if defined(HAS_QZSS_DCR)
+        {"QZSS", OptionsAction::Select, static_cast<int>(PositionAction::QzssDcrToggle)},
+#endif
         {"Compass", OptionsAction::Select, static_cast<int>(PositionAction::CompassMenu)},
         {"Compass Calibrate", OptionsAction::Select, static_cast<int>(PositionAction::CompassCalibrate)},
     };
@@ -1578,6 +1603,12 @@ void menuHandler::positionBaseMenu()
             menuQueue = CompassPointNorthMenu;
             screen->runNow();
             break;
+#if defined(HAS_QZSS_DCR)
+        case PositionAction::QzssDcrToggle:
+            menuQueue = QzssDcrToggleMenu;
+            screen->runNow();
+            break;
+#endif
         case PositionAction::CompassCalibrate:
 #if !MESHTASTIC_EXCLUDE_ACCELEROMETER
             if (accelerometerThread) {
@@ -1800,9 +1831,11 @@ void menuHandler::NodePicker()
     }
     screen->showNodePicker(NODE_PICKER_TITLE, 30000, [](uint32_t nodenum) -> void {
         LOG_INFO("Nodenum: %u", nodenum);
-        // Store the selection so the Manage Node menu knows which node to operate on
+        // Store the selection so the Manage Node menu knows which node to
+        // operate on
         menuHandler::pickedNodeNum = nodenum;
-        // Keep UI favorite context in sync (used elsewhere for some node-based actions)
+        // Keep UI favorite context in sync (used elsewhere for some node-based
+        // actions)
         graphics::UIRenderer::currentFavoriteNodeNum = nodenum;
         menuQueue = ManageNodeMenu;
         screen->runNow();
@@ -1883,7 +1916,8 @@ void menuHandler::manageNodeMenu()
                 nodeDB->set_favorite(false, menuHandler::pickedNodeNum);
             } else {
                 LOG_INFO("Adding node 0x%08x to favorites", menuHandler::pickedNodeNum);
-                // set_favorite() already logs PROTECTED_CAP_WARN_FMT on a cap refusal; don't double-log here.
+                // set_favorite() already logs PROTECTED_CAP_WARN_FMT on a cap refusal;
+                // don't double-log here.
                 nodeDB->set_favorite(true, menuHandler::pickedNodeNum);
             }
             screen->setFrames(graphics::Screen::FOCUS_PRESERVE);
@@ -1891,8 +1925,8 @@ void menuHandler::manageNodeMenu()
         }
 
         if (selected == Mute) {
-            // No lookup or null check here: toggleNodeMuted() resolves the node itself and returns
-            // without writing if it is unknown.
+            // No lookup or null check here: toggleNodeMuted() resolves the node
+            // itself and returns without writing if it is unknown.
             menuHandler::toggleNodeMuted(menuHandler::pickedNodeNum);
             screen->setFrames(graphics::Screen::FOCUS_PRESERVE);
             return;
@@ -2107,6 +2141,35 @@ void menuHandler::GPSToggleMenu()
 
     screen->showOverlayBanner(bannerOptions);
 }
+#if defined(HAS_QZSS_DCR)
+void menuHandler::qzssDcrToggleMenu()
+{
+    static MenuOption<bool> options[] = {
+        {"Back", OptionsAction::Back},
+        {"", OptionsAction::Select, true},
+        {"", OptionsAction::Select, false},
+    };
+    options[1].label = QzssDcr::isEnabled() ? "L1S Reception: On" : "L1S Reception: Off";
+    options[2].label = QzssDcr::isForwardingEnabled() ? "LoRa Forwarding: On" : "LoRa Forwarding: Off";
+    constexpr size_t optionCount = sizeof(options) / sizeof(options[0]);
+    static std::array<const char *, optionCount> labels{};
+
+    auto bannerOptions = createStaticBannerOptions("QZSS", options, labels, [](const MenuOption<bool> &option, int) {
+        if (option.action == OptionsAction::Back) {
+            menuQueue = PositionBaseMenu;
+        } else {
+            if (option.value)
+                QzssDcr::setReceptionEnabled(!QzssDcr::isEnabled());
+            else
+                QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());
+            menuQueue = QzssDcrToggleMenu;
+        }
+        screen->runNow();
+    });
+    screen->showOverlayBanner(bannerOptions);
+}
+#endif
+
 void menuHandler::GPSFormatMenu()
 {
     static const GPSFormatOption formatOptionsHigh[] = {
@@ -2533,7 +2596,8 @@ void menuHandler::rebootMenu()
 void menuHandler::shutdownMenu()
 {
 #ifdef POWER_BUTTON_SHUTDOWN_HINT
-    // The power button owns power on this board: a software shutdown would leave the board powered
+    // The power button owns power on this board: a software shutdown would leave
+    // the board powered
     screen->showSimpleBanner(POWER_BUTTON_SHUTDOWN_HINT, 3000);
     return;
 #endif
@@ -2760,7 +2824,8 @@ void menuHandler::testMenu()
     optionsEnumArray[options++] = TestAnnounce;
 #endif
 #if HAS_HOST_POWEROFF
-    // Halts the computer meshtasticd runs on, not just the node. See hostPowerOffMenu().
+    // Halts the computer meshtasticd runs on, not just the node. See
+    // hostPowerOffMenu().
     optionsArray[options] = "Power Off Host";
     optionsEnumArray[options++] = HostPowerOff;
 #endif
@@ -2780,7 +2845,8 @@ void menuHandler::testMenu()
 
         } else if (selected == TestAnnounce) {
 #ifdef HAS_I2S
-            audioThread->readAloud("This is a test of the emergency broadcast system. This is only a test.");
+            audioThread->readAloud("This is a test of the emergency broadcast "
+                                   "system. This is only a test.");
 #endif
         } else if (selected == HostPowerOff) {
 #if HAS_HOST_POWEROFF
@@ -2795,8 +2861,9 @@ void menuHandler::testMenu()
     screen->showOverlayBanner(bannerOptions);
 }
 
-// Separate from shutdownMenu(): that one ends the node, this one ends the machine. Worth its own
-// confirmation because on a headless node nothing else will bring the host back.
+// Separate from shutdownMenu(): that one ends the node, this one ends the
+// machine. Worth its own confirmation because on a headless node nothing else
+// will bring the host back.
 void menuHandler::hostPowerOffMenu()
 {
 #if HAS_HOST_POWEROFF
@@ -2810,9 +2877,9 @@ void menuHandler::hostPowerOffMenu()
     bannerOptions.optionsCount = 2;
     bannerOptions.bannerCallback = [](int selected) -> void {
         if (selected == 1) {
-            // Raise the flag first, then run the ordinary shutdown so the NodeDB and message store
-            // are saved exactly as they would be for a normal one; Power.cpp halts the host at the
-            // end instead of just exiting.
+            // Raise the flag first, then run the ordinary shutdown so the NodeDB and
+            // message store are saved exactly as they would be for a normal one;
+            // Power.cpp halts the host at the end instead of just exiting.
             hostPowerOffRequested = true;
             InputEvent event = {.inputEvent = (input_broker_event)INPUT_BROKER_SHUTDOWN, .kbchar = 0, .touchX = 0, .touchY = 0};
             inputBroker->injectInputEvent(&event);
@@ -3297,7 +3364,8 @@ void menuHandler::themeMenu()
             menuHandler::menuQueue = menuHandler::ScreenOptionsMenu;
             screen->runNow();
         } else {
-            // Selection is an index into the VISIBLE themes (1-based, slot 0 is Back).
+            // Selection is an index into the VISIBLE themes (1-based, slot 0 is
+            // Back).
             const size_t visibleIdx = static_cast<size_t>(selected - 1);
             if (visibleIdx < getVisibleThemeCount()) {
                 // Persist the theme's uniqueIdentifier so boot-time
@@ -3365,6 +3433,11 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
         nodeListMenu();
         break;
 #if !MESHTASTIC_EXCLUDE_GPS
+#if defined(HAS_QZSS_DCR)
+    case QzssDcrToggleMenu:
+        qzssDcrToggleMenu();
+        break;
+#endif
     case GpsToggleMenu:
         GPSToggleMenu();
         break;
@@ -3493,7 +3566,8 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     case MessageBubblesMenu:
         messageBubblesMenu();
         break;
-#if GRAPHICS_TFT_COLORING_ENABLED // the Theme option only exists with TFT coloring
+#if GRAPHICS_TFT_COLORING_ENABLED // the Theme option only exists with TFT
+                                  // coloring
     case ThemeMenu:
         themeMenu();
         break;
@@ -3516,8 +3590,9 @@ void menuHandler::handleMenuSwitch(OLEDDisplay *display)
     menuQueue = MenuNone;
 }
 
-// Flips the mute bit on a node and persists. Returns without writing if the node is unknown, so a
-// stale pickedNodeNum can't cause a pointless flash write.
+// Flips the mute bit on a node and persists. Returns without writing if the
+// node is unknown, so a stale pickedNodeNum can't cause a pointless flash
+// write.
 void menuHandler::toggleNodeMuted(uint32_t nodeNum)
 {
     meshtastic_NodeInfoLite *n = nodeDB->getMeshNode(nodeNum);

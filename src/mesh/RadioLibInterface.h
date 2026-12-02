@@ -525,7 +525,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     void completeSending();
 
     /** Clear sendingPacket and release its per-packet radio state; returns the packet, or null. */
-    meshtastic_MeshPacket *detachSentPacket();
+    meshtastic_MeshPacket *detachSentPacket(bool transmitted = false);
 
     /** Airtime, counters, log and pool release for a packet detachSentPacket() returned. */
     void finishSentPacket(meshtastic_MeshPacket *p);

@@ -2,6 +2,7 @@
 #include "configuration.h"
 #if !MESHTASTIC_EXCLUDE_GPS
 
+#include <atomic>
 #include <memory>
 
 #include "GPSStatus.h"
@@ -138,6 +139,16 @@ class GPS : private concurrency::OSThread
     // toggle between enabled/disabled
     void toggleGpsMode();
 
+#if defined(HAS_QZSS_DCR)
+    void setQzssDcrEnabled(bool enabled);
+#endif
+#if defined(T_DECK) || defined(T_LORA_PAGER)
+    enum class M10ResetStatus : uint8_t { Idle, Requested, Running, Complete, NotFound, ResetFailed, Unavailable };
+    bool requestM10Reset();
+    M10ResetStatus getM10ResetStatus() const { return m10ResetStatus.load(); }
+    int32_t getDetectedBaud() const { return detectedBaud; }
+#endif
+
     // Change the power state of the GPS - for power saving / shutdown
     void setPowerState(GPSPowerState newState, uint32_t sleepMs = 0);
 
@@ -258,6 +269,16 @@ class GPS : private concurrency::OSThread
 
     uint8_t speedSelect = 0;
     uint8_t probeTries = 0;
+#if defined(T_DECK) || defined(T_LORA_PAGER)
+    std::atomic<M10ResetStatus> m10ResetStatus{M10ResetStatus::Idle};
+    bool manualM10ResetActive = false;
+    bool manualM10ResetDone = false;
+    bool manualM10ResetIssued = false;
+    uint8_t manualM10ResetSpeedIndex = 0;
+#endif
+#if defined(T_LORA_PAGER)
+    bool pagerGpsPowerCycled = false;
+#endif
     // Cache file is successfully loaded.
     bool hasProbeCache = false;
     // Ensures cached probe is attempted once per boot.
@@ -274,7 +295,37 @@ class GPS : private concurrency::OSThread
     bool hasGPS = false; // Do we have a GPS we are talking to
 
     bool GPSInitFinished = false; // Init thread finished?
-    bool GPSInitStarted = false;  // Init thread finished?
+    bool observingDeepSleep = false;
+
+    struct UbxAck {
+        void reset(uint8_t messageClass, uint8_t messageId);
+        GPS_RESPONSE consume(uint8_t byte);
+
+        uint8_t expected[10] = {};
+        uint8_t matched = 0;
+        uint8_t matchedError = 0;
+    };
+
+    enum class M10SetupPhase : uint8_t { Idle, Settling, Ack };
+    M10SetupPhase m10SetupPhase = M10SetupPhase::Idle;
+    uint32_t m10Deadline = 0;
+    uint8_t m10CommandIndex = 0;
+    UbxAck m10Ack;
+    bool continueM10Setup();
+#if defined(T_DECK) || defined(T_LORA_PAGER)
+    bool probeM10AtBaud(int serialSpeed);
+    void resetM10Configuration();
+#endif
+
+#if defined(HAS_QZSS_DCR)
+    std::atomic<bool> qzssDcrConfigPending{false};
+    bool m10QzssReceptionEnabled = false;
+#if defined(ARCH_ESP32)
+    bool qzssUartWakeInstalled = false;
+    long tillRun(unsigned long time) override;
+    void setQzssUartWake(bool wake);
+#endif
+#endif
 
     GPSPowerState powerState = GPS_OFF; // GPS_ACTIVE if we want a location right now
 #ifdef HAS_AIROHA_SLEEP
@@ -305,8 +356,6 @@ class GPS : private concurrency::OSThread
 
     // scratch space for creating ublox packets
     uint8_t UBXscratch[250] = {0};
-
-    int rebootsSeen = 0;
 
     int getACK(uint8_t *buffer, uint16_t size, uint8_t requestedClass, uint8_t requestedID, uint32_t waitMillis);
     GPS_RESPONSE getACK(uint8_t c, uint8_t i, uint32_t waitMillis);
