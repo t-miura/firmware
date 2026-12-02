@@ -36,7 +36,13 @@ extern PCA95X5_CLS io;
 class AudioThread : public concurrency::OSThread
 {
   public:
-    AudioThread() : OSThread("Audio") { initOutput(); }
+    AudioThread() : OSThread("Audio")
+    {
+        initOutput();
+#ifdef ARCH_ESP32
+        preflightObserver.observe(&preflightSleep);
+#endif
+    }
 
     void beginRttl(const void *data, uint32_t len)
     {
@@ -103,6 +109,11 @@ class AudioThread : public concurrency::OSThread
     }
 
   private:
+#ifdef ARCH_ESP32
+    int preflight(void *deepSleep) { return (!deepSleep && i2sRtttl != nullptr && i2sRtttl->isRunning()) ? 1 : 0; }
+    CallbackObserver<AudioThread, void *> preflightObserver{this, &AudioThread::preflight};
+#endif
+
     static float rtttlGain(const void *data, uint32_t len)
     {
         const auto *rtttl = static_cast<const char *>(data);

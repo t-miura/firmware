@@ -346,6 +346,7 @@ std::vector<std::pair<lv_indev_t *, lv_group_t *>> qzssPreviousGroups;
 lv_obj_t *qzssRescanButton = nullptr;
 lv_obj_t *qzssRescanButtonLabel = nullptr;
 lv_obj_t *rescanPopup = nullptr;
+lv_obj_t *rescanPopupPanel = nullptr;
 lv_obj_t *rescanPopupLabel = nullptr;
 lv_obj_t *rescanPopupDone = nullptr;
 lv_obj_t *rescanPopupConfirm = nullptr;
@@ -353,6 +354,7 @@ lv_obj_t *rescanPopupCancel = nullptr;
 lv_group_t *rescanPopupGroup = nullptr;
 std::vector<std::pair<lv_indev_t *, lv_group_t *>> rescanPopupPreviousGroups;
 bool rescanInProgress = false;
+uint32_t rescanStartedAtMs = 0;
 #endif
 
 void updateQzssSettingsLabel()
@@ -370,26 +372,46 @@ void closeRescanPopup()
 
 void closeRescanPopupOnEscape(lv_event_t *event)
 {
-    if (lv_event_get_key(event) == LV_KEY_ESC && !rescanInProgress)
+    if (lv_event_get_key(event) == LV_KEY_ESC)
         closeRescanPopup();
 }
 
-void addRescanPopupDoneButton()
+void closeRescanPopupOnCancel(lv_event_t *)
 {
-    if (rescanPopupDone)
-        return;
+    closeRescanPopup();
+}
 
-    rescanPopupDone = lv_button_create(rescanPopup);
+void deleteRescanPopupButton(lv_obj_t *&button)
+{
+    if (!button)
+        return;
+    lv_group_remove_obj(button);
+    lv_obj_delete_async(button);
+    button = nullptr;
+}
+
+void addRescanPopupDoneButton(const char *buttonText)
+{
+    if (rescanPopupDone) {
+        if (auto *label = lv_obj_get_child(rescanPopupDone, 0))
+            lv_label_set_text(label, buttonText);
+        lv_group_focus_obj(rescanPopupDone);
+        return;
+    }
+
+    rescanPopupDone = lv_button_create(rescanPopupPanel ? rescanPopupPanel : rescanPopup);
+    lv_obj_remove_flag(rescanPopupDone, LV_OBJ_FLAG_SCROLLABLE);
     add_style_settings_button_style(rescanPopupDone);
-    lv_obj_set_size(rescanPopupDone, 80, 28);
-    lv_obj_align(rescanPopupDone, LV_ALIGN_BOTTOM_MID, 0, -8);
+    lv_obj_set_size(rescanPopupDone, 88, 28);
+    lv_obj_align(rescanPopupDone, LV_ALIGN_BOTTOM_MID, 0, rescanPopupPanel ? 0 : -8);
     auto *label = lv_label_create(rescanPopupDone);
-    lv_label_set_text(label, "Done");
+    lv_label_set_text(label, buttonText);
     lv_obj_center(label);
     lv_group_add_obj(rescanPopupGroup, rescanPopupDone);
     lv_group_focus_obj(rescanPopupDone);
     lv_obj_add_event_cb(rescanPopupDone, closeRescanPopupOnEscape, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(rescanPopupDone, [](lv_event_t *) { closeRescanPopup(); }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(rescanPopupDone, closeRescanPopupOnCancel, LV_EVENT_CANCEL, nullptr);
+    lv_obj_add_event_cb(rescanPopupDone, closeRescanPopupOnCancel, LV_EVENT_CLICKED, nullptr);
 }
 
 void ensureRescanPopup()
@@ -404,21 +426,21 @@ void ensureRescanPopup()
         lv_obj_add_flag(rescanPopup, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_set_scrollable(rescanPopup, false);
 
-        auto *panel = lv_obj_create(rescanPopup);
-        add_style_settings_panel_style(panel);
+        rescanPopupPanel = lv_obj_create(rescanPopup);
+        add_style_settings_panel_style(rescanPopupPanel);
         auto *reference = objects.settings_screen_lock_panel;
-        lv_obj_set_style_border_width(panel, lv_obj_get_style_border_width(reference, LV_PART_MAIN), LV_PART_MAIN);
-        lv_obj_set_style_border_color(panel, lv_obj_get_style_border_color(reference, LV_PART_MAIN), LV_PART_MAIN);
-        lv_obj_set_style_radius(panel, lv_obj_get_style_radius(reference, LV_PART_MAIN), LV_PART_MAIN);
-        lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN);
-        lv_obj_set_size(panel, 228, 150);
-        lv_obj_set_scrollable(panel, false);
-        lv_obj_center(panel);
-        lv_label_set_text(lv_label_create(panel), "M10 reset");
-        rescanPopupLabel = lv_label_create(panel);
-        lv_obj_set_width(rescanPopupLabel, 198);
+        lv_obj_set_style_border_width(rescanPopupPanel, lv_obj_get_style_border_width(reference, LV_PART_MAIN), LV_PART_MAIN);
+        lv_obj_set_style_border_color(rescanPopupPanel, lv_obj_get_style_border_color(reference, LV_PART_MAIN), LV_PART_MAIN);
+        lv_obj_set_style_radius(rescanPopupPanel, lv_obj_get_style_radius(reference, LV_PART_MAIN), LV_PART_MAIN);
+        lv_obj_set_style_pad_all(rescanPopupPanel, 10, LV_PART_MAIN);
+        lv_obj_set_size(rescanPopupPanel, 236, 156);
+        lv_obj_set_scrollable(rescanPopupPanel, false);
+        lv_obj_center(rescanPopupPanel);
+        lv_label_set_text(lv_label_create(rescanPopupPanel), "M10 reset");
+        rescanPopupLabel = lv_label_create(rescanPopupPanel);
+        lv_obj_set_width(rescanPopupLabel, 212);
         lv_label_set_long_mode(rescanPopupLabel, LV_LABEL_LONG_WRAP);
-        lv_obj_align(rescanPopupLabel, LV_ALIGN_CENTER, 0, 4);
+        lv_obj_align(rescanPopupLabel, LV_ALIGN_TOP_MID, 0, 26);
 
         for (auto *input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {
             const auto type = lv_indev_get_type(input);
@@ -428,6 +450,7 @@ void ensureRescanPopup()
             }
         }
         lv_obj_add_event_cb(rescanPopup, closeRescanPopupOnEscape, LV_EVENT_KEY, nullptr);
+        lv_obj_add_event_cb(rescanPopup, closeRescanPopupOnCancel, LV_EVENT_CANCEL, nullptr);
         lv_obj_add_event_cb(
             rescanPopup,
             [](lv_event_t *) {
@@ -440,6 +463,7 @@ void ensureRescanPopup()
                 lv_group_delete(rescanPopupGroup);
                 rescanPopupGroup = nullptr;
                 rescanPopup = nullptr;
+                rescanPopupPanel = nullptr;
                 rescanPopupLabel = nullptr;
                 rescanPopupDone = nullptr;
                 rescanPopupConfirm = nullptr;
@@ -449,28 +473,14 @@ void ensureRescanPopup()
     }
 }
 
-void deleteRescanPopupButton(lv_obj_t *&button)
-{
-    if (!button)
-        return;
-    lv_group_remove_obj(button);
-    lv_obj_delete_async(button);
-    button = nullptr;
-}
-
 void showRescanPopup(const char *text, bool searching)
 {
     ensureRescanPopup();
 
     lv_label_set_text(rescanPopupLabel, text);
-    if (searching) {
-        deleteRescanPopupButton(rescanPopupConfirm);
-        deleteRescanPopupButton(rescanPopupCancel);
-    } else {
-        deleteRescanPopupButton(rescanPopupConfirm);
-        deleteRescanPopupButton(rescanPopupCancel);
-        addRescanPopupDoneButton();
-    }
+    deleteRescanPopupButton(rescanPopupConfirm);
+    deleteRescanPopupButton(rescanPopupCancel);
+    addRescanPopupDoneButton(searching ? "Close" : "Done");
 }
 
 void updateRescanStatus()
@@ -479,7 +489,8 @@ void updateRescanStatus()
         return;
 
     const auto status = gps->getM10ResetStatus();
-    if (status == GPS::M10ResetStatus::Requested || status == GPS::M10ResetStatus::Running)
+    const bool timedOut = (millis() - rescanStartedAtMs) >= 25000UL;
+    if ((status == GPS::M10ResetStatus::Requested || status == GPS::M10ResetStatus::Running) && !timedOut)
         return;
 
     rescanInProgress = false;
@@ -488,12 +499,17 @@ void updateRescanStatus()
     if (qzssRescanButtonLabel)
         lv_label_set_text(qzssRescanButtonLabel, "Reset M10");
 
+    if (!rescanPopup)
+        return;
+
     if (status == GPS::M10ResetStatus::Complete) {
         showRescanPopup("", false);
         lv_label_set_text_fmt(rescanPopupLabel, "M10 reset complete at %ld baud", static_cast<long>(gps->getDetectedBaud()));
     } else {
         const char *message = "M10 not found";
-        if (status == GPS::M10ResetStatus::Unavailable)
+        if (timedOut)
+            message = "M10 reset timed out";
+        else if (status == GPS::M10ResetStatus::Unavailable)
             message = "GPS unavailable";
         else if (status == GPS::M10ResetStatus::ResetFailed)
             message = "M10 reset failed";
@@ -505,8 +521,11 @@ void requestM10ResetFromSettings()
 {
     if (gps && gps->requestM10Reset()) {
         rescanInProgress = true;
-        lv_obj_add_state(qzssRescanButton, LV_STATE_DISABLED);
-        lv_label_set_text(qzssRescanButtonLabel, "Searching M10...");
+        rescanStartedAtMs = millis();
+        if (qzssRescanButton)
+            lv_obj_add_state(qzssRescanButton, LV_STATE_DISABLED);
+        if (qzssRescanButtonLabel)
+            lv_label_set_text(qzssRescanButtonLabel, "Searching M10...");
         showRescanPopup("Searching M10 baud rates...", true);
         return;
     }
@@ -514,6 +533,7 @@ void requestM10ResetFromSettings()
     if (gps && (gps->getM10ResetStatus() == GPS::M10ResetStatus::Requested ||
                 gps->getM10ResetStatus() == GPS::M10ResetStatus::Running)) {
         rescanInProgress = true;
+        rescanStartedAtMs = millis();
         showRescanPopup("Searching M10 baud rates...", true);
         return;
     }
@@ -527,16 +547,21 @@ void showM10ResetConfirmation()
     ensureRescanPopup();
     lv_label_set_text(rescanPopupLabel, "Clear M10 settings and GNSS backup data? First fix may take longer.");
     deleteRescanPopupButton(rescanPopupDone);
+    deleteRescanPopupButton(rescanPopupConfirm);
+    deleteRescanPopupButton(rescanPopupCancel);
 
-    rescanPopupConfirm = lv_button_create(rescanPopup);
+    lv_obj_t *buttonParent = rescanPopupPanel ? rescanPopupPanel : rescanPopup;
+    rescanPopupConfirm = lv_button_create(buttonParent);
+    lv_obj_remove_flag(rescanPopupConfirm, LV_OBJ_FLAG_SCROLLABLE);
     add_style_settings_button_style(rescanPopupConfirm);
-    lv_obj_set_size(rescanPopupConfirm, 78, 28);
-    lv_obj_align(rescanPopupConfirm, LV_ALIGN_BOTTOM_MID, -45, -8);
+    lv_obj_set_size(rescanPopupConfirm, 84, 28);
+    lv_obj_align(rescanPopupConfirm, LV_ALIGN_BOTTOM_MID, -48, rescanPopupPanel ? 0 : -8);
     auto *resetLabel = lv_label_create(rescanPopupConfirm);
     lv_label_set_text(resetLabel, "Reset");
     lv_obj_center(resetLabel);
     lv_group_add_obj(rescanPopupGroup, rescanPopupConfirm);
     lv_obj_add_event_cb(rescanPopupConfirm, closeRescanPopupOnEscape, LV_EVENT_KEY, nullptr);
+    lv_obj_add_event_cb(rescanPopupConfirm, closeRescanPopupOnCancel, LV_EVENT_CANCEL, nullptr);
     lv_obj_add_event_cb(
         rescanPopupConfirm,
         [](lv_event_t *) {
@@ -546,24 +571,37 @@ void showM10ResetConfirmation()
         },
         LV_EVENT_CLICKED, nullptr);
 
-    rescanPopupCancel = lv_button_create(rescanPopup);
+    rescanPopupCancel = lv_button_create(buttonParent);
+    lv_obj_remove_flag(rescanPopupCancel, LV_OBJ_FLAG_SCROLLABLE);
     add_style_settings_button_style(rescanPopupCancel);
-    lv_obj_set_size(rescanPopupCancel, 78, 28);
-    lv_obj_align(rescanPopupCancel, LV_ALIGN_BOTTOM_MID, 45, -8);
+    lv_obj_set_size(rescanPopupCancel, 84, 28);
+    lv_obj_align(rescanPopupCancel, LV_ALIGN_BOTTOM_MID, 48, rescanPopupPanel ? 0 : -8);
     auto *cancelLabel = lv_label_create(rescanPopupCancel);
     lv_label_set_text(cancelLabel, "Cancel");
     lv_obj_center(cancelLabel);
     lv_group_add_obj(rescanPopupGroup, rescanPopupCancel);
     lv_obj_add_event_cb(rescanPopupCancel, closeRescanPopupOnEscape, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(rescanPopupCancel, [](lv_event_t *) { closeRescanPopup(); }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(rescanPopupCancel, closeRescanPopupOnCancel, LV_EVENT_CANCEL, nullptr);
+    lv_obj_add_event_cb(rescanPopupCancel, closeRescanPopupOnCancel, LV_EVENT_CLICKED, nullptr);
     lv_group_focus_obj(rescanPopupConfirm);
 }
 #endif
 
+void closeQzssDialog()
+{
+    if (qzssDialog)
+        lv_obj_delete_async(qzssDialog);
+}
+
 void closeQzssOnEscape(lv_event_t *event)
 {
     if (lv_event_get_key(event) == LV_KEY_ESC)
-        lv_obj_delete_async(qzssDialog);
+        closeQzssDialog();
+}
+
+void closeQzssOnCancel(lv_event_t *)
+{
+    closeQzssDialog();
 }
 
 void addQzssSwitch(lv_obj_t *panel, const char *text, int y, bool reception)
@@ -581,8 +619,10 @@ void addQzssSwitch(lv_obj_t *panel, const char *text, int y, bool reception)
     lv_obj_set_style_bg_color(toggle, lv_color_white(), LV_PART_KNOB);
     lv_obj_set_style_bg_color(toggle, lv_color_hex(0x67ea94), LV_PART_INDICATOR | LV_STATE_CHECKED);
     lv_obj_set_state(toggle, LV_STATE_CHECKED, reception ? QzssDcr::isEnabled() : QzssDcr::isForwardingEnabled());
+    lv_obj_remove_flag(toggle, LV_OBJ_FLAG_SCROLLABLE);
     lv_group_add_obj(qzssGroup, toggle);
     lv_obj_add_event_cb(toggle, closeQzssOnEscape, LV_EVENT_KEY, nullptr);
+    lv_obj_add_event_cb(toggle, closeQzssOnCancel, LV_EVENT_CANCEL, nullptr);
     lv_obj_add_event_cb(
         toggle,
         [](lv_event_t *event) {
@@ -630,18 +670,24 @@ void openQzssSettings(lv_event_t *event)
 
 #if defined(T_DECK) || defined(T_LORA_PAGER)
     qzssRescanButton = lv_button_create(panel);
+    lv_obj_remove_flag(qzssRescanButton, LV_OBJ_FLAG_SCROLLABLE);
     add_style_settings_button_style(qzssRescanButton);
     lv_obj_set_style_shadow_width(qzssRescanButton, 0, LV_PART_MAIN);
     lv_obj_set_size(qzssRescanButton, 208, 28);
     lv_obj_align(qzssRescanButton, LV_ALIGN_BOTTOM_MID, 0, -35);
     qzssRescanButtonLabel = lv_label_create(qzssRescanButton);
-    lv_label_set_text(qzssRescanButtonLabel, "Reset M10");
+    lv_label_set_text(qzssRescanButtonLabel, rescanInProgress ? "Searching M10..." : "Reset M10");
+    if (rescanInProgress)
+        lv_obj_add_state(qzssRescanButton, LV_STATE_DISABLED);
     lv_obj_center(qzssRescanButtonLabel);
     lv_group_add_obj(qzssGroup, qzssRescanButton);
+    lv_obj_add_event_cb(qzssRescanButton, closeQzssOnEscape, LV_EVENT_KEY, nullptr);
+    lv_obj_add_event_cb(qzssRescanButton, closeQzssOnCancel, LV_EVENT_CANCEL, nullptr);
     lv_obj_add_event_cb(qzssRescanButton, [](lv_event_t *) { showM10ResetConfirmation(); }, LV_EVENT_CLICKED, nullptr);
 #endif
 
     auto *back = lv_button_create(panel);
+    lv_obj_remove_flag(back, LV_OBJ_FLAG_SCROLLABLE);
     add_style_settings_button_style(back);
     lv_obj_set_style_shadow_width(back, 0, LV_PART_MAIN);
     lv_obj_set_size(back, 80, 28);
@@ -651,7 +697,8 @@ void openQzssSettings(lv_event_t *event)
     lv_obj_center(backLabel);
     lv_group_add_obj(qzssGroup, back);
     lv_obj_add_event_cb(back, closeQzssOnEscape, LV_EVENT_KEY, nullptr);
-    lv_obj_add_event_cb(back, [](lv_event_t *) { lv_obj_delete_async(qzssDialog); }, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(back, closeQzssOnCancel, LV_EVENT_CANCEL, nullptr);
+    lv_obj_add_event_cb(back, closeQzssOnCancel, LV_EVENT_CLICKED, nullptr);
 
     for (auto *input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {
         const auto type = lv_indev_get_type(input);
@@ -696,6 +743,7 @@ void addQzssSettings()
     added = true;
 
     auto *button = lv_button_create(lv_obj_get_parent(reset));
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_pos(button, 0, 0);
     lv_obj_set_size(button, LV_PCT(95), 30);
     lv_obj_set_event_bubble(button, true);

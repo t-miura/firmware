@@ -68,6 +68,9 @@
 #endif
 // Unguarded: serialConfigIsValid() is needed on every platform. The class stays guarded in the header.
 #include "SerialModule.h"
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+#include "modules/ExternalNotificationModule.h"
+#endif
 
 AdminModule *adminModule;
 
@@ -1356,11 +1359,25 @@ bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
         moduleConfig.has_serial = true;
         moduleConfig.serial = c.payload_variant.serial;
         break;
-    case meshtastic_ModuleConfig_external_notification_tag:
+    case meshtastic_ModuleConfig_external_notification_tag: {
         LOG_INFO("Set module config: External Notification");
+        const auto &prev = moduleConfig.external_notification;
+        const auto &next = c.payload_variant.external_notification;
+        if (prev.enabled == next.enabled && prev.output == next.output && prev.output_vibra == next.output_vibra &&
+            prev.output_buzzer == next.output_buzzer && prev.use_pwm == next.use_pwm &&
+            prev.use_i2s_as_buzzer == next.use_i2s_as_buzzer) {
+            shouldReboot = false;
+        } else if (prev.enabled && !next.enabled) {
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+            if (externalNotificationModule)
+                externalNotificationModule->stopNow();
+#endif
+            shouldReboot = false;
+        }
         moduleConfig.has_external_notification = true;
-        moduleConfig.external_notification = c.payload_variant.external_notification;
+        moduleConfig.external_notification = next;
         break;
+    }
     case meshtastic_ModuleConfig_store_forward_tag:
         LOG_INFO("Set module config: Store & Forward");
         moduleConfig.has_store_forward = true;

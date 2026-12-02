@@ -23,6 +23,10 @@ extern AmbientLightingThread *ambientLightingThread;
 #endif
 #endif
 
+#ifdef ARCH_ESP32
+#include "sleep.h"
+#endif
+
 #if !MESHTASTIC_EXCLUDE_RTTTL
 #include <NonBlockingRtttl.h>
 #else
@@ -59,6 +63,11 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
     CallbackObserver<ExternalNotificationModule, const InputEvent *> inputObserver =
         CallbackObserver<ExternalNotificationModule, const InputEvent *>(this, &ExternalNotificationModule::handleInputEvent);
+#endif
+#ifdef ARCH_ESP32
+    int handlePreflightSleep(void *deepSleep) { return (!deepSleep && isNagging) ? 1 : 0; }
+    CallbackObserver<ExternalNotificationModule, void *> preflightObserver =
+        CallbackObserver<ExternalNotificationModule, void *>(this, &ExternalNotificationModule::handlePreflightSleep);
 #endif
     uint32_t output = 0;
 

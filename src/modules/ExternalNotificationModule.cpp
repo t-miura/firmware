@@ -197,13 +197,6 @@ int32_t ExternalNotificationModule::runOnce()
             // we need fast updates for the color change
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
 #endif
-
-#ifdef HAS_DRV2605
-            // Only trigger DRV2605 if vibration alerts are enabled
-            if (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra) {
-                drv.go();
-            }
-#endif
         }
 
         // Play RTTTL over i2s audio interface if enabled as buzzer
@@ -264,6 +257,20 @@ bool ExternalNotificationModule::wantPacket(const meshtastic_MeshPacket *p)
     return MeshService::isTextPayload(p);
 }
 
+#ifdef HAS_DRV2605
+static void loadDrv2605AlertWaveform()
+{
+    drv.setWaveform(0, 16);
+    drv.setWaveform(1, 0);
+    drv.setWaveform(2, 16);
+    drv.setWaveform(3, 0);
+    drv.setWaveform(4, 16);
+    drv.setWaveform(5, 0);
+    drv.setWaveform(6, 16);
+    drv.setWaveform(7, 0);
+}
+#endif
+
 /**
  * Sets the external notification for the specified index.
  *
@@ -319,18 +326,12 @@ void ExternalNotificationModule::setExternalState(uint8_t index, bool on)
 #endif
 
 #ifdef HAS_DRV2605
-    // Only trigger DRV2605 when setting vibration motor
-    bool shouldTriggerDRV = false;
-    if (on) {
-        if (index == 1 &&
-            (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra)) {
-            shouldTriggerDRV = true;
-        }
-    }
-
-    if (shouldTriggerDRV) {
+    // Program alert waveform right before go() so keyboard click effects don't leave slot 0 overwritten.
+    if (index == 1 && on &&
+        (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra)) {
+        loadDrv2605AlertWaveform();
         drv.go();
-    } else if (!on && index == 1) {
+    } else if (index == 1 && !on) {
         drv.stop();
     }
 #endif
@@ -414,6 +415,9 @@ ExternalNotificationModule::ExternalNotificationModule()
     // moduleConfig.external_notification.alert_message_buzzer = true;
 
     if (moduleConfig.external_notification.enabled) {
+#ifdef ARCH_ESP32
+        preflightObserver.observe(&preflightSleep);
+#endif
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
         if (inputBroker) // put our callback in the inputObserver list
             inputObserver.observe(inputBroker);
@@ -574,25 +578,15 @@ void ExternalNotificationModule::triggerBuzzerOutput()
 
 void ExternalNotificationModule::triggerVibraOutput()
 {
-#ifdef HAS_DRV2605
-    drv.setWaveform(0, 16);
-    drv.setWaveform(1, 0);
-    drv.setWaveform(2, 16);
-    drv.setWaveform(3, 0);
-    drv.setWaveform(4, 16);
-    drv.setWaveform(5, 0);
-    drv.setWaveform(6, 16);
-    drv.setWaveform(7, 0);
-    drv.go();
-#endif
     setExternalState(1, true);
 }
 
 void ExternalNotificationModule::armNagCycle()
 {
-    const uint32_t durationMs = moduleConfig.external_notification.nag_timeout
-                                    ? moduleConfig.external_notification.nag_timeout * 1000UL
-                                    : moduleConfig.external_notification.output_ms;
+    const uint32_t fallbackMs = moduleConfig.external_notification.output_ms ? moduleConfig.external_notification.output_ms
+                                                                             : EXT_NOTIFICATION_MODULE_OUTPUT_MS;
+    const uint32_t durationMs =
+        moduleConfig.external_notification.nag_timeout ? moduleConfig.external_notification.nag_timeout * 1000UL : fallbackMs;
     nagCycleCutoff = millis() + durationMs;
     LOG_INFO("Toggling nagCycleCutoff to %lu", nagCycleCutoff);
     isNagging = true;
