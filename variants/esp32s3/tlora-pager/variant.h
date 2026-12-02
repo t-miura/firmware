@@ -64,6 +64,7 @@
 
 // audio codec ES8311
 #define HAS_I2S
+#define AUDIO_RTTTL_SAMPLE_RATE 44100
 #define DAC_I2S_BCK 11
 #define DAC_I2S_WS 18
 #define DAC_I2S_DOUT 45
@@ -94,7 +95,7 @@
 // AudioThread powers the amp on/off around playback via this (opt-in) hook.
 #define AUDIO_AMP_ENABLE(on) io.digitalWrite(EXPANDS_AMP_EN, (on) ? HIGH : LOW)
 // Allow the XL9555-switched speaker amp to leave shutdown while I2S clocks settle before note #1.
-#define AUDIO_TAKE_LEAD_IN_MS() 150U
+#define AUDIO_TAKE_LEAD_IN_MS() 250U
 #define EXPANDS_LORA_EN (3)
 #define EXPANDS_GPS_EN (4)
 #define EXPANDS_NFC_EN (5)

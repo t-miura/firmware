@@ -28,8 +28,6 @@
 #include "mesh/Throttle.h"
 #include "mesh/generated/meshtastic/rtttl.pb.h"
 #include <Arduino.h>
-#include <algorithm>
-#include <vector>
 
 #if HAS_LIBNOTIFY
 #include "meshUtils.h"
@@ -85,51 +83,9 @@ bool externalCurrentState[3] = {};
 
 uint32_t externalTurnedOn[3] = {};
 
-namespace
-{
-constexpr uint32_t duplicateMessageWindowSecs = 60 * 60;
-
-struct RecentMessageAlert {
-    uint64_t fingerprint;
-    uint32_t receivedAt;
-};
-
-std::vector<RecentMessageAlert> recentMessageAlerts;
-
-bool isRecentDuplicateMessage(const meshtastic_MeshPacket &mp)
-{
-    const uint32_t now = Time::getUptimeSecs();
-    recentMessageAlerts.erase(std::remove_if(recentMessageAlerts.begin(), recentMessageAlerts.end(),
-                                             [now](const auto &entry) {
-                                                 return static_cast<uint32_t>(now - entry.receivedAt) >
-                                                        duplicateMessageWindowSecs;
-                                             }),
-                              recentMessageAlerts.end());
-
-    uint64_t fingerprint = 14695981039346656037ULL;
-    const auto addByte = [&fingerprint](uint8_t byte) { fingerprint = (fingerprint ^ byte) * 1099511628211ULL; };
-    for (unsigned shift = 0; shift < 32; shift += 8)
-        addByte(static_cast<uint8_t>(mp.from >> shift));
-    addByte(mp.channel);
-    const uint16_t size = mp.decoded.payload.size;
-    addByte(static_cast<uint8_t>(size));
-    addByte(static_cast<uint8_t>(size >> 8));
-    for (uint16_t i = 0; i < size; ++i)
-        addByte(mp.decoded.payload.bytes[i]);
-
-    const auto duplicate = std::find_if(recentMessageAlerts.begin(), recentMessageAlerts.end(),
-                                        [fingerprint](const auto &entry) { return entry.fingerprint == fingerprint; });
-    if (duplicate != recentMessageAlerts.end())
-        return true;
-
-    recentMessageAlerts.push_back({fingerprint, now});
-    return false;
-}
-} // namespace
-
 int32_t ExternalNotificationModule::runOnce()
 {
-    if (!moduleConfig.external_notification.enabled) {
+    if (!moduleConfig.external_notification.enabled && !isNagging && !buzzerShouldAlert) {
         return INT32_MAX; // we don't need this thread here...
     } else {
 #if HAS_LIBNOTIFY
@@ -149,6 +105,7 @@ int32_t ExternalNotificationModule::runOnce()
 #endif
         // isNagging is the armed flag; nagCycleCutoff is only a deadline while it is set, so
         // short-circuit before the comparison. `millis() + durationMs` can land on any value.
+        const bool repeatAlert = moduleConfig.external_notification.nag_timeout > 0;
         const bool nagWindowExpired = !isNagging || Throttle::deadlinePassed(nagCycleCutoff);
         if (nagWindowExpired && !isRtttlPlaying) {
             // Turn off external notification immediately when timeout is reached, regardless of song state
@@ -158,21 +115,28 @@ int32_t ExternalNotificationModule::runOnce()
         }
 
         // If the output is turned on, turn it back off after the given period of time.
-        if (isNagging) {
+        if (!nagWindowExpired) {
             delay = (moduleConfig.external_notification.output_ms ? moduleConfig.external_notification.output_ms
                                                                   : EXT_NOTIFICATION_MODULE_OUTPUT_MS);
-            // externalTurnedOn[] is when each output was last toggled, so these are intervals.
-            if (Throttle::hasElapsed(externalTurnedOn[0], delay)) {
-                setExternalState(0, !getExternal(0));
+            if (!repeatAlert) {
+                const uint32_t remaining = nagCycleCutoff - Time::getMillis();
+                if (remaining < delay)
+                    delay = remaining ? remaining : 1;
             }
-            if (Throttle::hasElapsed(externalTurnedOn[1], delay)) {
-                setExternalState(1, !getExternal(1));
-            }
-            // Only toggle buzzer output if not using PWM mode (to avoid conflict with RTTTL)
-            if (!moduleConfig.external_notification.use_pwm && Throttle::hasElapsed(externalTurnedOn[2], delay)) {
-                LOG_DEBUG("EXTERNAL 2 %d compared to %d", externalTurnedOn[2] + moduleConfig.external_notification.output_ms,
-                          millis());
-                setExternalState(2, !getExternal(2));
+            if (repeatAlert) {
+                // externalTurnedOn[] is when each output was last toggled, so these are intervals.
+                if (Throttle::hasElapsed(externalTurnedOn[0], delay)) {
+                    setExternalState(0, !getExternal(0));
+                }
+                if (Throttle::hasElapsed(externalTurnedOn[1], delay)) {
+                    setExternalState(1, !getExternal(1));
+                }
+                // Only toggle buzzer output if not using PWM mode (to avoid conflict with RTTTL)
+                if (!moduleConfig.external_notification.use_pwm && Throttle::hasElapsed(externalTurnedOn[2], delay)) {
+                    LOG_DEBUG("EXTERNAL 2 %d compared to %d", externalTurnedOn[2] + moduleConfig.external_notification.output_ms,
+                              millis());
+                    setExternalState(2, !getExternal(2));
+                }
             }
 #if defined(HAS_RGB_LED)
             red = (colorState & 4) ? brightnessValues[brightnessIndex] : 0;          // Red enabled on colorState = 4,5,6,7
@@ -197,18 +161,28 @@ int32_t ExternalNotificationModule::runOnce()
             // we need fast updates for the color change
             delay = EXT_NOTIFICATION_FAST_THREAD_MS;
 #endif
+        } else if (isNagging) {
+            // output_ms expired while a longer single-shot melody is still playing; stop LED/vibra now.
+            for (int i = 0; i < 3; i++) {
+                if (getExternal(i))
+                    setExternalState(i, false);
+                externalTurnedOn[i] = 0;
+            }
+            isNagging = false;
         }
 
         // Play RTTTL over i2s audio interface if enabled as buzzer
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
-        if (moduleConfig.external_notification.use_i2s_as_buzzer) {
+        if (moduleConfig.external_notification.use_i2s_as_buzzer && canBuzz() && buzzerShouldAlert) {
             if (isI2sPlaying) {
-                // Continue playing
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
-                audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+                delay = EXT_NOTIFICATION_I2S_THREAD_MS;
+            } else if (repeatAlert && !nagWindowExpired) {
+                audioThread->beginRttl(rtttlConfig.ringtone, strnlen(rtttlConfig.ringtone, sizeof(rtttlConfig.ringtone)));
+                delay = EXT_NOTIFICATION_I2S_THREAD_MS;
+            } else {
+                audioThread->stop();
+                buzzerShouldAlert = false;
             }
-            // Keep the producer ahead of the 8 x 128-sample I2S DMA queue.
-            delay = EXT_NOTIFICATION_I2S_THREAD_MS;
         }
 #endif
 #if defined(HAS_I2S_SPEAKER_NRF52) && !MESHTASTIC_EXCLUDE_RTTTL
@@ -216,10 +190,14 @@ int32_t ExternalNotificationModule::runOnce()
         if (canBuzz() && buzzerShouldAlert) {
             if (nrf52RtttlPlayer.isPlaying()) {
                 nrf52RtttlPlayer.play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+                delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+            } else if (repeatAlert && !nagWindowExpired) {
                 nrf52RtttlPlayer.begin(rtttlConfig.ringtone);
+                delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+            } else {
+                nrf52RtttlPlayer.stop();
+                buzzerShouldAlert = false;
             }
-            delay = EXT_NOTIFICATION_FAST_THREAD_MS;
         }
 #endif
 #if !MESHTASTIC_EXCLUDE_RTTTL
@@ -227,12 +205,15 @@ int32_t ExternalNotificationModule::runOnce()
         if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() && buzzerShouldAlert) {
             if (rtttl::isPlaying()) {
                 rtttl::play();
-            } else if (isNagging && !Throttle::deadlinePassed(nagCycleCutoff)) {
+                delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+            } else if (repeatAlert && !nagWindowExpired) {
                 // start the song again if we have time left
                 rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
+                delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+            } else {
+                rtttl::stop();
+                buzzerShouldAlert = false;
             }
-            // we need fast updates to play the RTTTL
-            delay = EXT_NOTIFICATION_FAST_THREAD_MS;
         }
 #endif
 
@@ -260,14 +241,13 @@ bool ExternalNotificationModule::wantPacket(const meshtastic_MeshPacket *p)
 #ifdef HAS_DRV2605
 static void loadDrv2605AlertWaveform()
 {
-    drv.setWaveform(0, 16);
-    drv.setWaveform(1, 0);
-    drv.setWaveform(2, 16);
-    drv.setWaveform(3, 0);
-    drv.setWaveform(4, 16);
-    drv.setWaveform(5, 0);
-    drv.setWaveform(6, 16);
-    drv.setWaveform(7, 0);
+    // DRV2605 treats 0 as end-of-sequence; pauses between pulses require 0x80 | (delay_ms / 10).
+    drv.setWaveform(0, 14);       // Strong Buzz 100%
+    drv.setWaveform(1, 0x80 | 8); // 80 ms pause
+    drv.setWaveform(2, 14);       // Strong Buzz 100%
+    drv.setWaveform(3, 0x80 | 8); // 80 ms pause
+    drv.setWaveform(4, 14);       // Strong Buzz 100%
+    drv.setWaveform(5, 0);        // End sequence
 }
 #endif
 
@@ -414,6 +394,23 @@ ExternalNotificationModule::ExternalNotificationModule()
     // moduleConfig.external_notification.use_i2s_as_buzzer = true;
     // moduleConfig.external_notification.alert_message_buzzer = true;
 
+#if !MESHTASTIC_EXCLUDE_RTTTL
+    // Load persisted ~v= volume before playStartMelody() even when external notification alerts are disabled.
+    bool hasSavedRingtone = false;
+#ifdef FSCom
+    {
+        concurrency::LockGuard guard(spiLock);
+        hasSavedRingtone = FSCom.exists(rtttlConfigFile);
+    }
+#endif
+    if (!hasSavedRingtone || nodeDB->loadProto(rtttlConfigFile, meshtastic_RTTTLConfig_size, sizeof(meshtastic_RTTTLConfig),
+                                               &meshtastic_RTTTLConfig_msg, &rtttlConfig) != LoadFileResult::LOAD_SUCCESS) {
+        memset(rtttlConfig.ringtone, 0, sizeof(rtttlConfig.ringtone));
+        // The default ringtone is always loaded from userPrefs.jsonc
+        strncpy(rtttlConfig.ringtone, USERPREFS_RINGTONE_RTTTL, sizeof(rtttlConfig.ringtone));
+    }
+#endif
+
     if (moduleConfig.external_notification.enabled) {
 #ifdef ARCH_ESP32
         preflightObserver.observe(&preflightSleep);
@@ -421,21 +418,6 @@ ExternalNotificationModule::ExternalNotificationModule()
 #if !MESHTASTIC_EXCLUDE_INPUTBROKER
         if (inputBroker) // put our callback in the inputObserver list
             inputObserver.observe(inputBroker);
-#endif
-#if !MESHTASTIC_EXCLUDE_RTTTL
-        bool hasSavedRingtone = false;
-#ifdef FSCom
-        {
-            concurrency::LockGuard guard(spiLock);
-            hasSavedRingtone = FSCom.exists(rtttlConfigFile);
-        }
-#endif
-        if (!hasSavedRingtone || nodeDB->loadProto(rtttlConfigFile, meshtastic_RTTTLConfig_size, sizeof(meshtastic_RTTTLConfig),
-                                                   &meshtastic_RTTTLConfig_msg, &rtttlConfig) != LoadFileResult::LOAD_SUCCESS) {
-            memset(rtttlConfig.ringtone, 0, sizeof(rtttlConfig.ringtone));
-            // The default ringtone is always loaded from userPrefs.jsonc
-            strncpy(rtttlConfig.ringtone, USERPREFS_RINGTONE_RTTTL, sizeof(rtttlConfig.ringtone));
-        }
 #endif
 
         LOG_INFO("Init External Notification Module");
@@ -482,9 +464,6 @@ ExternalNotificationModule::ExternalNotificationModule()
 
 ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
-    if (!isFromUs(&mp) && isRecentDuplicateMessage(mp))
-        return ProcessMessage::CONTINUE;
-
     // Trigger external notification if enabled and not muted; isSilenced is from temporary mute toggles
     if (moduleConfig.external_notification.enabled && !isSilenced) {
         if (!isFromUs(&mp)) {
@@ -565,7 +544,7 @@ void ExternalNotificationModule::triggerBuzzerOutput()
 {
     if (moduleConfig.external_notification.use_i2s_as_buzzer) {
 #if defined(HAS_I2S) && !MESHTASTIC_EXCLUDE_RTTTL
-        audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+        audioThread->beginRttl(rtttlConfig.ringtone, strnlen(rtttlConfig.ringtone, sizeof(rtttlConfig.ringtone)));
 #endif
     } else if (moduleConfig.external_notification.use_pwm) {
 #if !MESHTASTIC_EXCLUDE_RTTTL
@@ -653,6 +632,18 @@ AdminMessageHandleResult ExternalNotificationModule::handleAdminMessageForModule
     case meshtastic_AdminMessage_set_ringtone_message_tag:
         LOG_INFO("Client setting ringtone");
         this->handleSetRingtone(request->set_canned_message_module_messages);
+        result = AdminMessageHandleResult::HANDLED;
+        break;
+
+    case meshtastic_AdminMessage_play_ringtone_request_tag:
+        LOG_INFO("Client playing ringtone");
+        if (request->play_ringtone_request && canBuzz()) {
+            buzzerShouldAlert = true;
+            if (!moduleConfig.external_notification.use_i2s_as_buzzer && !moduleConfig.external_notification.use_pwm)
+                armNagCycle();
+            triggerBuzzerOutput();
+            setIntervalFromNow(0);
+        }
         result = AdminMessageHandleResult::HANDLED;
         break;
 #endif

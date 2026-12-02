@@ -23,6 +23,7 @@ void lateInitVariant()
     cfg.i2s.bits = BIT_LENGTH_16BITS;
     cfg.i2s.rate = RATE_44K;
     board.begin(cfg);
-    board.setVolume(75); // 75% volume
+    // ES8311 REG32 is 0 dB at 0xBF (vol ~51); higher values apply +0.5 dB/step digital boost and clip RTTTL peaks.
+    board.setVolume(50);
 }
 #endif

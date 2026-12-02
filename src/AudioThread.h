@@ -10,10 +10,16 @@
 #include <memory>
 
 #ifdef HAS_I2S
+#include "mesh/generated/meshtastic/rtttl.pb.h"
 #include <AudioFileSourcePROGMEM.h>
 #include <AudioGeneratorRTTTL.h>
 #include <AudioOutputI2S.h>
 #include <ESP8266SAM.h>
+#include <cstring>
+
+#if !MESHTASTIC_EXCLUDE_RTTTL && !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+extern meshtastic_RTTTLConfig rtttlConfig;
+#endif
 
 // A board with an I2S amplifier opts in by defining AUDIO_AMP_ENABLE(on) in its variant.h to power the
 // amp on/off around playback (e.g. an enable pin on an I/O expander). The includes below expose the
@@ -33,6 +39,10 @@ extern PCA95X5_CLS io;
 #define AUDIO_OUTPUT_GAIN 0.2f
 #endif
 
+#ifndef AUDIO_MAX_RTTTL_GAIN
+#define AUDIO_MAX_RTTTL_GAIN 1.0f
+#endif
+
 class AudioThread : public concurrency::OSThread
 {
   public:
@@ -46,9 +56,10 @@ class AudioThread : public concurrency::OSThread
 
     void beginRttl(const void *data, uint32_t len)
     {
-        ampEnable(true);
+        const float gain = rtttlGain(data, len);
+        ampEnable(gain > 0.0f);
         setCPUFast(true);
-        audioOut->SetGain(rtttlGain(data, len));
+        audioOut->SetGain(gain);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
         i2sRtttl = std::unique_ptr<AudioGeneratorRTTTL>(new AudioGeneratorRTTTL());
 #ifdef AUDIO_RTTTL_SAMPLE_RATE
@@ -61,8 +72,11 @@ class AudioThread : public concurrency::OSThread
     // Also handles actually playing the RTTTL, needs to be called in loop
     bool isPlaying()
     {
-        if (i2sRtttl != nullptr) {
-            return i2sRtttl->isRunning() && i2sRtttl->loop();
+        if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
+            if (i2sRtttl->loop())
+                return true;
+            // Drain queued DMA frames at natural end-of-song before stop() zeroes the buffer.
+            audioOut->flush();
         }
         return false;
     }
@@ -114,10 +128,8 @@ class AudioThread : public concurrency::OSThread
     CallbackObserver<AudioThread, void *> preflightObserver{this, &AudioThread::preflight};
 #endif
 
-    static float rtttlGain(const void *data, uint32_t len)
+    static bool parseRtttlVolume(const char *rtttl, uint32_t len, uint32_t &volume)
     {
-        const auto *rtttl = static_cast<const char *>(data);
-        uint32_t volume = 20;
         for (uint32_t i = 0; i + 3 < len && rtttl[i] != ':'; ++i) {
             if (rtttl[i] != '~' || rtttl[i + 1] != 'v' || rtttl[i + 2] != '=')
                 continue;
@@ -129,11 +141,37 @@ class AudioThread : public concurrency::OSThread
                 if (parsed > 100)
                     parsed = 100;
             }
-            if (j > i + 3)
+            if (j > i + 3) {
                 volume = parsed;
+                return true;
+            }
             break;
         }
-        return volume / 100.0f;
+        return false;
+    }
+
+    static float rtttlGain(const void *data, uint32_t len)
+    {
+        const auto *rtttl = static_cast<const char *>(data);
+        if (len >= 7 && std::strncmp(rtttl, "Silent:", 7) == 0)
+            return 0.0f;
+
+        uint32_t volume = 50;
+        if (!parseRtttlVolume(rtttl, len, volume)) {
+#if !MESHTASTIC_EXCLUDE_RTTTL && !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+            // System tones (e.g. boot chime) have no inline ~v=; inherit the saved ringtone volume.
+            if (std::strncmp(rtttlConfig.ringtone, "Silent:", 7) == 0)
+                return 0.0f;
+            parseRtttlVolume(rtttlConfig.ringtone, strnlen(rtttlConfig.ringtone, sizeof(rtttlConfig.ringtone)), volume);
+#endif
+        }
+        if (volume == 0)
+            return 0.0f;
+
+        // Perceptual curve; floor at 1/64 so low non-zero volumes don't quantize to 0 in AudioOutput::SetGain.
+        const float norm = static_cast<float>(volume) / 100.0f;
+        const float curved = AUDIO_MAX_RTTTL_GAIN * (0.15f * norm + 0.85f * norm * norm);
+        return (curved < (1.0f / 64.0f)) ? (1.0f / 64.0f) : curved;
     }
 
     // Amps like the NS4150 need time to leave shutdown, longer when the enable is an I/O expander write.
