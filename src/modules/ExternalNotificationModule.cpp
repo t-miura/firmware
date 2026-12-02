@@ -23,6 +23,9 @@
 #include "UptimeClock.h"
 #include "buzz/buzz.h"
 #include "configuration.h"
+#if defined(HAS_QZSS_DCR)
+#include "gps/QzssDcr.h"
+#endif
 #include "gps/RTC.h"
 #include "main.h"
 #include "mesh/Throttle.h"
@@ -464,6 +467,12 @@ ExternalNotificationModule::ExternalNotificationModule()
 
 ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshPacket &mp)
 {
+#if defined(HAS_QZSS_DCR)
+    // QzssDcr deduplicates L1S satellite alerts + mesh relays by ChatHash and triggers startNotification() once.
+    if (QzssDcr::isMeshText(mp))
+        return ProcessMessage::CONTINUE;
+#endif
+
     // Trigger external notification if enabled and not muted; isSilenced is from temporary mute toggles
     if (moduleConfig.external_notification.enabled && !isSilenced) {
         if (!isFromUs(&mp)) {

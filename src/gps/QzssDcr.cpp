@@ -5,6 +5,7 @@
 #endif
 #include "FSCommon.h"
 #include "GPSLog.h"
+#include "PowerFSM.h"
 #include "QzssDcr.h"
 #include "QzssDcrCodeTables.h"
 #include "QzssMunicipalityNames.h"
@@ -16,6 +17,7 @@
 #include "concurrency/LockGuard.h"
 #include "concurrency/OSThread.h"
 #include "gps/RTC.h"
+#include "graphics/Screen.h"
 #include "mesh/Channels.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
@@ -65,8 +67,8 @@ constexpr uint8_t QZSS_L1S_SIG_ID = 1;
 constexpr size_t RECENT_MESSAGE_CAPACITY = 64;
 constexpr uint8_t MAX_DECODED_QZSS_MESSAGES = 16;
 constexpr uint32_t FORWARD_WAIT_MS = 6000;
-constexpr uint32_t MULTIPART_TIMEOUT_MS = 6000;
-constexpr uint32_t TX_QUEUE_TIMEOUT_MS = 6000;
+constexpr uint32_t MULTIPART_TIMEOUT_MS = 20000;
+constexpr uint32_t TX_QUEUE_TIMEOUT_MS = 15000;
 constexpr size_t MAX_PENDING_REPORTS = 8;
 constexpr size_t MAX_RECEIVED_REPORTS = 8;
 
@@ -3216,6 +3218,13 @@ void cancelMatchingReport(uint64_t id)
     }
 }
 
+void wakeScreenForAlert(uint8_t channel)
+{
+    if (shouldWakeOnReceivedMessage() &&
+        (channel >= channelFile.channels_count || !channels.getByIndex(channel).settings.module_settings.is_muted))
+        powerFSM.trigger(EVENT_RECEIVED_MSG);
+}
+
 void publishIncoming(const IncomingReport &incoming)
 {
     ChatHash hash;
@@ -3249,8 +3258,11 @@ void publishIncoming(const IncomingReport &incoming)
     if (report.displayComplete != displayComplete)
         recentCacheDirty.store(true);
     report.displayComplete = displayComplete;
-    if (firstDisplay && displayed && externalNotificationModule)
-        externalNotificationModule->startNotification();
+    if (firstDisplay && displayed) {
+        wakeScreenForAlert(incoming.channel);
+        if (externalNotificationModule)
+            externalNotificationModule->startNotification();
+    }
     saveRecentCache();
 }
 
@@ -3486,8 +3498,11 @@ void publishFrame(const uint8_t *payload)
     if (!report.displayComplete && displayComplete)
         recentCacheDirty.store(true);
     report.displayComplete |= displayComplete;
-    if (firstDisplay && displayed && externalNotificationModule)
-        externalNotificationModule->startNotification();
+    if (firstDisplay && displayed) {
+        wakeScreenForAlert(channelIndex);
+        if (externalNotificationModule)
+            externalNotificationModule->startNotification();
+    }
 
     const bool needsForwarding = shouldForward(report);
     if (needsForwarding && pendingReports.size() < MAX_PENDING_REPORTS) {
@@ -3608,8 +3623,11 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
             cancelMatchingReport(id);
         }
         if (!report.displayComplete && publishChat(part.text, packet.from, packet.channel, loRa, packet.id)) {
-            if (report.displayedParts == 0 && externalNotificationModule)
-                externalNotificationModule->startNotification();
+            if (report.displayedParts == 0) {
+                wakeScreenForAlert(packet.channel);
+                if (externalNotificationModule)
+                    externalNotificationModule->startNotification();
+            }
             report.displayedParts |= 1;
             report.displayComplete = true;
             recentCacheDirty.store(true);
@@ -3644,8 +3662,12 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
         publishIncoming(*incoming);
         incomingReports.erase(incoming);
     } else if (loRa && !pendingReports.empty()) {
-        if (const auto queued = queuedPacket.load(); queued && service->cancelSending(queued))
+        if (const auto queued = queuedPacket.load(); queued && service->cancelSending(queued)) {
             queuedPacket.store(0);
+            auto &front = pendingReports.front();
+            front.nextPart = 0;
+            front.due = now + static_cast<uint32_t>(random(FORWARD_WAIT_MS + 1));
+        }
     }
     wakeForwarding();
 }
