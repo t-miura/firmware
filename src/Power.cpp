@@ -31,6 +31,7 @@
 #include "sleep.h"
 #ifdef ARCH_ESP32
 // #include <driver/adc.h>
+#include <esp32-hal-i2c.h>
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
 #include <esp_adc/adc_oneshot.h>
@@ -2039,6 +2040,7 @@ bool Power::cw2015Init()
 // the power thread before writing it off.
 #define BQ27220_INIT_ATTEMPTS 3
 #define BQ27220_RETRY_INTERVAL_MS (60 * 1000)
+#define BQ27220_I2C_TIMEOUT_MS 50
 
 /**
  * Adapter class for BQ25896/BQ27220 Lipo battery charger.
@@ -2048,27 +2050,61 @@ bool Power::cw2015Init()
 class LipoCharger : public HasBatteryLevel
 {
   private:
-    BQ27220 *bq = nullptr;
+#ifdef HAS_BQ27220
+    bool gaugeReady = false;
     uint8_t gaugeAttemptsLeft = BQ27220_INIT_ATTEMPTS;
     uint32_t lastGaugeAttemptMs = 0;
 
-    // An aborted transfer leaves the i2c_master driver holding a stale transaction, which
-    // the next transfer trips over. Deleting the bus frees it along with the interrupt.
-    void recoverI2CBus()
+    static bool probeGauge()
     {
 #ifdef ARCH_ESP32
-        LOG_WARN("BQ27220 I2C recovery: stopping shared Wire bus");
-        if (!Wire.end()) {
-            LOG_ERROR("BQ27220 I2C recovery failed: Wire.end()");
-            return;
-        }
-        if (!Wire.begin(I2C_SDA, I2C_SCL)) {
-            LOG_ERROR("BQ27220 I2C recovery failed: Wire.begin()");
-            return;
-        }
-        LOG_INFO("BQ27220 I2C recovery succeeded");
+        // Use esp32-hal-i2c directly to hold the bus lock atomically across threads/cores.
+        return i2cWrite(0, BQ27220_I2C_ADDRESS, nullptr, 0, BQ27220_I2C_TIMEOUT_MS) == ESP_OK;
+#else
+        Wire.beginTransmission(BQ27220_I2C_ADDRESS);
+        return Wire.endTransmission() == 0;
 #endif
     }
+
+    static bool readGaugeU16(uint8_t reg, uint16_t &out)
+    {
+        uint8_t buf[2] = {0, 0};
+#ifdef ARCH_ESP32
+        size_t rxCount = 0;
+        if (i2cWriteReadNonStop(0, BQ27220_I2C_ADDRESS, &reg, 1, buf, sizeof(buf), BQ27220_I2C_TIMEOUT_MS, &rxCount) != ESP_OK ||
+            rxCount != sizeof(buf)) {
+            return false;
+        }
+#else
+        Wire.beginTransmission(BQ27220_I2C_ADDRESS);
+        Wire.write(reg);
+        if (Wire.endTransmission(true) != 0)
+            return false;
+        if (Wire.requestFrom(BQ27220_I2C_ADDRESS, static_cast<uint8_t>(sizeof(buf))) != sizeof(buf) || Wire.available() < 2)
+            return false;
+        buf[0] = Wire.read();
+        buf[1] = Wire.read();
+#endif
+        out = static_cast<uint16_t>((static_cast<uint16_t>(buf[1]) << 8) | buf[0]);
+        return true;
+    }
+
+    static bool writeGaugeSubCmd(uint16_t subCmd)
+    {
+        const uint8_t buf[3] = {
+            CommandControl,
+            static_cast<uint8_t>(subCmd & 0xFF),
+            static_cast<uint8_t>((subCmd >> 8) & 0xFF),
+        };
+#ifdef ARCH_ESP32
+        return i2cWrite(0, BQ27220_I2C_ADDRESS, buf, sizeof(buf), BQ27220_I2C_TIMEOUT_MS) == ESP_OK;
+#else
+        Wire.beginTransmission(BQ27220_I2C_ADDRESS);
+        Wire.write(buf, sizeof(buf));
+        return Wire.endTransmission(true) == 0;
+#endif
+    }
+#endif
 
   public:
     /**
@@ -2123,7 +2159,8 @@ class LipoCharger : public HasBatteryLevel
     /// Bring up the BQ27220 fuel gauge, unless it is already up or out of attempts
     void gaugeRunOnce()
     {
-        if (bq != nullptr || gaugeAttemptsLeft == 0)
+#ifdef HAS_BQ27220
+        if (gaugeReady || gaugeAttemptsLeft == 0)
             return;
         if (gaugeAttemptsLeft < BQ27220_INIT_ATTEMPTS &&
             Throttle::isWithinTimespanMs(lastGaugeAttemptMs, BQ27220_RETRY_INTERVAL_MS))
@@ -2132,29 +2169,57 @@ class LipoCharger : public HasBatteryLevel
         lastGaugeAttemptMs = millis();
         gaugeAttemptsLeft--;
 
-        // Cheap probe first: a silent gauge costs one transaction instead of the
-        // multi-second unseal/reset/provision sequence inside init().
-        Wire.beginTransmission(BQ27220_I2C_ADDRESS);
-        if (Wire.endTransmission() != 0) {
+        // Probe first: an absent or sleeping gauge costs one transaction.
+        if (!probeGauge()) {
             LOG_WARN("BQ27220 not responding at 0x%x", BQ27220_I2C_ADDRESS);
             return;
         }
 
-        bq = new BQ27220;
-        bq->setDefaultCapacity(BQ27220_DESIGN_CAPACITY);
-
-        if (bq->init()) {
-            LOG_DEBUG("BQ27220 design capacity: %d", bq->getDesignCapacity());
-            LOG_DEBUG("BQ27220 fullCharge capacity: %d", bq->getFullChargeCapacity());
-            LOG_DEBUG("BQ27220 remaining capacity: %d", bq->getRemainingCapacity());
+        // Verify the BQ27220 identity and exit any stale CFGUPDATE without issuing a
+        // hardware reset or overwriting Data Memory with foreign CEDV tables.
+        if (!writeGaugeSubCmd(Control_DEVICE_NUMBER)) {
+            LOG_WARN("BQ27220 device ID request failed (%d retries left)", (int)gaugeAttemptsLeft);
+            return;
+        }
+        delay(15);
+        uint16_t devId = 0;
+        if (!readGaugeU16(CommandMACData, devId) || devId != BQ27220_DEVICE_ID) {
+            LOG_WARN("BQ27220 unexpected device ID 0x%04x (%d retries left)", devId, (int)gaugeAttemptsLeft);
             return;
         }
 
-        delete bq;
-        bq = nullptr;
-        // init() bails out mid-sequence, so hand the next bus user a sane driver state.
-        recoverI2CBus();
-        LOG_WARN("BQ27220 init failed (%d retries left), use BQ25896 for battery state", (int)gaugeAttemptsLeft);
+        BQ27220OperationStatus opStatus = {};
+        if (!readGaugeU16(CommandOperationStatus, opStatus.full) || opStatus.full == 0xFFFF) {
+            LOG_WARN("BQ27220 operation status read failed (%d retries left)", (int)gaugeAttemptsLeft);
+            return;
+        }
+        if (opStatus.reg.CFGUPDATE) {
+            if (!writeGaugeSubCmd(Control_EXIT_CFG_UPDATE)) {
+                LOG_WARN("BQ27220 exit CFGUPDATE failed (%d retries left)", (int)gaugeAttemptsLeft);
+                return;
+            }
+            delay(50);
+            if (!readGaugeU16(CommandOperationStatus, opStatus.full) || opStatus.full == 0xFFFF || opStatus.reg.CFGUPDATE) {
+                LOG_WARN("BQ27220 stuck in CFGUPDATE (%d retries left)", (int)gaugeAttemptsLeft);
+                return;
+            }
+        }
+        if (!opStatus.reg.INITCOMP) {
+            LOG_WARN("BQ27220 init not complete yet (%d retries left)", (int)gaugeAttemptsLeft);
+            return;
+        }
+        if (opStatus.reg.SEC != Bq27220OperationStatusSecSealed && writeGaugeSubCmd(Control_SEALED)) {
+            delay(5);
+        }
+
+        gaugeReady = true;
+        uint16_t mv = 0, design = 0, full = 0, rem = 0;
+        (void)readGaugeU16(CommandVoltage, mv);
+        (void)readGaugeU16(CommandDesignCapacity, design);
+        (void)readGaugeU16(CommandFullChargeCapacity, full);
+        (void)readGaugeU16(CommandRemainingCapacity, rem);
+        LOG_INFO("BQ27220 ready: voltage=%u mV design=%u mAh full=%u mAh rem=%u mAh", mv, design, full, rem);
+#endif
     }
 
     /**
@@ -2170,7 +2235,15 @@ class LipoCharger : public HasBatteryLevel
     /**
      * The raw voltage of the battery in millivolts, or NAN if unknown
      */
-    virtual uint16_t getBattVoltage() override { return bq ? bq->getVoltage() : PPM->getBattVoltage(); }
+    virtual uint16_t getBattVoltage() override
+    {
+#ifdef HAS_BQ27220
+        uint16_t mv = 0;
+        if (gaugeReady && readGaugeU16(CommandVoltage, mv) && mv > 0 && mv != 0xFFFF)
+            return mv;
+#endif
+        return PPM->getBattVoltage();
+    }
 
     /**
      * return true if there is a battery installed in this unit
@@ -2188,15 +2261,19 @@ class LipoCharger : public HasBatteryLevel
     virtual bool isCharging() override
     {
         bool isCharging = PPM->isCharging();
-        if (bq) {
+#ifdef HAS_BQ27220
+        if (gaugeReady) {
+            uint16_t val = 0;
             if (isCharging) {
-                LOG_TRACE("BQ27220 time to full charge: %d min", bq->getTimeToFull());
-            } else {
-                if (!PPM->isVbusIn()) {
-                    LOG_TRACE("BQ27220 time to empty: %d min (%d mAh)", bq->getTimeToEmpty(), bq->getRemainingCapacity());
-                }
+                if (readGaugeU16(CommandTimeToFull, val))
+                    LOG_TRACE("BQ27220 time to full charge: %u min", val);
+            } else if (!PPM->isVbusIn()) {
+                uint16_t rem = 0;
+                if (readGaugeU16(CommandTimeToEmpty, val) && readGaugeU16(CommandRemainingCapacity, rem))
+                    LOG_TRACE("BQ27220 time to empty: %u min (%u mAh)", val, rem);
             }
         }
+#endif
         return isCharging;
     }
 };

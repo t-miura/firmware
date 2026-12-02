@@ -676,6 +676,9 @@ esp_sleep_wakeup_cause_t doLightSleep(uint64_t sleepMsec) // FIXME, use a more r
 #endif
 #ifdef KB_INT
     gpio_wakeup_disable((gpio_num_t)KB_INT);
+#if !KB_INT_WAKE_ON_HIGH
+    gpio_intr_disable((gpio_num_t)KB_INT);
+#endif
 #endif
 #ifdef BOARD_PCA9535_INT
     gpio_wakeup_disable((gpio_num_t)BOARD_PCA9535_INT);
