@@ -70,9 +70,6 @@
 #define DAC_I2S_DIN 17
 #define DAC_I2S_MCLK 10
 
-// gyroscope BHI260AP
-#define HAS_BHI260AP
-
 // battery charger BQ25896
 #define HAS_PPM 1
 #define XPOWERS_CHIP_BQ25896
