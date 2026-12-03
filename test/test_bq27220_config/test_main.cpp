@@ -428,6 +428,117 @@ void test_invalid_args_rejected_early(void)
     TEST_ASSERT_EQUAL(static_cast<int>(SyncStatus::InvalidArgs), static_cast<int>(verifyAndSync(mock.bus(), profile).status));
 }
 
+void test_persist_record_roundtrip_and_crc_checks(void)
+{
+    Profile profile = {};
+    const PersistedState original = {1500, 1365, 7};
+    uint8_t buf[PERSIST_RECORD_SIZE] = {};
+    TEST_ASSERT_TRUE(encodePersistedState(original, buf, sizeof(buf)));
+
+    PersistedState decoded = {};
+    TEST_ASSERT_TRUE(decodePersistedState(buf, sizeof(buf), profile, decoded));
+    TEST_ASSERT_EQUAL_UINT16(1500, decoded.designCapacityMah);
+    TEST_ASSERT_EQUAL_UINT16(1365, decoded.learnedFccMah);
+    TEST_ASSERT_EQUAL_UINT16(7, decoded.totalCycles);
+
+    // Flip 1 bit in payload -> CRC mismatch must reject.
+    uint8_t corrupt[PERSIST_RECORD_SIZE] = {};
+    std::memcpy(corrupt, buf, sizeof(buf));
+    corrupt[8] ^= 0x01u;
+    TEST_ASSERT_FALSE(decodePersistedState(corrupt, sizeof(corrupt), profile, decoded));
+
+    // Wrong magic -> reject.
+    std::memcpy(corrupt, buf, sizeof(buf));
+    corrupt[0] ^= 0xFFu;
+    TEST_ASSERT_FALSE(decodePersistedState(corrupt, sizeof(corrupt), profile, decoded));
+
+    // Wrong design capacity (e.g. different board/pack) -> reject.
+    Profile otherPack = profile;
+    otherPack.designCapacityMah = 1400;
+    TEST_ASSERT_FALSE(decodePersistedState(buf, sizeof(buf), otherPack, decoded));
+
+    // Out-of-range learned FCC (below minValidFccMah or above designCapacityMah) -> reject.
+    const PersistedState tooLow = {1500, 499, 1};
+    TEST_ASSERT_TRUE(encodePersistedState(tooLow, buf, sizeof(buf)));
+    TEST_ASSERT_FALSE(decodePersistedState(buf, sizeof(buf), profile, decoded));
+
+    const PersistedState tooHigh = {1500, 3000, 1};
+    TEST_ASSERT_TRUE(encodePersistedState(tooHigh, buf, sizeof(buf)));
+    TEST_ASSERT_FALSE(decodePersistedState(buf, sizeof(buf), profile, decoded));
+
+    // Buffer too short -> reject.
+    TEST_ASSERT_FALSE(encodePersistedState(original, buf, PERSIST_RECORD_SIZE - 1));
+    TEST_ASSERT_FALSE(decodePersistedState(buf, PERSIST_RECORD_SIZE - 1, profile, decoded));
+}
+
+void test_por_seeds_fcc_from_persisted_value(void)
+{
+    MockBq27220 mock; // Boots at TI ROM defaults (3000 mAh / 3000 mAh)
+    Profile profile = {};
+    profile.seedFccMah = 1360;
+
+    const SyncResult res = verifyAndSync(mock.bus(), profile);
+    TEST_ASSERT_EQUAL(static_cast<int>(SyncStatus::Updated), static_cast<int>(res.status));
+    TEST_ASSERT_TRUE(res.seededFcc);
+    TEST_ASSERT_EQUAL_UINT16(3000, res.fccBefore);
+    TEST_ASSERT_EQUAL_UINT16(1360, res.fccAfter);
+    TEST_ASSERT_EQUAL_UINT16(1360, mock.getDmU16(DM_FULL_CHARGE_CAPACITY));
+
+    // Out-of-range seedFccMah falls back safely to designCapacityMah.
+    MockBq27220 mock2;
+    profile.seedFccMah = 2500;
+    const SyncResult res2 = verifyAndSync(mock2.bus(), profile);
+    TEST_ASSERT_EQUAL(static_cast<int>(SyncStatus::Updated), static_cast<int>(res2.status));
+    TEST_ASSERT_EQUAL_UINT16(1500, res2.fccAfter);
+}
+
+void test_warm_boot_prefers_live_fcc_over_seed(void)
+{
+    MockBq27220 mock;
+    Profile profile = {};
+    profile.seedFccMah = 1360;
+    mock.loadConfiguredProfile(profile, 1320);
+    mock.setDmU16(DM_OP_CONFIG_B, static_cast<uint16_t>(profile.opConfigB | 0x0800u));
+
+    const SyncResult res = verifyAndSync(mock.bus(), profile);
+    TEST_ASSERT_EQUAL(static_cast<int>(SyncStatus::Verified), static_cast<int>(res.status));
+    TEST_ASSERT_EQUAL_UINT16(1320, res.fccAfter);
+    TEST_ASSERT_EQUAL_UINT16(1320, mock.getDmU16(DM_FULL_CHARGE_CAPACITY));
+    TEST_ASSERT_EQUAL_UINT32(0, mock.enterCfgCount);
+}
+
+void test_should_persist_hysteresis_and_cycles(void)
+{
+    Profile profile = {};
+    PersistedState persisted = {};
+    PersistedState next = {};
+
+    // Fresh cell at design capacity, 0 cycles -> no spurious flash write.
+    TEST_ASSERT_FALSE(shouldPersistState(profile, false, persisted, 1500, 1500, 0, 0, next));
+    // Sub-threshold drift (< 10 mAh) with no new cycle -> skipped.
+    TEST_ASSERT_FALSE(shouldPersistState(profile, false, persisted, 1500, 1491, 0, 0, next));
+    // Learned drop >= 10 mAh -> persisted!
+    TEST_ASSERT_TRUE(shouldPersistState(profile, false, persisted, 1500, 1440, 1, 0, next));
+    TEST_ASSERT_EQUAL_UINT16(1500, next.designCapacityMah);
+    TEST_ASSERT_EQUAL_UINT16(1440, next.learnedFccMah);
+    TEST_ASSERT_EQUAL_UINT16(1, next.totalCycles);
+
+    // Subsequent check with same FCC & cycle count -> skipped.
+    persisted = next;
+    TEST_ASSERT_FALSE(shouldPersistState(profile, true, persisted, 1500, 1440, 1, 1, next));
+    TEST_ASSERT_FALSE(shouldPersistState(profile, true, persisted, 1500, 1435, 1, 1, next));
+
+    // After a POR (gauge CycleCount reset to 0 -> 1), cumulative totalCycles increments from 1 -> 2.
+    TEST_ASSERT_TRUE(shouldPersistState(profile, true, persisted, 1500, 1438, 1, 0, next));
+    TEST_ASSERT_EQUAL_UINT16(1438, next.learnedFccMah);
+    TEST_ASSERT_EQUAL_UINT16(2, next.totalCycles);
+
+    // Mid-session POR (DesignCapacity=3000) or out-of-range FCC -> never persisted.
+    TEST_ASSERT_FALSE(shouldPersistState(profile, true, persisted, 3000, 1400, 2, 1, next));
+    TEST_ASSERT_FALSE(shouldPersistState(profile, true, persisted, 1500, 3000, 2, 1, next));
+    TEST_ASSERT_FALSE(shouldPersistState(profile, true, persisted, 1500, 400, 2, 1, next));
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -440,6 +551,10 @@ void setup()
     RUN_TEST(test_bad_mac_echo_aborts_read_safely);
     RUN_TEST(test_unseal_lockout_fails_without_cfgupdate);
     RUN_TEST(test_invalid_args_rejected_early);
+    RUN_TEST(test_persist_record_roundtrip_and_crc_checks);
+    RUN_TEST(test_por_seeds_fcc_from_persisted_value);
+    RUN_TEST(test_warm_boot_prefers_live_fcc_over_seed);
+    RUN_TEST(test_should_persist_hysteresis_and_cycles);
     exit(UNITY_END());
 }
 

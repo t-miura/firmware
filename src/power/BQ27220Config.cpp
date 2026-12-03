@@ -323,7 +323,10 @@ SyncResult verifyAndSync(const Bus &bus, const Profile &profile)
     }
 
     if (!fccValid) {
-        if (!writeAndVerifyDm(bus, DM_FULL_CHARGE_CAPACITY, 2, profile.designCapacityMah)) {
+        const uint16_t seedFcc = (profile.seedFccMah >= profile.minValidFccMah && profile.seedFccMah <= profile.designCapacityMah)
+                                     ? profile.seedFccMah
+                                     : profile.designCapacityMah;
+        if (!writeAndVerifyDm(bus, DM_FULL_CHARGE_CAPACITY, 2, seedFcc)) {
             cleanupCfgUpdate(bus);
             result.status = SyncStatus::WriteFailed;
             result.failedAddress = DM_FULL_CHARGE_CAPACITY;
@@ -377,6 +380,108 @@ const char *syncStatusName(SyncStatus status)
         return "exit_cfg_failed";
     }
     return "unknown";
+}
+
+uint32_t computeCrc32(const uint8_t *data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            const uint32_t mask = (crc & 1u) ? 0xEDB88320u : 0u;
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    return ~crc;
+}
+
+static void putLe16(uint8_t *dst, uint16_t v)
+{
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+static void putLe32(uint8_t *dst, uint32_t v)
+{
+    dst[0] = static_cast<uint8_t>(v & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+static uint16_t getLe16(const uint8_t *src)
+{
+    return static_cast<uint16_t>((static_cast<uint16_t>(src[1]) << 8) | src[0]);
+}
+
+static uint32_t getLe32(const uint8_t *src)
+{
+    return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) | (static_cast<uint32_t>(src[2]) << 16) |
+           (static_cast<uint32_t>(src[3]) << 24);
+}
+
+bool encodePersistedState(const PersistedState &state, uint8_t *out, size_t outLen)
+{
+    if (!out || outLen < PERSIST_RECORD_SIZE || state.designCapacityMah == 0 || state.learnedFccMah == 0)
+        return false;
+
+    putLe32(out + 0, PERSIST_MAGIC);
+    putLe16(out + 4, PERSIST_VERSION);
+    putLe16(out + 6, state.designCapacityMah);
+    putLe16(out + 8, state.learnedFccMah);
+    putLe16(out + 10, state.totalCycles);
+    putLe32(out + 12, computeCrc32(out, 12));
+    return true;
+}
+
+bool decodePersistedState(const uint8_t *in, size_t inLen, const Profile &profile, PersistedState &out)
+{
+    if (!in || inLen < PERSIST_RECORD_SIZE || profile.designCapacityMah == 0 || profile.minValidFccMah == 0 ||
+        profile.minValidFccMah > profile.designCapacityMah)
+        return false;
+
+    if (getLe32(in + 0) != PERSIST_MAGIC || getLe16(in + 4) != PERSIST_VERSION)
+        return false;
+
+    if (computeCrc32(in, 12) != getLe32(in + 12))
+        return false;
+
+    const uint16_t designCap = getLe16(in + 6);
+    const uint16_t learnedFcc = getLe16(in + 8);
+    const uint16_t totalCycles = getLe16(in + 10);
+    if (designCap != profile.designCapacityMah || learnedFcc < profile.minValidFccMah || learnedFcc > profile.designCapacityMah)
+        return false;
+
+    out.designCapacityMah = designCap;
+    out.learnedFccMah = learnedFcc;
+    out.totalCycles = totalCycles;
+    return true;
+}
+
+bool shouldPersistState(const Profile &profile, bool hasPersisted, const PersistedState &persisted, uint16_t liveDesignCap,
+                        uint16_t liveFcc, uint16_t liveCycles, uint16_t lastObservedCycles, PersistedState &nextOut)
+{
+    if (profile.designCapacityMah == 0 || profile.minValidFccMah == 0 || profile.minValidFccMah > profile.designCapacityMah)
+        return false;
+    if (liveDesignCap != profile.designCapacityMah)
+        return false;
+    if (liveFcc < profile.minValidFccMah || liveFcc > profile.designCapacityMah)
+        return false;
+
+    const uint16_t refFcc = hasPersisted ? persisted.learnedFccMah : profile.designCapacityMah;
+    const uint16_t fccDelta =
+        (liveFcc >= refFcc) ? static_cast<uint16_t>(liveFcc - refFcc) : static_cast<uint16_t>(refFcc - liveFcc);
+    const uint16_t cycleDelta = (liveCycles > lastObservedCycles) ? static_cast<uint16_t>(liveCycles - lastObservedCycles) : 0;
+
+    if (fccDelta < FCC_PERSIST_DELTA_MAH && cycleDelta == 0)
+        return false;
+
+    const uint32_t baseCycles = hasPersisted ? persisted.totalCycles : lastObservedCycles;
+    const uint32_t sumCycles = baseCycles + cycleDelta;
+    nextOut.designCapacityMah = profile.designCapacityMah;
+    nextOut.learnedFccMah = liveFcc;
+    nextOut.totalCycles = (sumCycles > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(sumCycles);
+    return true;
 }
 
 } // namespace meshtastic::bq27220

@@ -18,6 +18,7 @@
 #include "MessageStore.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
+#include "SafeFile.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include "WaypointStore.h"
@@ -1335,6 +1336,7 @@ void Power::readPowerStatus()
         if (low_voltage_counter)
             LOG_DEBUG("Low voltage counter: %d/%d", low_voltage_counter, LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN);
         if (shutdownNow) {
+            lipoChargerFlush();
             LOG_INFO("Low voltage detected, trigger deep sleep");
             powerFSM.trigger(EVENT_LOW_BATTERY);
         }
@@ -2097,6 +2099,8 @@ static_assert(BQ27220_TAPER_CURRENT_MA > BQ25896_TERM_CURRENT_MA,
 #define BQ27220_INIT_ATTEMPTS 3
 #define BQ27220_RETRY_INTERVAL_MS (60 * 1000)
 #define BQ27220_I2C_TIMEOUT_MS 50
+#define BQ27220_PERSIST_PATH "/prefs/bq27220.dat"
+#define BQ27220_PERSIST_CHECK_INTERVAL_MS (15UL * 60UL * 1000UL)
 
 /**
  * Adapter class for BQ25896/BQ27220 Lipo battery charger.
@@ -2114,6 +2118,11 @@ class LipoCharger : public HasBatteryLevel
     bool gaugeSocReady = false;
     uint8_t gaugeConfigAttemptsLeft = BQ27220_INIT_ATTEMPTS;
     uint32_t lastGaugeConfigAttemptMs = 0;
+    bool persistedLoaded = false;
+    bool hasPersistedState = false;
+    meshtastic::bq27220::PersistedState persistedState = {};
+    uint16_t lastObservedCycles = 0;
+    uint32_t lastPersistCheckMs = 0;
 #endif
 
     static bool probeGauge()
@@ -2178,6 +2187,75 @@ class LipoCharger : public HasBatteryLevel
     }
 
 #ifdef BQ27220_USE_GAUGE_SOC
+    meshtastic::bq27220::Profile makeGaugeProfile() const
+    {
+        meshtastic::bq27220::Profile profile = {};
+        profile.designCapacityMah = BQ27220_DESIGN_CAPACITY;
+        profile.minValidFccMah = BQ27220_DESIGN_CAPACITY / 3;
+        profile.seedFccMah = hasPersistedState ? persistedState.learnedFccMah : 0;
+        profile.taperCurrentMa = BQ27220_TAPER_CURRENT_MA;
+        return profile;
+    }
+
+    void loadPersistedState(const meshtastic::bq27220::Profile &profile)
+    {
+        if (persistedLoaded)
+            return;
+        persistedLoaded = true;
+#ifdef FSCom
+        uint8_t buf[meshtastic::bq27220::PERSIST_RECORD_SIZE] = {};
+        size_t bytesRead = 0;
+        bool exists = false;
+        {
+            concurrency::LockGuard g(spiLock);
+            exists = FSCom.exists(BQ27220_PERSIST_PATH);
+            if (exists) {
+                File f = FSCom.open(BQ27220_PERSIST_PATH, FILE_O_READ);
+                if (f) {
+                    bytesRead = f.read(buf, sizeof(buf));
+                    f.close();
+                }
+            }
+        }
+        if (!exists)
+            return;
+        meshtastic::bq27220::PersistedState decoded = {};
+        if (bytesRead == sizeof(buf) && meshtastic::bq27220::decodePersistedState(buf, bytesRead, profile, decoded)) {
+            hasPersistedState = true;
+            persistedState = decoded;
+            LOG_INFO("BQ27220 loaded persisted FCC seed: %u mAh (cycles=%u)", decoded.learnedFccMah, decoded.totalCycles);
+        } else {
+            LOG_WARN("BQ27220 ignoring invalid persisted state at %s", BQ27220_PERSIST_PATH);
+        }
+#else
+        (void)profile;
+#endif
+    }
+
+    bool savePersistedState(const meshtastic::bq27220::PersistedState &state) const
+    {
+#ifdef FSCom
+        uint8_t buf[meshtastic::bq27220::PERSIST_RECORD_SIZE] = {};
+        if (!meshtastic::bq27220::encodePersistedState(state, buf, sizeof(buf)))
+            return false;
+
+        {
+            concurrency::LockGuard g(spiLock);
+            FSCom.mkdir("/prefs");
+        }
+        SafeFile file(BQ27220_PERSIST_PATH, true);
+        size_t written = 0;
+        {
+            concurrency::LockGuard g(spiLock);
+            written = file.write(buf, sizeof(buf));
+        }
+        return (written == sizeof(buf)) && file.close();
+#else
+        (void)state;
+        return false;
+#endif
+    }
+
     void syncGaugeConfig()
     {
         if (!gaugeReady || gaugeSocReady || gaugeConfigAttemptsLeft == 0)
@@ -2189,6 +2267,10 @@ class LipoCharger : public HasBatteryLevel
         lastGaugeConfigAttemptMs = millis();
         gaugeConfigAttemptsLeft--;
 
+        meshtastic::bq27220::Profile profile = makeGaugeProfile();
+        loadPersistedState(profile);
+        profile.seedFccMah = hasPersistedState ? persistedState.learnedFccMah : 0;
+
         const meshtastic::bq27220::Bus bus = {
             nullptr,
             [](void *, const uint8_t *data, size_t len) { return writeGaugeBytes(data, len); },
@@ -2197,18 +2279,16 @@ class LipoCharger : public HasBatteryLevel
             [](void *, uint32_t us) { delayMicroseconds(us); },
         };
 
-        meshtastic::bq27220::Profile profile = {};
-        profile.designCapacityMah = BQ27220_DESIGN_CAPACITY;
-        profile.minValidFccMah = BQ27220_DESIGN_CAPACITY / 3;
-        profile.taperCurrentMa = BQ27220_TAPER_CURRENT_MA;
-
         const auto res = meshtastic::bq27220::verifyAndSync(bus, profile);
         if (res.ok()) {
             gaugeSocReady = true;
-            uint16_t soc = 0;
+            uint16_t soc = 0, cycles = 0;
             BQ27220BatteryStatus battStatus = {};
             (void)readGaugeU16(CommandStateOfCharge, soc);
             (void)readGaugeU16(CommandBatteryStatus, battStatus.full);
+            if (readGaugeU16(CommandCycleCount, cycles))
+                lastObservedCycles = cycles;
+            lastPersistCheckMs = millis();
             if (res.status == meshtastic::bq27220::SyncStatus::Verified) {
                 LOG_INFO("BQ27220 config verified (warm boot, skipped CFGUPDATE): fcc=%u mAh soc=%u%% fc=%d", res.fccAfter, soc,
                          (int)battStatus.reg.FC);
@@ -2221,6 +2301,46 @@ class LipoCharger : public HasBatteryLevel
         } else {
             LOG_WARN("BQ27220 config sync failed: %s addr=0x%04x (%d retries left); using OCV fallback",
                      meshtastic::bq27220::syncStatusName(res.status), res.failedAddress, (int)gaugeConfigAttemptsLeft);
+        }
+    }
+
+    void checkAndPersistGaugeState(bool forceNow)
+    {
+        if (!gaugeReady || !gaugeSocReady)
+            return;
+        if (!forceNow && Throttle::isWithinTimespanMs(lastPersistCheckMs, BQ27220_PERSIST_CHECK_INTERVAL_MS))
+            return;
+
+        lastPersistCheckMs = millis();
+
+        uint16_t liveDesign = 0, liveFcc = 0, liveCycles = 0;
+        if (!readGaugeU16(CommandDesignCapacity, liveDesign) || !readGaugeU16(CommandFullChargeCapacity, liveFcc) ||
+            !readGaugeU16(CommandCycleCount, liveCycles))
+            return;
+
+        const meshtastic::bq27220::Profile profile = makeGaugeProfile();
+        if (liveDesign != profile.designCapacityMah) {
+            LOG_WARN("BQ27220 mid-session POR detected (design=%u mAh != %u); re-syncing", liveDesign, profile.designCapacityMah);
+            gaugeSocReady = false;
+            gaugeConfigAttemptsLeft = 1;
+            if (!forceNow)
+                syncGaugeConfig();
+            return;
+        }
+
+        meshtastic::bq27220::PersistedState nextState = {};
+        if (meshtastic::bq27220::shouldPersistState(profile, hasPersistedState, persistedState, liveDesign, liveFcc, liveCycles,
+                                                    lastObservedCycles, nextState)) {
+            if (savePersistedState(nextState)) {
+                hasPersistedState = true;
+                persistedState = nextState;
+                lastObservedCycles = liveCycles;
+                LOG_INFO("BQ27220 persisted learned state: fcc=%u mAh cycles=%u", nextState.learnedFccMah, nextState.totalCycles);
+            } else {
+                LOG_WARN("BQ27220 failed to persist learned state to %s", BQ27220_PERSIST_PATH);
+            }
+        } else if (liveCycles < lastObservedCycles) {
+            lastObservedCycles = liveCycles;
         }
     }
 #endif
@@ -2368,8 +2488,18 @@ class LipoCharger : public HasBatteryLevel
 #ifdef BQ27220_USE_GAUGE_SOC
         if (!gaugeSocReady) {
             syncGaugeConfig();
+        } else {
+            checkAndPersistGaugeState(false);
         }
 #endif
+#endif
+    }
+
+    /// Persist learned gauge state immediately if changed (e.g. before low-battery deep sleep)
+    void flushGaugeState()
+    {
+#if defined(HAS_BQ27220) && defined(BQ27220_USE_GAUGE_SOC)
+        checkAndPersistGaugeState(true);
 #endif
     }
 
@@ -2465,6 +2595,12 @@ void Power::lipoChargerRetry()
     lipoCharger.gaugeRunOnce();
 }
 
+/// Flush learned fuel-gauge state before low-battery shutdown if changed
+void Power::lipoChargerFlush()
+{
+    lipoCharger.flushGaugeState();
+}
+
 #else
 /**
  * The Lipo battery level sensor is unavailable - default to AnalogBatteryLevel
@@ -2475,6 +2611,7 @@ bool Power::lipoChargerInit()
 }
 
 void Power::lipoChargerRetry() {}
+void Power::lipoChargerFlush() {}
 #endif
 
 #ifdef HELTEC_MESH_SOLAR

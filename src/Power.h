@@ -135,6 +135,8 @@ class Power : public concurrency::OSThread
     bool lipoChargerInit();
     /// Retry a fuel gauge that did not come up during setup
     void lipoChargerRetry();
+    /// Flush learned fuel-gauge state before low-battery shutdown if changed
+    void lipoChargerFlush();
     /// Setup a meshSolar battery sensor
     bool meshSolarInit();
     /// Setup a serial battery sensor

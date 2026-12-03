@@ -67,6 +67,8 @@ struct Bus {
 struct Profile {
     uint16_t designCapacityMah = 1500;
     uint16_t minValidFccMah = 500;
+    /// Optional persisted learned FCC used to seed 0x929D on POR/OOR; 0 falls back to designCapacityMah.
+    uint16_t seedFccMah = 0;
     uint16_t designVoltageMv = 3700;
     uint16_t chargingVoltageMv = 4200;
     uint16_t chargeTermVoltageMv = 100;
@@ -79,6 +81,18 @@ struct Profile {
     uint16_t fixedEdv2Mv = 3500;
     uint8_t smoothingConfig = 0x0D;
     uint8_t hibernateCurrentLsbMa = 0;
+};
+
+// Host-side persistence format for surviving BQ27220 UVLO / battery-disconnect POR resets.
+static constexpr uint32_t PERSIST_MAGIC = 0x37325142u; // "BQ27" little-endian
+static constexpr uint16_t PERSIST_VERSION = 1;
+static constexpr size_t PERSIST_RECORD_SIZE = 16;
+static constexpr uint16_t FCC_PERSIST_DELTA_MAH = 10;
+
+struct PersistedState {
+    uint16_t designCapacityMah = 0;
+    uint16_t learnedFccMah = 0;
+    uint16_t totalCycles = 0;
 };
 
 enum class SyncStatus : uint8_t {
@@ -123,5 +137,19 @@ bool decodeDmValue(const uint8_t *bytes, uint8_t size, uint16_t &out);
 SyncResult verifyAndSync(const Bus &bus, const Profile &profile);
 
 const char *syncStatusName(SyncStatus status);
+
+/// Standard IEEE 802.3 CRC-32 over data[0..len-1].
+uint32_t computeCrc32(const uint8_t *data, size_t len);
+
+/// Serialize PersistedState to a fixed 16-byte little-endian buffer with trailing CRC-32.
+bool encodePersistedState(const PersistedState &state, uint8_t *out, size_t outLen);
+
+/// Validate and deserialize a 16-byte buffer against magic, version, CRC-32, and profile bounds.
+bool decodePersistedState(const uint8_t *in, size_t inLen, const Profile &profile, PersistedState &out);
+
+/// Decide whether live gauge readings warrant a flash write and compute the updated PersistedState.
+/// Rejects mid-session POR readings (liveDesignCap != profile.designCapacityMah) and out-of-range FCC.
+bool shouldPersistState(const Profile &profile, bool hasPersisted, const PersistedState &persisted, uint16_t liveDesignCap,
+                        uint16_t liveFcc, uint16_t liveCycles, uint16_t lastObservedCycles, PersistedState &nextOut);
 
 } // namespace meshtastic::bq27220
