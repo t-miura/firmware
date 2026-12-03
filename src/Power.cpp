@@ -1171,6 +1171,28 @@ bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uin
     return counter > LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN;
 }
 
+int ocvVoltageToPercent(uint16_t packMv, const uint16_t *ocv, size_t count, uint8_t numCells)
+{
+    if (!ocv || count < 2 || numCells == 0)
+        return -1;
+
+    const uint16_t cellMv = packMv / numCells;
+    if (cellMv >= ocv[0])
+        return 100;
+
+    const float stepPct = 100.0f / static_cast<float>(count - 1);
+    for (size_t i = 1; i < count; i++) {
+        if (ocv[i - 1] <= ocv[i])
+            return -1;
+        if (ocv[i] <= cellMv) {
+            const float frac = static_cast<float>(cellMv - ocv[i]) / static_cast<float>(ocv[i - 1] - ocv[i]);
+            const float soc = stepPct * (static_cast<float>(count - 1 - i) + frac);
+            return clamp(static_cast<int>(soc), 0, 100);
+        }
+    }
+    return 0;
+}
+
 /// Reads power status to powerStatus singleton.
 //
 // TODO(girts): move this and other axp stuff to power.h/power.cpp.
@@ -1191,9 +1213,10 @@ void Power::readPowerStatus()
 #endif
         if (hasBattery) {
             batteryVoltageMv = batteryLevel->getBattVoltage();
-            // If the AXP192 returns a valid battery percentage, use it
-            if (batteryLevel->getBatteryPercent() >= 0) {
-                batteryChargePercent = batteryLevel->getBatteryPercent();
+            // If the battery sensor returns a valid battery percentage, use it
+            const int percent = batteryLevel->getBatteryPercent();
+            if (percent >= 0) {
+                batteryChargePercent = percent;
             } else {
                 // If the AXP192 returns a percentage less than 0, the feature is either
                 // not supported or there is an error In that case, we compute an
@@ -2036,6 +2059,24 @@ bool Power::cw2015Init()
 
 #if defined(HAS_PPM) && HAS_PPM
 
+#ifndef BQ25896_CHARGE_TARGET_MV
+#define BQ25896_CHARGE_TARGET_MV 4288
+#endif
+#ifndef BQ25896_CHARGE_CURRENT_MA
+#define BQ25896_CHARGE_CURRENT_MA 1024
+#endif
+
+static_assert(BQ25896_CHARGE_TARGET_MV >= 3840 && BQ25896_CHARGE_TARGET_MV <= 4608 && (BQ25896_CHARGE_TARGET_MV % 16) == 0,
+              "BQ25896_CHARGE_TARGET_MV must be a 16 mV step in [3840, 4608]");
+static_assert(BQ25896_CHARGE_CURRENT_MA >= 0 && BQ25896_CHARGE_CURRENT_MA <= 3008 && (BQ25896_CHARGE_CURRENT_MA % 64) == 0,
+              "BQ25896_CHARGE_CURRENT_MA must be a 64 mA step in [0, 3008]");
+#ifdef BQ25896_TERM_CURRENT_MA
+static_assert(BQ25896_TERM_CURRENT_MA >= 64 && BQ25896_TERM_CURRENT_MA <= 1024 && (BQ25896_TERM_CURRENT_MA % 64) == 0,
+              "BQ25896_TERM_CURRENT_MA must be a 64 mA step in [64, 1024]");
+static_assert(BQ25896_TERM_CURRENT_MA >= 256 || BQ25896_CHARGE_TARGET_MV <= 4208,
+              "Low BQ25896_TERM_CURRENT_MA (< 256 mA) must be paired with BQ25896_CHARGE_TARGET_MV <= 4208 mV");
+#endif
+
 // The gauge is soldered on, so a failed init means wedged rather than absent - retry from
 // the power thread before writing it off.
 #define BQ27220_INIT_ATTEMPTS 3
@@ -2127,15 +2168,26 @@ class LipoCharger : public HasBatteryLevel
                 // PPM->disableCurrentLimitPin();
 
                 // Set the charging target voltage, Range:3840 ~ 4608mV ,step:16 mV
-                PPM->setChargeTargetVoltage(4288);
+                if (!PPM->setChargeTargetVoltage(BQ25896_CHARGE_TARGET_MV)) {
+                    LOG_WARN("PPM BQ25896 failed to set VREG=%u mV", (unsigned)BQ25896_CHARGE_TARGET_MV);
+                }
 
                 // Set the precharge current , Range: 64mA ~ 1024mA ,step:64mA
                 // PPM->setPrechargeCurr(64);
 
+#ifdef BQ25896_TERM_CURRENT_MA
+                // Set the charge termination current, Range: 64mA ~ 1024mA ,step:64mA
+                if (!PPM->setTerminationCurr(BQ25896_TERM_CURRENT_MA)) {
+                    LOG_WARN("PPM BQ25896 failed to set ITERM=%u mA", (unsigned)BQ25896_TERM_CURRENT_MA);
+                }
+#endif
+
                 // The premise is that limit pin is disabled, or it will
                 // only follow the maximum charging current set by limit pin.
-                // Set the charging current , Range:0~5056mA ,step:64mA
-                PPM->setChargerConstantCurr(1024);
+                // Set the charging current , Range:0~3008mA ,step:64mA
+                if (!PPM->setChargerConstantCurr(BQ25896_CHARGE_CURRENT_MA)) {
+                    LOG_WARN("PPM BQ25896 failed to set ICHG=%u mA", (unsigned)BQ25896_CHARGE_CURRENT_MA);
+                }
 
                 // To obtain voltage data, the ADC must be enabled first
                 PPM->enableMeasure();
@@ -2144,6 +2196,9 @@ class LipoCharger : public HasBatteryLevel
                 // If there is no battery connected, do not turn on the charging
                 // function
                 PPM->enableCharge();
+
+                LOG_INFO("PPM BQ25896 configured: VREG=%u mV ICHG=%u mA ITERM=%u mA status=%s", PPM->getChargeTargetVoltage(),
+                         PPM->getChargerConstantCurr(), PPM->getTerminationCurr(), PPM->getChargeStatusString());
             } else {
                 LOG_WARN("PPM BQ25896 init failed");
                 delete PPM;
@@ -2213,12 +2268,16 @@ class LipoCharger : public HasBatteryLevel
         }
 
         gaugeReady = true;
-        uint16_t mv = 0, design = 0, full = 0, rem = 0;
+        uint16_t mv = 0, design = 0, full = 0, rem = 0, rawCurr = 0, rawAvgCurr = 0;
         (void)readGaugeU16(CommandVoltage, mv);
         (void)readGaugeU16(CommandDesignCapacity, design);
         (void)readGaugeU16(CommandFullChargeCapacity, full);
         (void)readGaugeU16(CommandRemainingCapacity, rem);
-        LOG_INFO("BQ27220 ready: voltage=%u mV design=%u mAh full=%u mAh rem=%u mAh", mv, design, full, rem);
+        const bool hasCurr = readGaugeU16(CommandCurrent, rawCurr);
+        const bool hasAvgCurr = readGaugeU16(CommandAverageCurrent, rawAvgCurr);
+        LOG_INFO("BQ27220 ready: voltage=%u mV design=%u mAh full=%u mAh rem=%u mAh curr=%d mA avg=%d mA", mv, design, full, rem,
+                 hasCurr ? static_cast<int>(static_cast<int16_t>(rawCurr)) : 0,
+                 hasAvgCurr ? static_cast<int>(static_cast<int16_t>(rawAvgCurr)) : 0);
 #endif
     }
 
@@ -2227,9 +2286,17 @@ class LipoCharger : public HasBatteryLevel
      */
     virtual int getBatteryPercent() override
     {
+#ifdef LIPO_CHARGER_USE_OCV_PERCENT
+        static constexpr uint16_t kOcv[NUM_OCV_POINTS] = {OCV_ARRAY};
+        const uint16_t mv = getBattVoltage();
+        if (mv == 0)
+            return -1;
+        return ocvVoltageToPercent(mv, kOcv, NUM_OCV_POINTS, NUM_CELLS);
+#else
         return -1;
         // return bq->getChargePercent(); // don't use BQ27220 for battery percent,
         // it is not calibrated
+#endif
     }
 
     /**

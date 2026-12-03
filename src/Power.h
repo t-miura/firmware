@@ -39,6 +39,9 @@ static constexpr uint8_t LOW_VOLTAGE_READINGS_BEFORE_SHUTDOWN = LOW_VOLTAGE_SHUT
 /// Advance the low-battery shutdown counter by one reading; true once the device should deep sleep.
 bool updateLowVoltageCounter(uint8_t &counter, bool hasBattery, bool hasUsb, uint16_t battMv, uint16_t cutoffMv);
 
+/// Estimate state of charge (0..100, or -1 on invalid inputs) via piecewise-linear interpolation over an OCV table.
+int ocvVoltageToPercent(uint16_t packMv, const uint16_t *ocv, size_t count, uint8_t numCells);
+
 #if HAS_TELEMETRY && !MESHTASTIC_EXCLUDE_ENVIRONMENTAL_SENSOR
 #include "modules/Telemetry/Sensor/nullSensor.h"
 #if __has_include(<Adafruit_INA219.h>)

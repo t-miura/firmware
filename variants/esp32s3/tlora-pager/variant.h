@@ -77,6 +77,11 @@
 // battery charger BQ25896
 #define HAS_PPM 1
 #define XPOWERS_CHIP_BQ25896
+// Cap fast charge <= 0.5C (750 mA) for the 1500 mAh cell; pair 128 mA ITERM with 4208 mV VREG
+#define BQ25896_CHARGE_TARGET_MV 4208
+#define BQ25896_CHARGE_CURRENT_MA 704
+#define BQ25896_TERM_CURRENT_MA 128
+#define LIPO_CHARGER_USE_OCV_PERCENT 1
 
 // battery quality management BQ27220
 #define HAS_BQ27220 1
