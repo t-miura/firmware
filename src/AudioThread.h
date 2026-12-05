@@ -1,10 +1,7 @@
 #pragma once
-#include "PowerFSM.h"
-#include "SPILock.h"
 #include "UptimeClock.h"
-#include "concurrency/OSThread.h"
+#include "concurrency/LockGuard.h"
 #include "configuration.h"
-#include "main.h"
 #include "mesh/Throttle.h"
 #include "sleep.h"
 #include <memory>
@@ -33,8 +30,6 @@ extern PCA95X5_CLS io;
 #include "platform/esp32/ExtensionIOMCP23017.h"
 #endif
 
-#define AUDIO_THREAD_INTERVAL_MS 100
-
 #ifndef AUDIO_OUTPUT_GAIN
 #define AUDIO_OUTPUT_GAIN 0.2f
 #endif
@@ -43,89 +38,168 @@ extern PCA95X5_CLS io;
 #define AUDIO_MAX_RTTTL_GAIN 1.0f
 #endif
 
-class AudioThread : public concurrency::OSThread
+class AudioThread
 {
   public:
-    AudioThread() : OSThread("Audio")
+    AudioThread()
     {
-        initOutput();
+        audioOut.SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
+        audioOut.SetGain(AUDIO_OUTPUT_GAIN);
+        if (xTaskCreate(runTask, "Audio", 4096, this, 2, &task) != pdPASS) {
+            LOG_ERROR("Failed to create Audio FreeRTOS task");
+            task = nullptr;
+        }
 #ifdef ARCH_ESP32
-        preflightObserver.observe(&preflightSleep);
+        sleepObserver.observe(&preflightSleep);
 #endif
     }
 
     void beginRttl(const void *data, uint32_t len)
     {
-        const float gain = rtttlGain(data, len);
-        ampEnable(gain > 0.0f);
-        setCPUFast(true);
-        audioOut->SetGain(gain);
-        rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
-        i2sRtttl = std::unique_ptr<AudioGeneratorRTTTL>(new AudioGeneratorRTTTL());
-#ifdef AUDIO_RTTTL_SAMPLE_RATE
-        i2sRtttl->SetRate(AUDIO_RTTTL_SAMPLE_RATE);
-#endif
-        if (i2sRtttl->begin(rtttlFile.get(), audioOut.get()))
-            playLeadIn();
+        concurrency::LockGuard guard(&playbackLock);
+        if (task && !i2sRtttl && startRttl(data, len))
+            xTaskNotifyGive(task);
     }
 
-    // Also handles actually playing the RTTTL, needs to be called in loop
+    void playRttlBlocking(const void *data, uint32_t len)
+    {
+        concurrency::LockGuard guard(&playbackLock);
+        if (i2sRtttl || !startRttl(data, len))
+            return;
+        while (serviceRttl())
+            vTaskDelay(1);
+    }
+
     bool isPlaying()
     {
-        if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
-            if (i2sRtttl->loop())
-                return true;
-            // Drain queued DMA frames at natural end-of-song before stop() zeroes the buffer.
-            audioOut->flush();
-        }
-        return false;
+        concurrency::LockGuard guard(&playbackLock);
+        return i2sRtttl != nullptr;
     }
 
     void stop()
     {
-        if (i2sRtttl != nullptr) {
-            i2sRtttl->stop();
-            i2sRtttl = nullptr;
-        }
-
-        rtttlFile = nullptr;
-
-        setCPUFast(false);
-        ampEnable(false);
+        concurrency::LockGuard guard(&playbackLock);
+        stopRttl();
     }
 
     void readAloud(const char *text)
     {
-        if (i2sRtttl != nullptr) {
-            i2sRtttl->stop();
-            i2sRtttl = nullptr;
-        }
-
+        concurrency::LockGuard guard(&playbackLock);
+        stopRttl();
         ampEnable(true);
-        if (audioOut->begin())
+#ifdef AUDIO_AMP_SETTLE_MS
+        delay(AUDIO_AMP_SETTLE_MS);
+#endif
+        if (audioOut.begin())
             playLeadIn();
         auto sam = std::unique_ptr<ESP8266SAM>(new ESP8266SAM);
-        sam->Say(audioOut.get(), text);
+        sam->Say(&audioOut, text);
         setCPUFast(false);
-        audioOut->stop();
+        audioOut.stop();
         ampEnable(false);
     }
 
-  protected:
-    int32_t runOnce() override
-    {
-        canSleep = true; // Assume we should not keep the board awake
+  private:
+#ifdef AUDIO_RTTTL_SAMPLE_RATE
+    static constexpr int SAMPLE_RATE = AUDIO_RTTTL_SAMPLE_RATE;
+#else
+    static constexpr int SAMPLE_RATE = 22050;
+#endif
+    static constexpr int DMA_BUFFER_COUNT = 8;
+    static constexpr int DMA_FRAMES_PER_BUFFER = 128; // Configured by AudioOutputI2S.
+    static constexpr uint32_t DMA_DRAIN_MS =
+        (DMA_BUFFER_COUNT * DMA_FRAMES_PER_BUFFER * 1000 + SAMPLE_RATE - 1) / SAMPLE_RATE + 1;
 
-        // if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
-        //     i2sRtttl->loop();
-        // }
-        return AUDIO_THREAD_INTERVAL_MS;
+    class RtttlOutput : public AudioOutputI2S
+    {
+      public:
+        RtttlOutput() : AudioOutputI2S(1, EXTERNAL_I2S, DMA_BUFFER_COUNT) {}
+
+        bool ConsumeSample(int16_t sample[2]) override
+        {
+            full = !AudioOutputI2S::ConsumeSample(sample);
+            return !full;
+        }
+
+        bool full = false;
+    };
+
+    bool startRttl(const void *data, uint32_t len)
+    {
+        const float gain = rtttlGain(data, len);
+        ampEnable(gain > 0.0f);
+#ifdef AUDIO_AMP_SETTLE_MS
+        ampEnabledAt = Time::getMillis();
+#endif
+        setCPUFast(true);
+        audioOut.SetGain(gain);
+        rtttlFile = std::make_unique<AudioFileSourcePROGMEM>(data, len);
+        i2sRtttl = std::make_unique<AudioGeneratorRTTTL>();
+        i2sRtttl->SetRate(SAMPLE_RATE);
+        if (!i2sRtttl->begin(rtttlFile.get(), &audioOut)) {
+            stopRttl();
+            return false;
+        }
+        if (gain > 0.0f)
+            playLeadIn();
+        return true;
     }
 
-  private:
+    void stopRttl()
+    {
+        if (!i2sRtttl)
+            return;
+
+        i2sRtttl->stop();
+        i2sRtttl.reset();
+        rtttlFile.reset();
+        setCPUFast(false);
+        ampEnable(false);
+    }
+
+    bool serviceRttl()
+    {
+        if (!i2sRtttl)
+            return false;
+
+        if (i2sRtttl->isRunning()) {
+#ifdef AUDIO_AMP_SETTLE_MS
+            if (!Throttle::hasElapsed(ampEnabledAt, AUDIO_AMP_SETTLE_MS))
+                return true;
+#endif
+            // The library yields after each note, even if the DMA queue has room.
+            audioOut.full = false;
+            while (i2sRtttl->loop()) {
+                if (audioOut.full)
+                    return true;
+            }
+            drainStarted = Time::getMillis();
+        } else if (Throttle::hasElapsed(drainStarted, DMA_DRAIN_MS)) {
+            // Stopping clears the DMA queue, so wait for the last note to play.
+            stopRttl();
+            return false;
+        }
+        return true;
+    }
+
+    static void runTask(void *arg)
+    {
+        auto &audio = *static_cast<AudioThread *>(arg);
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            for (;;) {
+                {
+                    concurrency::LockGuard guard(&audio.playbackLock);
+                    if (!audio.serviceRttl())
+                        break;
+                }
+                vTaskDelay(1);
+            }
+        }
+    }
+
 #ifdef ARCH_ESP32
-    int preflight(void *deepSleep) { return (!deepSleep && i2sRtttl != nullptr && i2sRtttl->isRunning()) ? 1 : 0; }
-    CallbackObserver<AudioThread, void *> preflightObserver{this, &AudioThread::preflight};
+    int onSleep(void *deepSleep) { return (!deepSleep && isPlaying()) ? 1 : 0; }
 #endif
 
     static bool parseRtttlVolume(const char *rtttl, uint32_t len, uint32_t &volume)
@@ -175,21 +249,17 @@ class AudioThread : public concurrency::OSThread
     }
 
     // Amps like the NS4150 need time to leave shutdown, longer when the enable is an I/O expander write.
-    // Without a variant's AUDIO_AMP_SETTLE_MS the short system tones are over before any audio gets out.
+    // Settling is handled non-blockingly in serviceRttl() for RTTTL and via delay() in readAloud().
     static void ampEnable(bool on)
     {
 #ifdef AUDIO_AMP_ENABLE
         AUDIO_AMP_ENABLE(on);
-#ifdef AUDIO_AMP_SETTLE_MS
-        if (on)
-            delay(AUDIO_AMP_SETTLE_MS);
-#endif
 #else
         (void)on;
 #endif
     }
 
-    // A codec that swallows its first frames after power-up defines AUDIO_TAKE_LEAD_IN_MS() (consume-once).
+    // A codec that swallows its first frames after power-up defines AUDIO_TAKE_LEAD_IN_MS().
     void playLeadIn()
     {
 #ifdef AUDIO_TAKE_LEAD_IN_MS
@@ -199,23 +269,24 @@ class AudioThread : public concurrency::OSThread
         const uint32_t until = Time::timerEndsAtMillis(leadInMs);
         int16_t silence[2] = {0, 0};
         while (!Throttle::deadlinePassed(until)) {
-            if (!audioOut->ConsumeSample(silence))
+            if (!audioOut.ConsumeSample(silence))
                 delay(1);
         }
 #endif
     }
 
-    void initOutput()
-    {
-        audioOut = std::unique_ptr<AudioOutputI2S>(new AudioOutputI2S(1, AudioOutputI2S::EXTERNAL_I2S));
-        audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
-        audioOut->SetGain(AUDIO_OUTPUT_GAIN);
-    };
-
-    std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl = nullptr;
-    std::unique_ptr<AudioOutputI2S> audioOut = nullptr;
-
-    std::unique_ptr<AudioFileSourcePROGMEM> rtttlFile = nullptr;
+    concurrency::Lock playbackLock;
+    TaskHandle_t task = nullptr;
+#ifdef ARCH_ESP32
+    CallbackObserver<AudioThread, void *> sleepObserver{this, &AudioThread::onSleep};
+#endif
+    RtttlOutput audioOut;
+    std::unique_ptr<AudioFileSourcePROGMEM> rtttlFile;
+    std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl;
+#ifdef AUDIO_AMP_SETTLE_MS
+    uint32_t ampEnabledAt = 0;
+#endif
+    uint32_t drainStarted = 0;
 };
 
 #endif

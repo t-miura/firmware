@@ -104,6 +104,7 @@
 #define EXPANDS_KB_RST (2)
 // AudioThread powers the amp on/off around playback via this (opt-in) hook.
 #define AUDIO_AMP_ENABLE(on) io.digitalWrite(EXPANDS_AMP_EN, (on) ? HIGH : LOW)
+#define AUDIO_AMP_SETTLE_MS 150 // NS4150B typical startup is 120 ms.
 // Allow the XL9555-switched speaker amp to leave shutdown while I2S clocks settle before note #1.
 #define AUDIO_TAKE_LEAD_IN_MS() 250U
 #define EXPANDS_LORA_EN (3)

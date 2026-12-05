@@ -68,6 +68,8 @@ TLoraPagerKeyboard::TLoraPagerKeyboard()
     : TCA8418KeyboardBase(_TCA8418_ROWS, _TCA8418_COLS), modifierFlag(0), last_modifier_time(0), last_key(UINT8_MAX),
       next_key(UINT8_MAX), last_tap(0L), char_idx(0), tap_interval(0)
 {
+    pinMode(KB_BL_PIN, OUTPUT);
+    digitalWrite(KB_BL_PIN, LOW);
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
     ledcAttach(KB_BL_PIN, LEDC_BACKLIGHT_FREQ, LEDC_BACKLIGHT_BIT_WIDTH);
 #else
@@ -80,8 +82,6 @@ TLoraPagerKeyboard::TLoraPagerKeyboard()
 void TLoraPagerKeyboard::reset(void)
 {
     TCA8418KeyboardBase::reset();
-    pinMode(KB_BL_PIN, OUTPUT);
-    digitalWrite(KB_BL_PIN, LOW);
     setBacklight(false);
 }
 
@@ -92,7 +92,10 @@ void TLoraPagerKeyboard::trigger()
     if (count == 0)
         return;
     for (uint8_t i = 0; i < count; ++i) {
-        uint8_t k = readRegister(TCA8418_REG_KEY_EVENT_A + i);
+        // KEY_EVENT_A pops the oldest event and shifts the FIFO.
+        uint8_t k = readRegister(TCA8418_REG_KEY_EVENT_A);
+        if (k == 0)
+            break;
         uint8_t key = k & 0x7F;
         if (k & 0x80) {
             pressed(key);

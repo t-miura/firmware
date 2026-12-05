@@ -95,14 +95,7 @@ void playTonesRTTTL(const ToneDuration *tone_durations, int size)
         snprintf(noteStr, sizeof(noteStr), "%s%d%s", i ? "," : "", dur, note);
         strncat(rtttl, noteStr, sizeof(rtttl) - strlen(rtttl) - 1);
     }
-    // trailing rest flushes the last note out of the I2S DMA buffer before teardown
-    strncat(rtttl, ",32p", sizeof(rtttl) - strlen(rtttl) - 1);
-
-    audioThread->beginRttl(rtttl, strlen(rtttl));
-    while (audioThread->isPlaying()) {
-        delay(10);
-    }
-    audioThread->stop(); // release I2S so the amp goes silent instead of looping the last buffer
+    audioThread->playRttlBlocking(rtttl, strlen(rtttl));
 }
 #endif
 

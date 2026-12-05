@@ -8,6 +8,9 @@
 #include "comms/PacketServer.h"
 #include "graphics/DeviceScreen.h"
 #include "graphics/driver/DisplayDriverConfig.h"
+#if defined(T_LORA_PAGER)
+#include "graphics/driver/DisplayDriver.h"
+#endif
 #if HAS_MUI_MIRROR
 #include "NodeDB.h"
 #include "graphics/DisplayMirror.h"
@@ -18,9 +21,11 @@
 #include "util/ISpiLock.h"
 
 #if defined(HAS_QZSS_DCR)
+#include "UptimeClock.h"
 #include "generated/ui_320x240/screens.h"
 #include "generated/ui_320x240/styles.h"
 #include "gps/QzssDcr.h"
+#include "mesh/Throttle.h"
 #include <vector>
 #if defined(T_DECK) || defined(T_LORA_PAGER)
 #include "gps/GPS.h"
@@ -366,8 +371,10 @@ void updateQzssSettingsLabel()
 #if defined(T_DECK) || defined(T_LORA_PAGER)
 void closeRescanPopup()
 {
-    if (rescanPopup)
+    if (rescanPopup && !lv_obj_is_hidden(rescanPopup)) {
+        lv_obj_set_hidden(rescanPopup, true);
         lv_obj_delete_async(rescanPopup);
+    }
 }
 
 void closeRescanPopupOnEscape(lv_event_t *event)
@@ -411,7 +418,7 @@ void addRescanPopupDoneButton(const char *buttonText)
     lv_group_focus_obj(rescanPopupDone);
     lv_obj_add_event_cb(rescanPopupDone, closeRescanPopupOnEscape, LV_EVENT_KEY, nullptr);
     lv_obj_add_event_cb(rescanPopupDone, closeRescanPopupOnCancel, LV_EVENT_CANCEL, nullptr);
-    lv_obj_add_event_cb(rescanPopupDone, closeRescanPopupOnCancel, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(rescanPopupDone, [](lv_event_t *) { closeRescanPopup(); }, LV_EVENT_CLICKED, nullptr);
 }
 
 void ensureRescanPopup()
@@ -483,23 +490,32 @@ void showRescanPopup(const char *text, bool searching)
     addRescanPopupDoneButton(searching ? "Close" : "Done");
 }
 
+void updateRescanButton()
+{
+    if (!qzssRescanButton)
+        return;
+
+    if (rescanInProgress)
+        lv_obj_add_state(qzssRescanButton, LV_STATE_DISABLED);
+    else
+        lv_obj_clear_state(qzssRescanButton, LV_STATE_DISABLED);
+    if (qzssRescanButtonLabel)
+        lv_label_set_text(qzssRescanButtonLabel, rescanInProgress ? "Searching M10..." : "Reset M10");
+}
+
 void updateRescanStatus()
 {
     if (!rescanInProgress || !gps)
         return;
 
     const auto status = gps->getM10ResetStatus();
-    const bool timedOut = (millis() - rescanStartedAtMs) >= 25000UL;
+    const bool timedOut = Throttle::hasElapsed(rescanStartedAtMs, 25000);
     if ((status == GPS::M10ResetStatus::Requested || status == GPS::M10ResetStatus::Running) && !timedOut)
         return;
 
     rescanInProgress = false;
-    if (qzssRescanButton)
-        lv_obj_clear_state(qzssRescanButton, LV_STATE_DISABLED);
-    if (qzssRescanButtonLabel)
-        lv_label_set_text(qzssRescanButtonLabel, "Reset M10");
-
-    if (!rescanPopup)
+    updateRescanButton();
+    if (!rescanPopup || lv_obj_is_hidden(rescanPopup))
         return;
 
     if (status == GPS::M10ResetStatus::Complete) {
@@ -519,26 +535,17 @@ void updateRescanStatus()
 
 void requestM10ResetFromSettings()
 {
-    if (gps && gps->requestM10Reset()) {
+    const bool requested = gps && gps->requestM10Reset();
+    const auto status = gps ? gps->getM10ResetStatus() : GPS::M10ResetStatus::Unavailable;
+    if (requested || status == GPS::M10ResetStatus::Requested || status == GPS::M10ResetStatus::Running) {
         rescanInProgress = true;
-        rescanStartedAtMs = millis();
-        if (qzssRescanButton)
-            lv_obj_add_state(qzssRescanButton, LV_STATE_DISABLED);
-        if (qzssRescanButtonLabel)
-            lv_label_set_text(qzssRescanButtonLabel, "Searching M10...");
+        rescanStartedAtMs = Time::getMillis();
+        updateRescanButton();
         showRescanPopup("Searching M10 baud rates...", true);
         return;
     }
 
-    if (gps && (gps->getM10ResetStatus() == GPS::M10ResetStatus::Requested ||
-                gps->getM10ResetStatus() == GPS::M10ResetStatus::Running)) {
-        rescanInProgress = true;
-        rescanStartedAtMs = millis();
-        showRescanPopup("Searching M10 baud rates...", true);
-        return;
-    }
-
-    const bool unavailable = !gps || gps->getM10ResetStatus() == GPS::M10ResetStatus::Unavailable;
+    const bool unavailable = status == GPS::M10ResetStatus::Unavailable;
     showRescanPopup(unavailable ? "GPS unavailable" : "M10 reset unavailable", false);
 }
 
@@ -673,12 +680,10 @@ void openQzssSettings(lv_event_t *event)
     lv_obj_remove_flag(qzssRescanButton, LV_OBJ_FLAG_SCROLLABLE);
     add_style_settings_button_style(qzssRescanButton);
     lv_obj_set_style_shadow_width(qzssRescanButton, 0, LV_PART_MAIN);
-    lv_obj_set_size(qzssRescanButton, 208, 28);
+    lv_obj_set_size(qzssRescanButton, LV_SIZE_CONTENT, 28);
     lv_obj_align(qzssRescanButton, LV_ALIGN_BOTTOM_MID, 0, -35);
     qzssRescanButtonLabel = lv_label_create(qzssRescanButton);
-    lv_label_set_text(qzssRescanButtonLabel, rescanInProgress ? "Searching M10..." : "Reset M10");
-    if (rescanInProgress)
-        lv_obj_add_state(qzssRescanButton, LV_STATE_DISABLED);
+    updateRescanButton();
     lv_obj_center(qzssRescanButtonLabel);
     lv_group_add_obj(qzssGroup, qzssRescanButton);
     lv_obj_add_event_cb(qzssRescanButton, closeQzssOnEscape, LV_EVENT_KEY, nullptr);
@@ -737,8 +742,8 @@ void addQzssSettings()
     if (!group)
         return;
 #if defined(T_DECK)
-    // Match LVGL's standard dropdown height instead of the timezone panel's compact override.
-    lv_obj_set_style_max_height(lv_dropdown_get_list(objects.settings_tzzone), LV_DPI_DEF * 2, LV_PART_MAIN);
+    // Keep the bottom action row close to the timezone picker.
+    lv_obj_set_height(objects.settings_timezone, 160);
 #endif
     added = true;
 
@@ -865,6 +870,18 @@ void tft_task_handler(void *param = nullptr)
     }
 }
 
+void startTftTask(void)
+{
+    if (!deviceScreen)
+        return;
+
+#if defined(ARCH_ESP32)
+    xTaskCreatePinnedToCore(tft_task_handler, "tft", TFT_TASK_STACK_SIZE, NULL, 1, NULL, 0);
+#elif defined(ARCH_PORTDUINO)
+    std::thread *tft_task = new std::thread([] { tft_task_handler(); });
+#endif
+}
+
 void tftSetup(void)
 {
 #ifdef SENSECAP_INDICATOR
@@ -962,6 +979,12 @@ void tftSetup(void)
 #endif
 
     if (deviceScreen) {
+#if defined(T_LORA_PAGER)
+        if (auto *displayDriver = deviceScreen->getDisplayDriver()) {
+            // Paint the boot screen immediately without starting input polling during early I2C init.
+            lv_refr_now(displayDriver->getDisplay());
+        }
+#endif
 #if HAS_MUI_MIRROR
         // LVGL is up and the UI task has not started, which DisplayMirror::start needs
         DisplayMirror::start(deviceScreen->getDisplayDriver());
@@ -984,11 +1007,11 @@ void tftSetup(void)
         }
         tftSleepObserver->observe(&notifyLightSleep);
         endSleepObserver->observe(&notifyLightSleepEnd);
-        xTaskCreatePinnedToCore(tft_task_handler, "tft", TFT_TASK_STACK_SIZE, NULL, 1, NULL, 0);
-#elif defined(ARCH_PORTDUINO)
-        std::thread *tft_task = new std::thread([] { tft_task_handler(); });
 #endif
     }
+#if !defined(T_LORA_PAGER)
+    startTftTask();
+#endif
 }
 
 #endif

@@ -3,9 +3,11 @@
 #if !defined(ARCH_STM32WL) && !MESHTASTIC_EXCLUDE_I2C && defined(HAS_BHI260AP) && __has_include(<SensorBHI260AP.hpp>)
 #define BOSCH_BHI260_KLIO
 
+#include "UptimeClock.h"
 #include "detect/ScanI2CTwoWire.h"
 #include "mesh/Throttle.h"
 #include <BoschFirmware.h>
+#include <cstring>
 
 #ifdef BHI260AP_INT
 static volatile bool BHI_IRQ = false;
@@ -21,7 +23,9 @@ void BHI260APSensor::onWristTilt(uint8_t, const uint8_t *, uint32_t, uint64_t *,
 
 bool BHI260APSensor::init()
 {
-    LOG_WARN("Initializing BHI260AP sensor %u", deviceAddress());
+    const uint32_t startedAt = Time::getMillis();
+    const auto address = static_cast<unsigned>(deviceAddress());
+    LOG_INFO("Initializing BHI260AP sensor at 0x%02x", address);
     sensor.setFirmware(bosch_firmware_image, bosch_firmware_size, bosch_firmware_type);
     sensor.setBootFromFlash(bosch_firmware_type);
     if (sensor.begin(*ScanI2CTwoWire::fetchI2CBus(device.address), deviceAddress())) {
@@ -59,10 +63,14 @@ bool BHI260APSensor::init()
         }
 
         stepCounterReady = stepCounter->enable(1.0, 0);
-        LOG_DEBUG("BHI260AP init ok");
+        if (!stepCounterReady)
+            LOG_WARN("BHI260AP step counter unavailable");
+        LOG_INFO("BHI260AP init ok after %lu ms", static_cast<unsigned long>(Time::getMillis() - startedAt));
         return true;
     }
-    LOG_DEBUG("BHI260AP init failed");
+    const char *error = sensor.getError();
+    LOG_WARN("BHI260AP init failed at 0x%02x after %lu ms (SensorLib %.*s)", address,
+             static_cast<unsigned long>(Time::getMillis() - startedAt), static_cast<int>(std::strcspn(error, "\n")), error);
     return false;
 }
 

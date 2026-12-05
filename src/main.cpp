@@ -192,6 +192,9 @@ PCA95X5_CLS io;
 
 #if HAS_TFT
 extern void tftSetup(void);
+#if defined(T_LORA_PAGER)
+extern void startTftTask(void);
+#endif
 #endif
 
 #ifdef HAS_UDP_MULTICAST
@@ -1218,6 +1221,11 @@ void setup()
         LOG_DEBUG("Tracker/Sensor: Skip start melody");
     else
         playStartMelody();
+
+#if HAS_TFT && defined(T_LORA_PAGER)
+    // Start the MUI LVGL task after boot-time I2C initialization finishes to avoid bus contention.
+    startTftTask();
+#endif
 
 #if !MESHTASTIC_EXCLUDE_MQTT
     mqttInit();

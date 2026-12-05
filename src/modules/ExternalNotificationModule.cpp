@@ -99,7 +99,6 @@ int32_t ExternalNotificationModule::runOnce()
         uint32_t delay = EXT_NOTIFICATION_MODULE_OUTPUT_MS;
         bool isRtttlPlaying = rtttl::isPlaying();
 #ifdef HAS_I2S
-        // audioThread->isPlaying() also handles actually playing the RTTTL, needs to be called in loop
         const bool isI2sPlaying = audioThread->isPlaying();
         isRtttlPlaying = isRtttlPlaying || isI2sPlaying;
 #endif
@@ -310,7 +309,7 @@ void ExternalNotificationModule::setExternalState(uint8_t index, bool on)
 
 #ifdef HAS_DRV2605
     // Program alert waveform right before go() so keyboard click effects don't leave slot 0 overwritten.
-    if (index == 1 && on &&
+    if (index == 1 && on && vibrationArmed &&
         (moduleConfig.external_notification.alert_message_vibra || moduleConfig.external_notification.alert_bell_vibra)) {
         loadDrv2605AlertWaveform();
         drv.go();
@@ -358,6 +357,7 @@ void ExternalNotificationModule::stopNow()
     // Clearing isNagging disarms the cycle; nagCycleCutoff is never read without it.
     isNagging = false;
     buzzerShouldAlert = false;
+    vibrationArmed = false;
 
 #ifdef HAS_I2S
     // GPIO0 is used as mclk for I2S audio and set to OUTPUT by the sound library
@@ -566,6 +566,7 @@ void ExternalNotificationModule::triggerBuzzerOutput()
 
 void ExternalNotificationModule::triggerVibraOutput()
 {
+    vibrationArmed = true;
     setExternalState(1, true);
 }
 
