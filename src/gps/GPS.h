@@ -319,6 +319,7 @@ class GPS : private concurrency::OSThread
 
 #if defined(HAS_QZSS_DCR)
     std::atomic<bool> qzssDcrConfigPending{false};
+    std::atomic<uint8_t> qzssDcrConfigRetries{0};
     bool m10QzssReceptionEnabled = false;
 #if defined(ARCH_ESP32)
     bool qzssUartWakeInstalled = false;

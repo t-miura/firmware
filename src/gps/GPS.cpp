@@ -1052,6 +1052,19 @@ bool GPS::continueM10Setup()
     const uint32_t now = Time::getMillis();
 #if defined(HAS_QZSS_DCR)
     const bool settingQzss = step.data == _message_VALSET_QZSS_DCR_ENABLE;
+    // Skip enabling PSMOO power-save during M10 setup when QZSS L1S reception is active;
+    // entering PSMOO before step 12 can cause warm-locked receivers (e.g. T-Deck without GPS_RST)
+    // to miss the subsequent QZSS CFG-VALSET packet.
+    if (m10SetupPhase == M10SetupPhase::Settling && QzssDcr::isEnabled() &&
+        (step.data == _message_VALSET_PM_RAM || step.data == _message_VALSET_PM_BBR)) {
+        if (++m10CommandIndex == array_count(commands)) {
+            m10SetupPhase = M10SetupPhase::Idle;
+            m10CommandIndex = 0;
+            return true;
+        }
+        currentDelay = 1;
+        return false;
+    }
 #endif
     if (m10SetupPhase == M10SetupPhase::Settling) {
         if (!Throttle::deadlinePassedAt(now, m10Deadline)) {
@@ -1063,7 +1076,6 @@ bool GPS::continueM10Setup()
         const uint8_t *data = step.data;
 #if defined(HAS_QZSS_DCR)
         if (settingQzss) {
-            qzssDcrConfigPending.store(false);
             m10QzssReceptionEnabled = QzssDcr::isEnabled();
             if (!m10QzssReceptionEnabled)
                 data = _message_VALSET_QZSS_DCR_DISABLE;
@@ -1092,12 +1104,25 @@ bool GPS::continueM10Setup()
 
     if (response != GNSS_RESPONSE_OK) {
         LOG_WARN(failMessage, step.description);
+#if defined(HAS_QZSS_DCR)
+        if (settingQzss) {
+            qzssDcrConfigRetries.store(0);
+            qzssDcrConfigPending.store(true);
+        }
+#endif
     } else if (step.id == 0x09) {
         LOG_INFO("GNSS module config saved");
     }
 #if defined(HAS_QZSS_DCR)
     else if (settingQzss) {
         LOG_INFO("QZSS L1S/SFRBX/NAV-SAT config ACK: %s", m10QzssReceptionEnabled ? "enabled" : "disabled");
+        if (QzssDcr::isEnabled() == m10QzssReceptionEnabled) {
+            qzssDcrConfigRetries.store(0);
+            qzssDcrConfigPending.store(false);
+        } else {
+            qzssDcrConfigRetries.store(0);
+            qzssDcrConfigPending.store(true);
+        }
     }
 #endif
 
@@ -2066,22 +2091,52 @@ int32_t GPS::runOnce()
 #endif
 
 #if defined(HAS_QZSS_DCR)
-    if (qzssDcrConfigPending.load() && gnssModel == GNSS_MODEL_UBLOX10 && didSerialInit && _serial_gps &&
-        (powerState == GPS_ACTIVE || powerState == GPS_IDLE)) {
-#if defined(ARCH_ESP32)
-        setQzssUartWake(false);
-#endif
+    if (qzssDcrConfigPending.load() && gnssModel == GNSS_MODEL_UBLOX10 && didSerialInit && _serial_gps) {
         const bool qzssReceptionEnabled = QzssDcr::isEnabled();
-        const uint8_t *setting = qzssReceptionEnabled ? _message_VALSET_QZSS_DCR_ENABLE : _message_VALSET_QZSS_DCR_DISABLE;
-        const uint8_t packetLength = makeUBXPacket(0x06, 0x8A, sizeof(_message_VALSET_QZSS_DCR_ENABLE), setting);
-        _serial_gps->write(UBXscratch, packetLength);
-        if (getACK(0x06, 0x8A, 500) != GNSS_RESPONSE_OK) {
-            LOG_WARN("Failed to update QZSS L1S receiver setting");
-        } else {
-            LOG_INFO("QZSS L1S/SFRBX/NAV-SAT config ACK: %s", qzssReceptionEnabled ? "enabled" : "disabled");
+        const bool gpsEnabled = config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+        if (qzssReceptionEnabled && gpsEnabled && powerState != GPS_ACTIVE && powerState != GPS_IDLE) {
+            // Wake a sleeping/disabled M10 and allow ~500 ms for PMREQ backup recovery before CFG-VALSET.
+#if defined(ARCH_ESP32)
+            setQzssUartWake(false);
+#endif
+            setPowerState(GPS_IDLE);
+            return 500;
         }
-        qzssDcrConfigPending.store(false);
-        return 750;
+        if (powerState == GPS_ACTIVE || powerState == GPS_IDLE) {
+#if defined(ARCH_ESP32)
+            setQzssUartWake(false);
+#endif
+            constexpr uint8_t MAX_QZSS_CONFIG_RETRIES = 5;
+            const uint8_t attempt = qzssDcrConfigRetries.load();
+            if (attempt > 0) {
+                // Send UBX wake byte in case the receiver was still in PSMOO inactive state.
+                _serial_gps->write(0xFF);
+                delay(50);
+            }
+            clearBuffer();
+            const uint8_t *setting = qzssReceptionEnabled ? _message_VALSET_QZSS_DCR_ENABLE : _message_VALSET_QZSS_DCR_DISABLE;
+            const uint8_t packetLength = makeUBXPacket(0x06, 0x8A, sizeof(_message_VALSET_QZSS_DCR_ENABLE), setting);
+            _serial_gps->write(UBXscratch, packetLength);
+            if (getACK(0x06, 0x8A, 1000) == GNSS_RESPONSE_OK) {
+                LOG_INFO("QZSS L1S/SFRBX/NAV-SAT config ACK: %s", qzssReceptionEnabled ? "enabled" : "disabled");
+                if (QzssDcr::isEnabled() == qzssReceptionEnabled) {
+                    qzssDcrConfigRetries.store(0);
+                    qzssDcrConfigPending.store(false);
+                }
+                return 750;
+            }
+            if (attempt + 1 < MAX_QZSS_CONFIG_RETRIES) {
+                qzssDcrConfigRetries.store(attempt + 1);
+                LOG_WARN("Failed to update QZSS L1S receiver setting (attempt %u/%u); retrying",
+                         static_cast<unsigned>(attempt + 1), static_cast<unsigned>(MAX_QZSS_CONFIG_RETRIES));
+                return 1000;
+            }
+            LOG_WARN("Failed to update QZSS L1S receiver setting after %u attempts",
+                     static_cast<unsigned>(MAX_QZSS_CONFIG_RETRIES));
+            qzssDcrConfigRetries.store(0);
+            qzssDcrConfigPending.store(false);
+            return 750;
+        }
     }
 #endif
 
@@ -3236,9 +3291,15 @@ void GPS::setQzssDcrEnabled(bool enabled)
     if (QzssDcr::isEnabled() == enabled || !QzssDcr::setEnabled(enabled))
         return;
 
+    qzssDcrConfigRetries.store(0);
     qzssDcrConfigPending.store(true);
-    if (!GPSInitFinished || powerState == GPS_ACTIVE || powerState == GPS_IDLE)
-        setInterval(1);
+    if (enabled && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
+        this->enabled = true;
+    }
+    if (!GPSInitFinished || this->enabled) {
+        setIntervalFromNow(0);
+        concurrency::mainDelay.interrupt();
+    }
 }
 
 #if defined(T_DECK) || defined(T_LORA_PAGER)
