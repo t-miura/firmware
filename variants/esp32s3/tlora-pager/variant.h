@@ -42,9 +42,6 @@
 // PCF85063 RTC Module
 #define PCF85063_RTC 0x51
 
-// 32768Hz XTAL connected to ESP32-S3, verified on schematics, not confirmed on real hardware yet
-#define HAS_32768HZ 1
-
 // Rotary
 #define ROTARY_A (40)
 #define ROTARY_B (41)
