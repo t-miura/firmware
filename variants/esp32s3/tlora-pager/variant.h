@@ -55,7 +55,7 @@
 #define SPI_MISO MISO
 #define SPI_CS 21
 #define SDCARD_CS SPI_CS
-#define SD_SPI_FREQUENCY 75000000U
+#define SD_SPI_FREQUENCY 20000000U
 
 // TCA8418 keyboard
 #define I2C_NO_RESCAN
