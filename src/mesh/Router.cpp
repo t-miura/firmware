@@ -533,6 +533,25 @@ ErrorCode Router::sendLocal(meshtastic_MeshPacket *p, RxSource src)
         packetPool.release(p);
         return ERRNO_DISABLED;
     } else {
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+        // Consume local l1s-cmd control messages locally so commands never leak onto LoRa.
+        if (src == RX_SRC_USER && isBroadcast(p->to) && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+            p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && p->channel < channels.getNumChannels() &&
+            strcasecmp(channels.getByIndex(p->channel).settings.name, "l1s-cmd") == 0 && p->decoded.payload.size >= 4 &&
+            p->decoded.payload.bytes[0] == '!' &&
+            (((p->decoded.payload.bytes[1] == 'l' || p->decoded.payload.bytes[1] == 'L') && p->decoded.payload.bytes[2] == '1' &&
+              (p->decoded.payload.bytes[3] == 's' || p->decoded.payload.bytes[3] == 'S') &&
+              (p->decoded.payload.size == 4 || p->decoded.payload.bytes[4] == ' ')) ||
+             (p->decoded.payload.size >= 5 && (p->decoded.payload.bytes[1] == 'h' || p->decoded.payload.bytes[1] == 'H') &&
+              (p->decoded.payload.bytes[2] == 'e' || p->decoded.payload.bytes[2] == 'E') &&
+              (p->decoded.payload.bytes[3] == 'l' || p->decoded.payload.bytes[3] == 'L') &&
+              (p->decoded.payload.bytes[4] == 'p' || p->decoded.payload.bytes[4] == 'P') &&
+              (p->decoded.payload.size == 5 || p->decoded.payload.bytes[5] == ' ')))) {
+            deliverLocal(p, src);
+            packetPool.release(p);
+            return ERRNO_OK;
+        }
+#endif
         // Coordinates never go out on the event channel: any local originator (phone, module, UI) that aimed
         // one there is moved onto the position channel instead. Before the loopback below so the local copy
         // carries the channel it will actually be sent on.

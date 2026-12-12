@@ -23,11 +23,19 @@ struct SatelliteReceptionStatus {
     bool hasL1S;
 };
 
-bool setupChannel();
+void ensureChannelIfEnabled();
 void begin();
 bool isEnabled();
 bool isForwardingEnabled();
 bool setForwardingEnabled(bool enabled);
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+void setT1000ePosting(int channel, bool forwarding, bool dedupBypass);
+inline void setCmdPosting(int channel, bool forwarding, bool dedupBypass)
+{
+    setT1000ePosting(channel, forwarding, dedupBypass);
+}
+bool resetDedupCache();
+#endif
 bool isMeshText(const _meshtastic_MeshPacket &packet);
 void handleMeshText(const _meshtastic_MeshPacket &packet);
 bool isUbloxM10Detected();

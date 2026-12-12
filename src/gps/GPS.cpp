@@ -29,6 +29,12 @@
 #include "SafeFile.h"
 #include "cas.h"
 #include "ubx.h"
+#ifdef TRACKER_T1000_E
+#include "L1s.h"
+#endif
+#ifdef L1S_AT6668
+#include "At6668L1s.h"
+#endif
 
 #ifdef ARCH_PORTDUINO
 #include "GpsdSerial.h"
@@ -69,6 +75,14 @@ template <typename T, std::size_t N> std::size_t array_count(const T (&)[N])
 {
     return N;
 }
+
+#ifdef L1S_AT6668
+static inline bool keepAt6668L1sActive(GnssModel_t model)
+{
+    return model == GNSS_MODEL_ATGM336H && At6668L1s::receptionOn() &&
+           config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+}
+#endif
 
 static inline bool isAiroha(GnssModel_t model)
 {
@@ -346,6 +360,9 @@ static const char *getGPSPowerStateString(GPSPowerState state)
     case GPS_HARDSLEEP:
         return "HARDSLEEP";
     case GPS_OFF:
+#ifdef TRACKER_T1000_E
+        L1s::running = false;
+#endif
         return "OFF";
     default:
         assert(false);  // Unhandled enum value..
@@ -719,6 +736,10 @@ int GPS::getACK(uint8_t *buffer, uint16_t size, uint8_t requestedClass, uint8_t 
         feedWatchdogWhileWaiting();
         if (_serial_gps->available()) {
             int c = _serial_gps->read();
+#ifdef TRACKER_T1000_E
+            if (L1s::receiving() && L1s::feed(static_cast<uint8_t>(c)))
+                continue;
+#endif
             switch (ubxFrameCounter) {
             case 0:
                 // ubxFrame 'μ'
@@ -1176,6 +1197,9 @@ bool GPS::setup()
         notifyDeepSleepObserver.observe(&notifyDeepSleep);
 #ifdef ARCH_ESP32
         notifyLightSleepObserver.observe(&notifyLightSleep);
+#if defined(HAS_QZSS_DCR)
+        preflightSleepObserver.observe(&preflightSleep);
+#endif
 #endif
         observingDeepSleep = true;
     }
@@ -1286,7 +1310,7 @@ bool GPS::setup()
             (void)saveProbeCache();
 #if defined(HAS_QZSS_DCR)
             if (gnssModel == GNSS_MODEL_UBLOX10)
-                QzssDcr::setupChannel();
+                QzssDcr::ensureChannelIfEnabled();
 #endif
 #ifdef HAS_AIROHA_SLEEP
             // Sleep misses while unidentified (e.g. knob off) must not lock out the identified receiver.
@@ -1360,6 +1384,14 @@ bool GPS::setup()
             _serial_gps->write("$PMTK301,2*2E\r\n");
             delay(250);
         } else if (gnssModel == GNSS_MODEL_ATGM336H) {
+#ifdef L1S_AT6668
+            // Stock CAS CFG-NAVX drops QZSS L1S tracking on AT6668 (URANUS6); use L1S-safe coexist setup.
+            At6668L1s::sendInit(*_serial_gps);
+            delay(250);
+            _serial_gps->write("$PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0*02\r\n");
+            delay(250);
+            At6668L1s::applySettings();
+#else
             // Set the initial configuration of the device - these _should_ work for most AT6558 devices
             msglen = makeCASPacket(0x06, 0x07, sizeof(_message_CAS_CFG_NAVX_CONF), _message_CAS_CFG_NAVX_CONF);
             _serial_gps->write(UBXscratch, msglen);
@@ -1386,6 +1418,7 @@ bool GPS::setup()
                     LOG_WARN("ATGM336H: Can't enable NMEA MSG: %d", fields[i]);
                 }
             }
+#endif // L1S_AT6668
         } else if (gnssModel == GNSS_MODEL_UC6580) {
             // The Unicore UC6580 can use a lot of sat systems, enable it to
             // use GPS L1 & L5 + BDS B1I & B2a + GLONASS L1 + GALILEO E1 & E5a + SBAS + QZSS
@@ -1406,9 +1439,14 @@ bool GPS::setup()
             _serial_gps->write("$CFGMSG,6,1,0\r\n");
             delay(250);
         } else if (IS_ONE_OF(gnssModel, GNSS_MODEL_AG3335, GNSS_MODEL_AG3352)) {
-
-            if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_IN ||
-                config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_NP_865) {
+#ifdef TRACKER_T1000_E
+            if (L1s::enabled()) {
+                _serial_gps->write("$PAIR066,1,1,1,1,1,0*3B\r\n");
+                delay(1800);
+            } else
+#endif
+                if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_IN ||
+                    config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_NP_865) {
                 _serial_gps->write("$PAIR066,1,0,1,0,0,1*3B\r\n"); // Enable GPS+GALILEO+NAVIC
                 // GPS GLONASS GALILEO BDS QZSS NAVIC
                 //  1    0       1      0   0    1
@@ -1554,6 +1592,9 @@ GPS::~GPS()
     notifyDeepSleepObserver.unobserve(&notifyDeepSleep);
 #ifdef ARCH_ESP32
     notifyLightSleepObserver.unobserve(&notifyLightSleep);
+#if defined(HAS_QZSS_DCR)
+    preflightSleepObserver.unobserve(&preflightSleep);
+#endif
 #endif
 }
 
@@ -1851,6 +1892,10 @@ void GPS::up()
 // We've finished a GPS search cycle (lock or timeout). Enter a low power state, potentially.
 void GPS::down()
 {
+#ifdef TRACKER_T1000_E
+    if (L1s::receiving() && !L1s::done())
+        return;
+#endif
     if (scheduling.hasValidFixSinceSearchStarted())
         scheduling.informGotLock();
     else
@@ -1862,6 +1907,12 @@ void GPS::down()
 #if defined(HAS_QZSS_DCR)
     if (gnssModel == GNSS_MODEL_UBLOX10 && QzssDcr::isEnabled() &&
         config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
+        setPowerState(GPS_IDLE);
+        return;
+    }
+#endif
+#ifdef L1S_AT6668
+    if (keepAt6668L1sActive(gnssModel)) {
         setPowerState(GPS_IDLE);
         return;
     }
@@ -1994,8 +2045,30 @@ void setGgaAltitude(meshtastic_Position &p, TinyGPSAltitude &altitude, TinyGPSAl
     p.altitude_hae = altitude.meters() + p.altitude_geoidal_separation;
     p.altitude = altitude.meters();
 }
+#ifdef TRACKER_T1000_E
+void l1sTick()
+{
+    L1s::tick();
+    if (gps && L1s::active())
+        gps->wakeThread();
+}
+
+void l1sConfigAck()
+{
+    unsigned w = config.position.gps_attempt_time;
+    if ((w >> 16) != 0x4c53 || !(w & 0x6000))
+        return;
+    char text[160];
+    snprintf(text, sizeof(text), "[QZSS] L1S config received attempt=0x%lx ch=%u dbg=%u act=%u dur=%umin", (unsigned long)w,
+             (w >> 9) & 7, (w & 0x2000) ? 1 : 0, (w & 0x4000) ? 1 : 0, (w & 0x4000) ? L1s::activeMinutes(w) : 0);
+    L1s::sendDiag(text);
+}
+#endif
 int32_t GPS::runOnce()
 {
+#ifdef TRACKER_T1000_E
+    L1s::tick();
+#endif
 #if defined(T_DECK) || defined(T_LORA_PAGER)
     if (m10ResetStatus.load() == M10ResetStatus::Requested) {
         if (!_serial_gps || config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT) {
@@ -2090,6 +2163,19 @@ int32_t GPS::runOnce()
     }
 #endif
 
+#ifdef L1S_AT6668
+    if (gnssModel == GNSS_MODEL_ATGM336H && _serial_gps &&
+        config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
+        At6668L1s::applySettings();
+        if (keepAt6668L1sActive(gnssModel) && powerState != GPS_ACTIVE && powerState != GPS_IDLE)
+            setPowerState(GPS_IDLE);
+        if ((powerState == GPS_ACTIVE || powerState == GPS_IDLE) && At6668L1s::initStale()) {
+            LOG_WARN("AT6668: no $QZQSM for 60s, re-sending init");
+            At6668L1s::sendInit(*_serial_gps);
+            _serial_gps->write("$PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0*02\r\n");
+        }
+    }
+#endif
 #if defined(HAS_QZSS_DCR)
     if (qzssDcrConfigPending.load() && gnssModel == GNSS_MODEL_UBLOX10 && didSerialInit && _serial_gps) {
         const bool qzssReceptionEnabled = QzssDcr::isEnabled();
@@ -2163,6 +2249,33 @@ int32_t GPS::runOnce()
     //   --> If we have a time and a location --> publishUpdate
     //   --> If we had a location before but don't now --> publishUpdate
     //   --> down()
+#ifdef TRACKER_T1000_E
+    L1s::tick();
+    if (L1s::receiving()) {
+        if (powerState != GPS_ACTIVE && L1s::due())
+            up();
+        static uint8_t stage = 0;
+        const bool pairDue = L1s::pairRestart || (stage >= 6 && Throttle::hasElapsed(L1s::start, 180000UL) &&
+                                                  (!L1s::hasFrameMs || Throttle::hasElapsed(L1s::lastFrameMs, 180000UL)));
+        if (powerState == GPS_ACTIVE && (!L1s::running || pairDue)) {
+            L1s::start = Time::getMillis();
+            L1s::running = true;
+            L1s::pairRestart = false;
+            stage = 0;
+            digitalWrite(GPS_RTC_INT, HIGH);
+            delay(3);
+            digitalWrite(GPS_RTC_INT, LOW);
+            digitalWrite(GPS_SLEEP_INT, LOW);
+        }
+        if (powerState == GPS_ACTIVE) {
+            static const uint16_t offsets[] = {150, 500, 2500, 3200, 4000, 4800};
+            static const char *const cmds[] = {"$PAIR382,1*2E\r\n", "$PAIR066,1,1,1,1,1,0*3B\r\n", "$PAIR410,0*23\r\n",
+                                               "$PAIR420,1*21\r\n", "$PAIR400,3*21\r\n",           "$PAIR513*3D\r\n"};
+            if (stage < 6 && Throttle::hasElapsed(L1s::start, offsets[stage]))
+                _serial_gps->write(cmds[stage++]);
+        }
+    }
+#endif
     if (whileActive()) {
         // if we have received valid NMEA claim we are connected
         setConnected();
@@ -2175,8 +2288,11 @@ int32_t GPS::runOnce()
 #endif
 
     // If we're due for an update, wake the GPS
-    if (!config.position.fixed_position && powerState != GPS_ACTIVE && scheduling.isUpdateDue())
-        up();
+#ifdef TRACKER_T1000_E
+    if (!L1s::enabled())
+#endif
+        if (!config.position.fixed_position && powerState != GPS_ACTIVE && scheduling.isUpdateDue())
+            up();
 
     // quality of the previous fix. We set it to 0 when we go down, so it's a way
     // to check if we're getting a lock after being GPS_OFF.
@@ -2245,9 +2361,12 @@ int32_t GPS::runOnce()
             }
 
             // There's a chance we just got a time, so keep going to see if we can get a location too
-            if (tooLong || holdExpired) {
-                down();
-            }
+#ifdef TRACKER_T1000_E
+            if (!L1s::receiving())
+#endif
+                if (tooLong || holdExpired) {
+                    down();
+                }
 
 #if GPS_DEBUG
         } else if (fixHoldEnds != 0) {
@@ -2255,20 +2374,39 @@ int32_t GPS::runOnce()
 #endif
         }
     }
+#ifdef TRACKER_T1000_E
+    if (L1s::receiving() && powerState == GPS_ACTIVE && L1s::done()) {
+        _serial_gps->write("$PAIR382,0*2F\r\n");
+        _serial_gps->flush();
+        digitalWrite(GPS_SLEEP_INT, HIGH);
+        L1s::running = false;
+        fixHoldEnds = 0;
+        down();
+        if (powerState == GPS_IDLE)
+            setPowerState(GPS_HARDSLEEP, 1000);
+    }
+#endif
     // ===================== end GPS_ACTIVE state ========================
 
 #if defined(HAS_QZSS_DCR)
     if (!(gnssModel == GNSS_MODEL_UBLOX10 && QzssDcr::isEnabled() &&
           config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED))
 #endif
-        if (config.position.fixed_position == true && hasValidLocation)
-            return disable(); // This should trigger when we have a fixed position, and get that first position
+#ifdef L1S_AT6668
+        if (!keepAt6668L1sActive(gnssModel))
+#endif
+            if (config.position.fixed_position == true && hasValidLocation)
+                return disable(); // This should trigger when we have a fixed position, and get that first position
 
     // 9600bps is approx 1 byte per msec, so considering our buffer size we never need to wake more often than 200ms
     // if not awake we can run super infrequently (once every 5 secs?) to see if we need to wake.
 #if defined(HAS_QZSS_DCR)
     if (gnssModel == GNSS_MODEL_UBLOX10 && QzssDcr::isEnabled() &&
         config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED)
+        return GPS_THREAD_INTERVAL + (int32_t)random(16);
+#endif
+#ifdef L1S_AT6668
+    if (keepAt6668L1sActive(gnssModel))
         return GPS_THREAD_INTERVAL + (int32_t)random(16);
 #endif
     // The spread keeps drains from locking to the GPS's 1 s bursts, so NMEA arrival bounds tighten (NmeaTimeEstimator)
@@ -2303,6 +2441,24 @@ int GPS::prepareLightSleep(void *unused)
     }
     return 0;
 }
+
+#if defined(HAS_QZSS_DCR)
+int GPS::preparePreflightSleep(void *deepSleep)
+{
+    // Never block deep sleep/shutdown; only veto CPU light sleep while continuous L1S UART RX is active.
+    if (deepSleep != nullptr)
+        return 0;
+    if (config.position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED)
+        return 0;
+#ifdef L1S_AT6668
+    if (keepAt6668L1sActive(gnssModel))
+        return 1;
+#endif
+    if (gnssModel == GNSS_MODEL_UBLOX10 && QzssDcr::isEnabled())
+        return 1;
+    return 0;
+}
+#endif
 #endif
 
 static const char *PROBE_MESSAGE = "Trying %s (%s)...";
@@ -3123,8 +3279,12 @@ bool GPS::whileActive()
     std::string debugmsg = "";
 #endif
 #if defined(HAS_QZSS_DCR)
-    const bool keepQzssDcrActive = gnssModel == GNSS_MODEL_UBLOX10 && QzssDcr::isEnabled() &&
-                                   config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED;
+    const bool keepQzssDcrActive = (gnssModel == GNSS_MODEL_UBLOX10 && QzssDcr::isEnabled() &&
+                                    config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED)
+#ifdef L1S_AT6668
+                                   || keepAt6668L1sActive(gnssModel)
+#endif
+        ;
 #if defined(ARCH_ESP32)
     qzssUartRxPending.store(false);
     setQzssUartWake(keepQzssDcrActive);
@@ -3170,13 +3330,21 @@ bool GPS::whileActive()
             const size_t received = 1;
 #endif
 #if defined(HAS_QZSS_DCR)
-            const bool parseUbx = keepQzssDcrActive && QzssDcr::beginReceiveBatch();
+            const bool parseUbx = gnssModel == GNSS_MODEL_UBLOX10 && keepQzssDcrActive && QzssDcr::beginReceiveBatch();
 #endif
             for (size_t i = 0; i < received; ++i) {
 #if defined(ARCH_ESP32) && defined(HAS_QZSS_DCR)
                 const int c = batch[i];
 #else
                 const int c = singleByte;
+#endif
+#ifdef TRACKER_T1000_E
+                if (L1s::receiving() && L1s::feed(static_cast<uint8_t>(c)))
+                    continue;
+#endif
+#ifdef L1S_AT6668
+                if (gnssModel == GNSS_MODEL_ATGM336H)
+                    At6668L1s::feedByte(static_cast<uint8_t>(c));
 #endif
                 UBXscratch[charsInBuf] = c;
 #if GPS_DEBUG

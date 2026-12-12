@@ -11,6 +11,7 @@
 #include "NodeDB.h"
 #include "Power.h"
 #include "PowerFSM.h"
+#include "Throttle.h"
 #include "TypeConversions.h"
 #include "UptimeClock.h"
 #include "gps/GPSLog.h"
@@ -146,6 +147,15 @@ int MeshService::handleFromRadio(const meshtastic_MeshPacket *mp)
 /// Do idle processing (mostly processing messages which have been queued from the radio)
 void MeshService::loop()
 {
+#ifdef TRACKER_T1000_E
+    {
+        static uint32_t lastL1sTickMs = 0;
+        if (Throttle::hasElapsed(lastL1sTickMs, 1000UL)) {
+            lastL1sTickMs = Time::getMillis();
+            l1sTick();
+        }
+    }
+#endif
     if (lastQueueStatus.free == 0) { // check if there is now free space in TX queue
         meshtastic_QueueStatus qs = router->getQueueStatus();
         if (qs.free != lastQueueStatus.free)

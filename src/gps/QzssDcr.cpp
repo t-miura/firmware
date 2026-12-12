@@ -40,6 +40,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <strings.h>
 #include <time.h>
 
 namespace QzssDcr
@@ -137,8 +138,25 @@ uint32_t lastNodeHeardUpdateMs = 0;
 bool hasNodeHeardUpdate = false;
 
 uint8_t channelIndex = NO_CHANNEL;
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+std::atomic<bool> enabled{false};
+#else
 std::atomic<bool> enabled{true};
+#endif
 std::atomic<bool> forwardingEnabled{false};
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+std::atomic<int> t1000ePostingChannel{-1};
+std::atomic<bool> t1000eForwarding{false};
+std::atomic<bool> t1000eDedupBypass{false};
+#endif
+bool receptionEnabled()
+{
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    return enabled.load() || t1000eForwarding.load();
+#else
+    return enabled.load();
+#endif
+}
 std::atomic<bool> cancelForwarding{false};
 std::atomic<bool> m10Detected{false};
 std::atomic<bool> settingsLoaded{false};
@@ -1684,7 +1702,9 @@ class DcrChat
         return appendText(std::string_view(line, length));
     }
 
-    bool appendText(std::string_view text, bool keepTogether = false)
+    bool appendLine(std::string_view text) { return appendText(text, true, '\n'); }
+
+    bool appendText(std::string_view text, bool keepTogether = false, char separator = ' ')
     {
         constexpr std::string_view FULLWIDTH_SPACE = "　";
         constexpr std::string_view IDEOGRAPHIC_COMMA = "、";
@@ -1739,7 +1759,7 @@ class DcrChat
 
             char *tail = messages.text[index] + used;
             if (hasBody)
-                *tail++ = ' ';
+                *tail++ = separator;
             std::memcpy(tail, text.data(), length);
             tail[length] = '\0';
             messages.length[index] += static_cast<uint16_t>(length + hasBody);
@@ -1831,9 +1851,16 @@ template <typename Select> bool appendQzssRegions(DcrChat &chat, const char *pre
 
 template <typename Select> bool appendDcrRegions(DcrChat &chat, const char *prefix, DcrCode table, unsigned count, Select select)
 {
-    return appendQzssRegions(chat, prefix, count, [&](unsigned i) {
+    // Stack buffer (not thread_local) avoids large .tbss allocations on ESP32 targets.
+    char unknown[48];
+    return appendQzssRegions(chat, prefix, count, [&](unsigned i) -> const char * {
         const uint64_t code = select(i);
-        return code ? dcrName(table, code, "地域名不明") : nullptr;
+        if (!code)
+            return nullptr;
+        if (const char *name = dcrName(table, code, nullptr))
+            return name;
+        std::snprintf(unknown, sizeof(unknown), "地域名不明(コード%llu)", (unsigned long long)code);
+        return unknown;
     });
 }
 
@@ -2309,14 +2336,30 @@ bool appendDcrRegionalWarnings(DcrChat &chat, const uint8_t *frame, const DcrReg
         const uint32_t mask = uint32_t{1} << code;
         if (!layout.region(frame, i) || (seen & mask))
             continue;
-        if (seen && !chat.appendText("/"))
-            return false;
         seen |= mask;
-        char label[96];
-        std::snprintf(label, sizeof(label), "%s:%s ", dcrName(layout.warningTable, code, "警報種別不明"), state);
-        if (!appendDcrRegions(chat, label, layout.regionTable, layout.count,
-                              [&](unsigned j) { return layout.warning(frame, j) == code ? layout.region(frame, j) : 0; }))
+        char heading[128];
+        const char *warning = dcrName(layout.warningTable, code, nullptr);
+        if (warning)
+            std::snprintf(heading, sizeof(heading), "■%s%s:", warning, state);
+        else
+            std::snprintf(heading, sizeof(heading), "■警報種別不明(コード%u)%s:", code, state);
+        if (!chat.appendLine(heading))
             return false;
+        for (unsigned j = 0; j < layout.count; ++j) {
+            if (layout.warning(frame, j) != code)
+                continue;
+            const uint64_t region = layout.region(frame, j);
+            if (!region)
+                continue;
+            char line[96];
+            const char *name = dcrName(layout.regionTable, region, nullptr);
+            if (name)
+                std::snprintf(line, sizeof(line), "%s", name);
+            else
+                std::snprintf(line, sizeof(line), "地域名不明(コード%llu)", (unsigned long long)region);
+            if (!chat.appendLine(line))
+                return false;
+        }
     }
     return true;
 }
@@ -2425,14 +2468,15 @@ bool formatDcrMessage(const uint8_t *frame, DecodedQzssMessages &messages)
     }
 
     const char *status = cancelled ? " 【取消】" : std::strcmp(kind, "訂正") == 0 ? " 【訂正】" : "";
-    const char *categorySeparator = training || *status || weatherCleared ? "" : " ";
     char header[DCR_CHAT_CAPACITY - DCR_CHAT_PART_NUMBER_RESERVE - 2];
-    const int headerLength = std::snprintf(header, sizeof(header), "DCR%s%s%s%s%s %s", training ? " 【訓練・試験】" : "", status,
-                                           weatherCleared ? " 【解除】" : "", categorySeparator, category, issuedText);
+    const int headerLength = std::snprintf(header, sizeof(header), "DCR%s%s%s %s", training ? " 【訓練・試験】" : "", status,
+                                           weatherCleared ? " 【解除】" : "", category);
     if (headerLength < 0 || static_cast<size_t>(headerLength) >= sizeof(header))
         return false;
     DcrChat chat(messages, header);
-    if (std::strcmp(name, category) != 0 && !chat.appendText(name))
+    if (!chat.appendLine(issuedText))
+        return false;
+    if (std::strcmp(name, category) != 0 && !chat.appendLine(name))
         return false;
     bool ok = true;
     switch (hazard) {
@@ -3073,10 +3117,43 @@ std::atomic<TxResult> txResult{TxResult::Pending};
 uint32_t queuedAt = 0;
 bool historyRestored = false;
 
+uint8_t effectiveChannel();
+
 bool canForward()
 {
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    return receptionEnabled() && t1000eForwarding.load() && effectiveChannel() != NO_CHANNEL && !cancelForwarding.load();
+#else
     return enabled.load() && forwardingEnabled.load() && !cancelForwarding.load();
+#endif
 }
+
+uint8_t effectiveChannel()
+{
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    const int appChannel = t1000ePostingChannel.load();
+    if (appChannel > 0 && appChannel < channelFile.channels_count &&
+        channels.getByIndex(appChannel).role == meshtastic_Channel_Role_SECONDARY)
+        return static_cast<uint8_t>(appChannel);
+    return NO_CHANNEL;
+#else
+    return channelIndex;
+#endif
+}
+
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+// Local-only display channel when ch=0: l1s-cmd if present, never primary channel 0.
+uint8_t localDisplayChannel()
+{
+    for (int i = 0; i < channelFile.channels_count; i++) {
+        const auto &channel = channels.getByIndex(i);
+        if (channel.role != meshtastic_Channel_Role_DISABLED && channel.has_settings &&
+            strcasecmp(channel.settings.name, "l1s-cmd") == 0)
+            return static_cast<uint8_t>(i);
+    }
+    return NO_CHANNEL;
+}
+#endif
 
 bool isQzssChannel(uint8_t index)
 {
@@ -3278,7 +3355,7 @@ int32_t ForwardingThread::runOnce()
         }
     }
 
-    if (cancelForwarding.exchange(false) || !canForward() || !isQzssChannel(channelIndex)) {
+    if (cancelForwarding.exchange(false) || !canForward() || effectiveChannel() == NO_CHANNEL) {
         if (const auto id = queuedPacket.exchange(0)) {
             if (txResult.load() == TxResult::Sent && !pendingReports.empty() &&
                 pendingReports.front().nextPart + 1 == pendingReports.front().parts.size()) {
@@ -3340,9 +3417,17 @@ int32_t ForwardingThread::runOnce()
     }
 
     const auto &report = pendingReports.front();
+    const uint8_t sendChannel = effectiveChannel();
+    if (sendChannel == NO_CHANNEL || !canForward()) {
+        pendingReports.clear();
+        return 1000;
+    }
     if (auto *packet = router->allocForSending()) {
-        packet->channel = channelIndex;
-        packet->hop_limit = 0;
+        packet->channel = sendChannel;
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+        if (!t1000eForwarding.load())
+#endif
+            packet->hop_limit = 0;
         packet->want_ack = false;
         packet->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
         const auto &text = report.parts[report.nextPart];
@@ -3442,14 +3527,26 @@ void publishFrame(const uint8_t *payload)
     if (messageType == 44 && isDcxNullMessage(frame))
         return;
 
-    const bool canPublish = chatBuffers && channelIndex != NO_CHANNEL && router && service;
+    const uint8_t postChannel = effectiveChannel();
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    const uint8_t displayChannel = postChannel == NO_CHANNEL ? localDisplayChannel() : postChannel;
+    const bool canPublish = chatBuffers && router && service;
+#else
+    const uint8_t displayChannel = postChannel;
+    const bool canPublish = chatBuffers && postChannel != NO_CHANNEL && router && service;
+#endif
     if (!canPublish)
         return;
 
     restoreChatHistory();
     const uint64_t satelliteId = reportId(frame);
     const auto shouldForward = [](const RecentMtFrame &report) {
-        return canForward() && !report.onLoRa &&
+        return canForward() &&
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+               (t1000eDedupBypass.load() || !report.onLoRa) &&
+#else
+               !report.onLoRa &&
+#endif
                std::none_of(pendingReports.begin(), pendingReports.end(),
                             [&](const auto &pending) { return pending.id == report.fingerprint; });
     };
@@ -3457,7 +3554,11 @@ void publishFrame(const uint8_t *payload)
     const auto cached = std::find_if(recentMtFrames.begin(), recentMtFrames.end(), [satelliteId](const RecentMtFrame &entry) {
         return entry.used && entry.hasSatelliteId && entry.satelliteId == satelliteId;
     });
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    if (cached != recentMtFrames.end() && !t1000eDedupBypass.load()) {
+#else
     if (cached != recentMtFrames.end()) {
+#endif
         if (cached->displayComplete && !shouldForward(*cached))
             return;
     }
@@ -3481,14 +3582,26 @@ void publishFrame(const uint8_t *payload)
         recentCacheDirty.store(true);
     }
 
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    if (t1000eDedupBypass.load()) {
+        report.displayedParts = 0;
+        report.displayComplete = false;
+        report.onLoRa = false;
+    }
+#endif
     const bool firstDisplay = report.displayedParts == 0;
     bool displayed = false;
 
     for (uint8_t i = 0; i < messages.count; ++i) {
         const auto mask = partBit(i + 1);
-        if (!report.displayComplete && !(report.displayedParts & mask) &&
-            publishChat({messages.text[i], messages.length[i]}, qzssNodeRegistered ? MICHIBIKI_NODE_NUM : nodeDB->getNodeNum(),
-                        channelIndex, false)) {
+        if (report.displayComplete || (report.displayedParts & mask))
+            continue;
+        if (displayChannel == NO_CHANNEL) {
+            report.displayedParts |= mask;
+            recentCacheDirty.store(true);
+            displayed = true;
+        } else if (publishChat({messages.text[i], messages.length[i]},
+                               qzssNodeRegistered ? MICHIBIKI_NODE_NUM : nodeDB->getNodeNum(), displayChannel, false)) {
             report.displayedParts |= mask;
             recentCacheDirty.store(true);
             displayed = true;
@@ -3499,7 +3612,7 @@ void publishFrame(const uint8_t *payload)
         recentCacheDirty.store(true);
     report.displayComplete |= displayComplete;
     if (firstDisplay && displayed) {
-        wakeScreenForAlert(channelIndex);
+        wakeScreenForAlert(displayChannel);
         if (externalNotificationModule)
             externalNotificationModule->startNotification();
     }
@@ -3564,9 +3677,12 @@ void processUbxMessage()
 }
 } // namespace
 
+bool setupChannel(bool createIfMissing);
+
 void begin()
 {
-    setupChannel();
+    setupChannel(false);
+    ensureChannelIfEnabled();
     if (!chatBuffers) {
 #if defined(ARCH_ESP32) && defined(BOARD_HAS_PSRAM)
         if (auto *memory = ps_malloc(sizeof(ChatBuffers)))
@@ -3592,7 +3708,7 @@ bool isMeshText(const meshtastic_MeshPacket &packet)
 {
     if (!chatBuffers || packet.which_payload_variant != meshtastic_MeshPacket_decoded_tag ||
         packet.decoded.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP || !isBroadcast(packet.to) ||
-        !isQzssChannel(packet.channel))
+        !(isQzssChannel(packet.channel) || packet.channel == effectiveChannel()))
         return false;
     const auto &payload = packet.decoded.payload;
     ChatPart part;
@@ -3672,17 +3788,19 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
     wakeForwarding();
 }
 
-bool setupChannel()
+bool setupChannel(bool createIfMissing)
 {
     loadSettings();
     if (channelFile.channels_count == 0)
         return false;
+    if (channelIndex != NO_CHANNEL)
+        return true;
 
     for (ChannelIndex i = 0; i < channelFile.channels_count; ++i) {
         meshtastic_Channel &channel = channels.getByIndex(i);
         if (channel.has_settings && std::strcmp(channel.settings.name, CHANNEL_NAME) == 0) {
             channelIndex = i;
-            if (channel.role == meshtastic_Channel_Role_DISABLED) {
+            if (createIfMissing && channel.role == meshtastic_Channel_Role_DISABLED) {
                 channel.role = meshtastic_Channel_Role_SECONDARY;
                 channels.onConfigChanged();
                 nodeDB->saveToDisk(SEGMENT_CHANNELS);
@@ -3690,6 +3808,9 @@ bool setupChannel()
             return true;
         }
     }
+
+    if (!createIfMissing)
+        return false;
 
     for (ChannelIndex i = 0; i < channelFile.channels_count; ++i) {
         meshtastic_Channel &channel = channels.getByIndex(i);
@@ -3711,6 +3832,17 @@ bool setupChannel()
 
     LOG_WARN("No unused channel for QZSS DCR messages");
     return false;
+}
+
+void ensureChannelIfEnabled()
+{
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    return;
+#else
+    if (!receptionEnabled() || channelIndex != NO_CHANNEL)
+        return;
+    setupChannel(true);
+#endif
 }
 
 bool isEnabled()
@@ -3895,6 +4027,8 @@ bool setEnabled(bool value)
     }
     if (!value)
         cancelForwarding.store(true);
+    else
+        ensureChannelIfEnabled();
     hasCapturedSatellite.store(false);
     hasSatelliteReport.store(false);
     for (auto &satellite : qzssSatelliteData)
@@ -3927,6 +4061,25 @@ bool setForwardingEnabled(bool value)
     return true;
 }
 
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+void setT1000ePosting(int channel, bool forwarding, bool dedupBypass)
+{
+    t1000ePostingChannel.store(channel);
+    t1000eForwarding.store(forwarding);
+    t1000eDedupBypass.store(dedupBypass);
+}
+
+bool resetDedupCache()
+{
+    if (!chatBuffers)
+        return false;
+    clearRecentCache();
+    recentCacheFlushTimerStarted.store(true);
+    lastRecentCacheFlushCheckMs.store(Time::getMillis() - RECENT_CACHE_FLUSH_INTERVAL_MS - 1);
+    return saveRecentCache();
+}
+#endif
+
 void reset()
 {
     parser.reset();
@@ -3942,7 +4095,7 @@ bool beginReceiveBatch()
 {
     if (parserResetPending.exchange(false))
         parser.reset();
-    return enabled.load();
+    return receptionEnabled();
 }
 
 bool consumeByte(uint8_t byte)
@@ -4001,7 +4154,7 @@ bool consumeByte(uint8_t byte)
         else if (parser.receivedChecksumA != parser.checksumA || byte != parser.checksumB) {
             if (parser.messageClass == 0x02 && parser.messageId == 0x13)
                 ++sfrbxChecksumErrors;
-        } else if (enabled.load()) {
+        } else if (receptionEnabled()) {
             processUbxMessage();
         }
         parser.reset();

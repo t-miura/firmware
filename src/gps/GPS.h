@@ -118,6 +118,13 @@ class GPS : private concurrency::OSThread
     GpioVirtPin *enablePin = NULL;
 
     virtual ~GPS();
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    void wakeThread()
+    {
+        enabled = true;
+        setIntervalFromNow(0);
+    }
+#endif
 
     /** We will notify this observable anytime GPS state has changed meaningfully */
     Observable<const meshtastic::GPSStatus *> newStatus;
@@ -338,6 +345,9 @@ class GPS : private concurrency::OSThread
     CallbackObserver<GPS, void *> notifyDeepSleepObserver = CallbackObserver<GPS, void *>(this, &GPS::prepareDeepSleep);
 #ifdef ARCH_ESP32
     CallbackObserver<GPS, void *> notifyLightSleepObserver = CallbackObserver<GPS, void *>(this, &GPS::prepareLightSleep);
+#if defined(HAS_QZSS_DCR)
+    CallbackObserver<GPS, void *> preflightSleepObserver = CallbackObserver<GPS, void *>(this, &GPS::preparePreflightSleep);
+#endif
 #endif
 
     /** If !NULL we will use this serial port to construct our GPS */
@@ -376,6 +386,9 @@ class GPS : private concurrency::OSThread
     int prepareDeepSleep(void *unused);
 #ifdef ARCH_ESP32
     int prepareLightSleep(void *unused);
+#if defined(HAS_QZSS_DCR)
+    int preparePreflightSleep(void *deepSleep);
+#endif
 #endif
 
     /** Set power with EN pin, if relevant
@@ -419,4 +432,8 @@ class GPS : private concurrency::OSThread
 };
 
 extern std::unique_ptr<GPS> gps;
+#ifdef TRACKER_T1000_E
+void l1sTick();
+void l1sConfigAck();
+#endif
 #endif // Exclude GPS

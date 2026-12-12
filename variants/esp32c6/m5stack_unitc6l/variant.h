@@ -3,6 +3,7 @@ void c6l_init();
 #define HAS_GPS 1
 #define GPS_RX_PIN 4
 #define GPS_TX_PIN 5
+#define GPS_BAUDRATE 115200
 
 #define I2C_SDA 10
 #define I2C_SCL 8

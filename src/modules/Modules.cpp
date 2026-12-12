@@ -59,6 +59,9 @@
 #include "modules/RepeatScalingModule.h"
 #endif
 #include "modules/TextMessageModule.h"
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+#include "modules/L1sCommandModule.h"
+#endif
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
 #include "modules/TraceRouteModule.h"
 #endif
@@ -205,6 +208,9 @@ void setupModules()
 #endif
 #if !MESHTASTIC_EXCLUDE_TEXTMESSAGE
     textMessageModule = new TextMessageModule();
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    l1sCommandModule = new L1sCommandModule();
+#endif
 #endif
 #if !MESHTASTIC_EXCLUDE_TRACEROUTE
     traceRouteModule = new TraceRouteModule();

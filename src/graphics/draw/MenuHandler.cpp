@@ -8,6 +8,10 @@
 #if defined(HAS_QZSS_DCR)
 #include "gps/QzssDcr.h"
 #endif
+#ifdef L1S_AT6668
+#include "Channels.h"
+#include "gps/At6668L1s.h"
+#endif
 #if HAS_HOST_POWEROFF
 #include "platform/portduino/LinuxPower.h"
 #endif
@@ -2217,8 +2221,28 @@ void menuHandler::qzssDcrToggleMenu()
         {"", OptionsAction::Select, true},
         {"", OptionsAction::Select, false},
     };
+#ifdef L1S_AT6668
+    static char channelLabel[32];
+    const uint8_t ch = At6668L1s::postingChannel();
+    const bool validSecondary =
+        ch > 0 && ch < channels.getNumChannels() && channels.getByIndex(ch).role == meshtastic_Channel_Role_SECONDARY;
+    if (validSecondary) {
+        const char *name = channels.getByIndex(ch).settings.name;
+        if (name && name[0])
+            snprintf(channelLabel, sizeof(channelLabel), "Post Ch: %u (%s)", static_cast<unsigned>(ch), name);
+        else
+            snprintf(channelLabel, sizeof(channelLabel), "Post Ch: %u", static_cast<unsigned>(ch));
+    } else if (ch > 0) {
+        snprintf(channelLabel, sizeof(channelLabel), "Post Ch: %u (off)", static_cast<unsigned>(ch));
+    } else {
+        snprintf(channelLabel, sizeof(channelLabel), "Post Ch: Local");
+    }
+    options[1].label = At6668L1s::receptionOn() ? "L1S Reception: On" : "L1S Reception: Off";
+    options[2].label = channelLabel;
+#else
     options[1].label = QzssDcr::isEnabled() ? "L1S Reception: On" : "L1S Reception: Off";
     options[2].label = QzssDcr::isForwardingEnabled() ? "LoRa Forwarding: On" : "LoRa Forwarding: Off";
+#endif
     constexpr size_t optionCount = sizeof(options) / sizeof(options[0]);
     static std::array<const char *, optionCount> labels{};
 
@@ -2226,10 +2250,29 @@ void menuHandler::qzssDcrToggleMenu()
         if (option.action == OptionsAction::Back) {
             menuQueue = PositionBaseMenu;
         } else {
+#ifdef L1S_AT6668
+            if (option.value) {
+                At6668L1s::setReceptionEnabled(!At6668L1s::receptionOn());
+            } else {
+                const uint8_t cur = At6668L1s::postingChannel();
+                const uint8_t count = channels.getNumChannels();
+                uint8_t next = 0;
+                for (uint8_t i = cur + 1; i < count; ++i) {
+                    const auto &c = channels.getByIndex(i);
+                    if (c.role == meshtastic_Channel_Role_SECONDARY &&
+                        (!c.has_settings || strcasecmp(c.settings.name, "l1s-cmd") != 0)) {
+                        next = i;
+                        break;
+                    }
+                }
+                At6668L1s::setPostingChannel(next);
+            }
+#else
             if (option.value)
                 QzssDcr::setReceptionEnabled(!QzssDcr::isEnabled());
             else
                 QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());
+#endif
             menuQueue = QzssDcrToggleMenu;
         }
         screen->runNow();
