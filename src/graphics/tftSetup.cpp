@@ -737,13 +737,29 @@ void closeQzssOnCancel(lv_event_t *)
 
 void addQzssSwitch(lv_obj_t *panel, const char *text, int y, bool reception)
 {
+#if defined(T_LORA_PAGER)
+    (void)y;
+    panel = lv_obj_create(panel);
+    lv_obj_remove_style_all(panel);
+    lv_obj_set_scrollable(panel, false);
+    lv_obj_set_clickable(panel, false);
+    lv_obj_set_size(panel, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+#endif
     auto *label = lv_label_create(panel);
     lv_label_set_text(label, text);
+#if !defined(T_LORA_PAGER)
     lv_obj_align(label, LV_ALIGN_TOP_LEFT, 0, y + 4);
+#endif
 
     auto *toggle = lv_switch_create(panel);
+#if defined(T_LORA_PAGER)
+    lv_obj_set_size(toggle, 50, 22);
+#else
     lv_obj_set_size(toggle, 50, 25);
     lv_obj_align(toggle, LV_ALIGN_TOP_RIGHT, 0, y);
+#endif
     lv_obj_set_style_bg_color(toggle, lv_color_hex(0xb4b4b4), LV_PART_MAIN);
     lv_obj_set_style_border_width(toggle, 2, LV_PART_MAIN);
     lv_obj_set_style_border_color(toggle, lv_color_hex(0x606060), LV_PART_MAIN);
@@ -793,21 +809,53 @@ void openQzssSettings(lv_event_t *event)
     lv_obj_set_style_border_width(panel, lv_obj_get_style_border_width(reference, LV_PART_MAIN), LV_PART_MAIN);
     lv_obj_set_style_border_color(panel, lv_obj_get_style_border_color(reference, LV_PART_MAIN), LV_PART_MAIN);
     lv_obj_set_style_radius(panel, lv_obj_get_style_radius(reference, LV_PART_MAIN), LV_PART_MAIN);
+#if defined(T_LORA_PAGER)
+    lv_obj_set_size(panel, 228, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_top(panel, 6, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(panel, 6, LV_PART_MAIN);
+    lv_obj_set_style_pad_left(panel, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_right(panel, 8, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(panel, 4, LV_PART_MAIN);
+    lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+#elif defined(T_DECK)
+    lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN);
+    lv_obj_set_size(panel, lv_obj_get_style_width(reference, LV_PART_MAIN), 156);
+#else
     lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN);
     lv_obj_set_size(panel, 228, 190);
+#endif
     lv_obj_set_scrollable(panel, false);
     lv_obj_center(panel);
     lv_label_set_text(lv_label_create(panel), "QZSS");
     addQzssSwitch(panel, "L1S Reception", 25, true);
     addQzssSwitch(panel, "LoRa Forwarding", 60, false);
 
+    auto *buttonParent = panel;
+#if defined(T_DECK)
+    buttonParent = lv_obj_create(panel);
+    lv_obj_remove_style_all(buttonParent);
+    lv_obj_set_scrollable(buttonParent, false);
+    lv_obj_set_clickable(buttonParent, false);
+    lv_obj_set_size(buttonParent, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_align(buttonParent, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_flex_flow(buttonParent, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(buttonParent, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(buttonParent, 8, LV_PART_MAIN);
+#endif
+
 #if defined(T_DECK) || defined(T_LORA_PAGER)
-    qzssRescanButton = lv_button_create(panel);
+    qzssRescanButton = lv_button_create(buttonParent);
     lv_obj_remove_flag(qzssRescanButton, LV_OBJ_FLAG_SCROLLABLE);
+#if defined(T_LORA_PAGER)
     add_style_settings_button_style(qzssRescanButton);
+#endif
     lv_obj_set_style_shadow_width(qzssRescanButton, 0, LV_PART_MAIN);
-    lv_obj_set_size(qzssRescanButton, LV_SIZE_CONTENT, 28);
-    lv_obj_align(qzssRescanButton, LV_ALIGN_BOTTOM_MID, 0, -35);
+#if defined(T_LORA_PAGER)
+    lv_obj_set_size(qzssRescanButton, LV_SIZE_CONTENT, 22);
+    lv_obj_set_style_pad_top(qzssRescanButton, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(qzssRescanButton, 0, LV_PART_MAIN);
+#endif
     qzssRescanButtonLabel = lv_label_create(qzssRescanButton);
     updateRescanButton();
     lv_obj_center(qzssRescanButtonLabel);
@@ -817,12 +865,30 @@ void openQzssSettings(lv_event_t *event)
     lv_obj_add_event_cb(qzssRescanButton, [](lv_event_t *) { showM10ResetConfirmation(); }, LV_EVENT_CLICKED, nullptr);
 #endif
 
-    auto *back = lv_button_create(panel);
+    auto *back = lv_button_create(buttonParent);
     lv_obj_remove_flag(back, LV_OBJ_FLAG_SCROLLABLE);
+#if !defined(T_DECK)
     add_style_settings_button_style(back);
+#endif
     lv_obj_set_style_shadow_width(back, 0, LV_PART_MAIN);
+#if defined(T_LORA_PAGER)
+    lv_obj_set_size(back, 80, 22);
+    lv_obj_set_style_pad_top(back, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(back, 0, LV_PART_MAIN);
+#elif defined(T_DECK)
+    auto *referenceButton = objects.obj13__ok_button_w;
+    for (auto *button : {qzssRescanButton, back}) {
+        lv_obj_set_size(button, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_left(button, 8, LV_PART_MAIN);
+        lv_obj_set_style_pad_right(button, 8, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(button, lv_obj_get_style_bg_color(referenceButton, LV_PART_MAIN), LV_PART_MAIN);
+        lv_obj_set_style_radius(button, lv_obj_get_style_radius(referenceButton, LV_PART_MAIN), LV_PART_MAIN);
+        lv_obj_set_style_clip_corner(button, true, LV_PART_MAIN);
+    }
+#else
     lv_obj_set_size(back, 80, 28);
     lv_obj_align(back, LV_ALIGN_BOTTOM_MID, 0, 0);
+#endif
     auto *backLabel = lv_label_create(back);
     lv_label_set_text(backLabel, "Back");
     lv_obj_center(backLabel);
