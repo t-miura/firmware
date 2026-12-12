@@ -252,8 +252,21 @@ static uint32_t crc24q(const uint8_t *frame)
     return crc;
 }
 
-static void feedQzssDcr(unsigned mt, unsigned prn, const uint8_t *p)
+static uint8_t prnToSvId(unsigned prn)
 {
+    if (prn >= 1 && prn <= 10)
+        return static_cast<uint8_t>(prn);
+    if (prn >= 183 && prn <= 192)
+        return static_cast<uint8_t>(prn - 182);
+    if (prn >= 193 && prn <= 202)
+        return static_cast<uint8_t>(prn - 192);
+    return 0;
+}
+
+static void feedQzssDcr(unsigned mt, uint8_t svId, const uint8_t *p)
+{
+    if (!svId || svId > 10)
+        return;
     uint8_t frame[32] = {};
     unsigned pos = 0;
     auto put = [&](uint32_t v, unsigned n) {
@@ -268,10 +281,7 @@ static void feedQzssDcr(unsigned mt, unsigned prn, const uint8_t *p)
     for (unsigned i = 0; i < 212; i++)
         put((p[i >> 3] >> (7 - (i & 7))) & 1, 1);
     put(crc24q(frame), 24);
-    unsigned svId = prn > 192 ? prn - 192 : (prn >= 183 ? prn - 182 : prn);
-    if (!svId || svId > 10)
-        svId = 1;
-    uint8_t pkt[8 + 40] = {0xb5, 0x62, 0x02, 0x13, 40, 0, 5, (uint8_t)svId, 1, 0, 8, 0, 0, 0};
+    uint8_t pkt[8 + 40] = {0xb5, 0x62, 0x02, 0x13, 40, 0, 5, svId, 1, 0, 8, 0, 0, 0};
     for (unsigned w = 0; w < 8; w++)
         for (unsigned i = 0; i < 4; i++)
             pkt[14 + w * 4 + i] = frame[w * 4 + (3 - i)];
@@ -306,7 +316,8 @@ static void report(unsigned mt, unsigned prn, const uint8_t *p)
         if (!known && seenPrnCount < 8)
             seenPrns[seenPrnCount++] = prn;
     }
-    if (!prn) {
+    const uint8_t svId = prnToSvId(prn);
+    if (!svId) {
         rejected++;
         return;
     }
@@ -320,17 +331,15 @@ static void report(unsigned mt, unsigned prn, const uint8_t *p)
         return;
     }
     if (mt == 44) {
-        bool allZero = true;
-        for (unsigned i = 0; i < 26; i++)
-            if (p[i]) {
+        bool allZero = (p[26] & 0xF0) == 0;
+        for (unsigned i = 0; i < 26 && allZero; i++)
+            if (p[i])
                 allZero = false;
-                break;
-            }
         if (allZero)
             return;
     }
     syncQzssDcr();
-    feedQzssDcr(mt, prn, p);
+    feedQzssDcr(mt, svId, p);
 }
 #include "L1sParser.h"
 } // namespace L1s

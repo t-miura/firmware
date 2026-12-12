@@ -15,8 +15,8 @@ static bool feed(uint8_t c)
         esc = false;
         return i != 0;
     }
-    unsigned end = i >= 6 ? 7 + b[4] : 60;
-    if (i < end) {
+    const unsigned end = i >= 6 ? 7 + b[4] : 60;
+    if (i >= 6 && i < end) {
         if (esc) {
             c ^= 255;
             esc = false;
@@ -28,11 +28,13 @@ static bool feed(uint8_t c)
     b[i++] = c;
     if (i == 6 && (b[5] || b[4] > 50)) {
         i = 0;
+        esc = false;
         return true;
     }
     if (i != end + 2)
         return true;
     i = 0;
+    esc = false;
     if (b[end] != 170 || b[end + 1] != 68) {
         framesBad++;
         return true;
