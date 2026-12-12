@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 
 #include "GPSStatus.h"
 #include "GpioLogic.h"
@@ -72,6 +73,7 @@ typedef enum {
     GNSS_MODEL_LS20031,
     GNSS_MODEL_CM121,
     GNSS_MODEL_LC760CA,
+    GNSS_MODEL_AT6668,
     // Keep GNSS_MODEL_GENERIC_NMEA last: isValidGnssModel() uses it as the exclusive upper bound
     // for values the probe cache is allowed to hold.
     GNSS_MODEL_GENERIC_NMEA // generic NMEA source (e.g. gpsd); skips chip-specific probe and init
@@ -148,6 +150,8 @@ class GPS : private concurrency::OSThread
 
 #if defined(HAS_QZSS_DCR)
     void setQzssDcrEnabled(bool enabled);
+    bool supportsL1sReception() const { return l1sReceptionSupported.load(); }
+    bool isAt6668Detected() const { return at6668Detected.load(); }
 #endif
 #if defined(T_DECK) || defined(T_LORA_PAGER)
     enum class M10ResetStatus : uint8_t { Idle, Requested, Running, Complete, NotFound, ResetFailed, Unavailable };
@@ -325,6 +329,12 @@ class GPS : private concurrency::OSThread
 #endif
 
 #if defined(HAS_QZSS_DCR)
+    bool detectAt6668L1s();
+#ifdef L1S_AT6668
+    void logAt6668SignalMask();
+#endif
+    std::atomic<bool> l1sReceptionSupported{false};
+    std::atomic<bool> at6668Detected{false};
     std::atomic<bool> qzssDcrConfigPending{false};
     std::atomic<uint8_t> qzssDcrConfigRetries{0};
     bool m10QzssReceptionEnabled = false;
@@ -377,7 +387,8 @@ class GPS : private concurrency::OSThread
      * first call consumes the reply and every later one waits out its whole timeout against an empty
      * port.
      */
-    GPS_RESPONSE getACKAny(const char *const *messages, size_t count, uint32_t waitMillis, const char **matched = nullptr);
+    GPS_RESPONSE getACKAny(const char *const *messages, size_t count, uint32_t waitMillis, const char **matched = nullptr,
+                           std::string *reply = nullptr);
 
     GPS_RESPONSE getACKCas(uint8_t class_id, uint8_t msg_id, uint32_t waitMillis);
 
