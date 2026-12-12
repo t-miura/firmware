@@ -63,6 +63,10 @@ void test_qzqsm_heartbeat_and_rejects()
                             static_cast<uint8_t>(parseQzqsmLine("$GNGGA,123519,4807.038,N*00", satId, frame)));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ParseResult::Heartbeat),
                             static_cast<uint8_t>(parseQzqsmLine("$QZQSM,,*44", satId, frame)));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ParseResult::Heartbeat),
+                            static_cast<uint8_t>(parseQzqsmLine("$QZQSM,*68", satId, frame)));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ParseResult::InvalidFormat),
+                            static_cast<uint8_t>(parseQzqsmLine("$QZQSM,,*44X", satId, frame)));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ParseResult::InvalidChecksum),
                             static_cast<uint8_t>(parseQzqsmLine("$QZQSM,,*45", satId, frame)));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ParseResult::InvalidChecksum),
@@ -120,11 +124,20 @@ void test_qzqsm_vectors_crc24q()
 
 void test_sfrbx_synthesis_roundtrip()
 {
-    TEST_ASSERT_EQUAL_UINT8(1, mapSatIdToSvId(56));
-    TEST_ASSERT_EQUAL_UINT8(6, mapSatIdToSvId(61));
+    TEST_ASSERT_EQUAL_UINT8(10, mapSatIdToSvId(0));
+    TEST_ASSERT_EQUAL_UINT8(1, mapSatIdToSvId(1));
+    TEST_ASSERT_EQUAL_UINT8(10, mapSatIdToSvId(10));
+    TEST_ASSERT_EQUAL_UINT8(0, mapSatIdToSvId(54));
+    TEST_ASSERT_EQUAL_UINT8(1, mapSatIdToSvId(55));
+    TEST_ASSERT_EQUAL_UINT8(2, mapSatIdToSvId(56));
+    TEST_ASSERT_EQUAL_UINT8(7, mapSatIdToSvId(61));
+    TEST_ASSERT_EQUAL_UINT8(10, mapSatIdToSvId(64));
+    TEST_ASSERT_EQUAL_UINT8(0, mapSatIdToSvId(65));
+    TEST_ASSERT_EQUAL_UINT8(1, mapSatIdToSvId(183));
+    TEST_ASSERT_EQUAL_UINT8(10, mapSatIdToSvId(192));
     TEST_ASSERT_EQUAL_UINT8(1, mapSatIdToSvId(193));
     TEST_ASSERT_EQUAL_UINT8(10, mapSatIdToSvId(202));
-    TEST_ASSERT_EQUAL_UINT8(1, mapSatIdToSvId(0));
+    TEST_ASSERT_EQUAL_UINT8(0, mapSatIdToSvId(203));
 
     char line[128];
     formatQzqsmWithChecksum(line, sizeof(line), 61, "9AAD1E2DA10002D9D205040000000000000000000000000000000010C610B24");
@@ -133,7 +146,8 @@ void test_sfrbx_synthesis_roundtrip()
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ParseResult::Frame), static_cast<uint8_t>(parseQzqsmLine(line, satId, frame)));
 
     uint8_t pkt[48] = {};
-    buildSfrbxPacket(satId, frame, pkt);
+    TEST_ASSERT_FALSE(buildSfrbxPacket(65, frame, pkt));
+    TEST_ASSERT_TRUE(buildSfrbxPacket(satId, frame, pkt));
 
     TEST_ASSERT_EQUAL_HEX8(0xB5, pkt[0]);
     TEST_ASSERT_EQUAL_HEX8(0x62, pkt[1]);
@@ -142,7 +156,7 @@ void test_sfrbx_synthesis_roundtrip()
     TEST_ASSERT_EQUAL_UINT8(40, pkt[4]);
     TEST_ASSERT_EQUAL_UINT8(0, pkt[5]);
     TEST_ASSERT_EQUAL_UINT8(5, pkt[6]);  // gnssId = QZSS
-    TEST_ASSERT_EQUAL_UINT8(6, pkt[7]);  // svId for sat 61
+    TEST_ASSERT_EQUAL_UINT8(7, pkt[7]);  // svId for sat 61 (PRN 189)
     TEST_ASSERT_EQUAL_UINT8(1, pkt[8]);  // sigId = L1S
     TEST_ASSERT_EQUAL_UINT8(8, pkt[10]); // numWords = 8
 

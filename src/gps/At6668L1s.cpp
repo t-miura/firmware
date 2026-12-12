@@ -43,7 +43,10 @@ bool channelOk(unsigned ch)
 void feedFrame(unsigned satId, const uint8_t frame[32])
 {
     uint8_t pkt[48];
-    At6668L1sCodec::buildSfrbxPacket(satId, frame, pkt);
+    if (!At6668L1sCodec::buildSfrbxPacket(satId, frame, pkt)) {
+        LOG_WARN("AT6668: ignoring $QZQSM with unmapped satId=%u", satId);
+        return;
+    }
     if (QzssDcr::beginReceiveBatch()) {
         for (unsigned i = 0; i < sizeof(pkt); ++i)
             QzssDcr::consumeByte(pkt[i]);
@@ -163,6 +166,12 @@ bool At6668L1s::uranus6Detected()
 void At6668L1s::feedByte(uint8_t byte)
 {
     char c = static_cast<char>(byte);
+    if (c == '$') {
+        // Resync on NMEA start so preceding binary CASIC ACKs or truncated lines cannot corrupt $QZQSM.
+        lineLen = 0;
+        line[lineLen++] = c;
+        return;
+    }
     if (c == '\n') {
         line[lineLen] = '\0';
         if (lineLen && line[lineLen - 1] == '\r')

@@ -37,6 +37,8 @@ inline ParseResult parseQzqsmLine(const char *text, unsigned &satId, uint8_t fra
     const char *star = std::strrchr(text, '*');
     if (!star || hexVal(star[1]) < 0 || hexVal(star[2]) < 0)
         return ParseResult::InvalidChecksum;
+    if (star[3] != '\0')
+        return ParseResult::InvalidFormat;
 
     unsigned cs = 0;
     for (const char *p = text + 1; p < star; ++p)
@@ -47,6 +49,8 @@ inline ParseResult parseQzqsmLine(const char *text, unsigned &satId, uint8_t fra
     const char *comma1 = std::strchr(text, ',');
     if (!comma1 || comma1 >= star)
         return ParseResult::InvalidFormat;
+    if (comma1 + 1 == star)
+        return ParseResult::Heartbeat;
     const char *comma2 = std::strchr(comma1 + 1, ',');
     if (!comma2 || comma2 >= star)
         return ParseResult::InvalidFormat;
@@ -82,22 +86,29 @@ inline ParseResult parseQzqsmLine(const char *text, unsigned &satId, uint8_t fra
     return ParseResult::Frame;
 }
 
-// Map CASIC ($QZQSM 56..65) or L1C/A (193..202) satellite ID to QZSS svId 1..10.
+// Map $QZQSM satId (0..10 short SV, 55..64 = L1S PRN 183..192 - 128, or PRN 183..202) to QZSS svId 1..10 (0 = invalid).
 inline uint8_t mapSatIdToSvId(unsigned satId)
 {
+    if (satId <= 10)
+        return static_cast<uint8_t>(satId == 0 ? 10 : satId);
+    if (satId >= 55 && satId <= 64)
+        return static_cast<uint8_t>(satId - 54);
+    if (satId >= 183 && satId <= 192)
+        return static_cast<uint8_t>(satId - 182);
     if (satId >= 193 && satId <= 202)
         return static_cast<uint8_t>(satId - 192);
-    if (satId >= 56 && satId <= 65)
-        return static_cast<uint8_t>(satId - 55);
-    return 1;
+    return 0;
 }
 
 // Synthesize a 48-byte u-blox RXM-SFRBX packet (gnssId=5, sigId=1, 8 LE words) for QzssDcr.
-inline void buildSfrbxPacket(unsigned satId, const uint8_t frame[32], uint8_t pkt[48])
+inline bool buildSfrbxPacket(unsigned satId, const uint8_t frame[32], uint8_t pkt[48])
 {
+    const uint8_t svId = mapSatIdToSvId(satId);
+    if (!svId)
+        return false;
     static constexpr uint8_t header[14] = {0xb5, 0x62, 0x02, 0x13, 40, 0, 5, 1, 1, 0, 8, 0, 0, 0};
     std::memcpy(pkt, header, sizeof(header));
-    pkt[7] = mapSatIdToSvId(satId);
+    pkt[7] = svId;
     for (unsigned w = 0; w < 8; ++w) {
         for (unsigned i = 0; i < 4; ++i)
             pkt[14 + w * 4 + i] = frame[w * 4 + (3 - i)];
@@ -110,6 +121,7 @@ inline void buildSfrbxPacket(unsigned satId, const uint8_t frame[32], uint8_t pk
     }
     pkt[46] = a;
     pkt[47] = b;
+    return true;
 }
 
 } // namespace At6668L1sCodec
