@@ -1625,10 +1625,10 @@ void menuHandler::positionBaseMenu()
         {"Smart Position", OptionsAction::Select, static_cast<int>(PositionAction::GPSSmartPosition)},
         {"Update Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSUpdateInterval)},
         {"Broadcast Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSPositionBroadcast)},
+        {"Compass", OptionsAction::Select, static_cast<int>(PositionAction::CompassMenu)},
 #if defined(HAS_QZSS_DCR)
         {"QZSS", OptionsAction::Select, static_cast<int>(PositionAction::QzssDcrToggle)},
 #endif
-        {"Compass", OptionsAction::Select, static_cast<int>(PositionAction::CompassMenu)},
     };
 
     static const PositionMenuOption calibrateOptions[] = {
@@ -1638,11 +1638,11 @@ void menuHandler::positionBaseMenu()
         {"Smart Position", OptionsAction::Select, static_cast<int>(PositionAction::GPSSmartPosition)},
         {"Update Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSUpdateInterval)},
         {"Broadcast Interval", OptionsAction::Select, static_cast<int>(PositionAction::GPSPositionBroadcast)},
+        {"Compass", OptionsAction::Select, static_cast<int>(PositionAction::CompassMenu)},
+        {"Compass Calibrate", OptionsAction::Select, static_cast<int>(PositionAction::CompassCalibrate)},
 #if defined(HAS_QZSS_DCR)
         {"QZSS", OptionsAction::Select, static_cast<int>(PositionAction::QzssDcrToggle)},
 #endif
-        {"Compass", OptionsAction::Select, static_cast<int>(PositionAction::CompassMenu)},
-        {"Compass Calibrate", OptionsAction::Select, static_cast<int>(PositionAction::CompassCalibrate)},
     };
 
     constexpr size_t baseCount = sizeof(baseOptions) / sizeof(baseOptions[0]);
@@ -1717,6 +1717,10 @@ void menuHandler::positionBaseMenu()
     }
 #else
     bannerOptions = createStaticBannerOptions("GPS Action", baseOptions, baseLabels, onSelection);
+#endif
+#if defined(HAS_QZSS_DCR)
+    if (!gps || !gps->supportsL1sReception())
+        --bannerOptions.optionsCount;
 #endif
 
     screen->showOverlayBanner(bannerOptions);
@@ -2216,63 +2220,84 @@ void menuHandler::GPSToggleMenu()
 #if defined(HAS_QZSS_DCR)
 void menuHandler::qzssDcrToggleMenu()
 {
+    if (!gps || !gps->supportsL1sReception()) {
+        positionBaseMenu();
+        return;
+    }
+
     static MenuOption<bool> options[] = {
         {"Back", OptionsAction::Back},
         {"", OptionsAction::Select, true},
         {"", OptionsAction::Select, false},
     };
 #ifdef L1S_AT6668
-    static char channelLabel[32];
-    const uint8_t ch = At6668L1s::postingChannel();
-    const bool validSecondary =
-        ch > 0 && ch < channels.getNumChannels() && channels.getByIndex(ch).role == meshtastic_Channel_Role_SECONDARY;
-    if (validSecondary) {
-        const char *name = channels.getByIndex(ch).settings.name;
-        if (name && name[0])
-            snprintf(channelLabel, sizeof(channelLabel), "Post Ch: %u (%s)", static_cast<unsigned>(ch), name);
-        else
-            snprintf(channelLabel, sizeof(channelLabel), "Post Ch: %u", static_cast<unsigned>(ch));
-    } else if (ch > 0) {
-        snprintf(channelLabel, sizeof(channelLabel), "Post Ch: %u (off)", static_cast<unsigned>(ch));
-    } else {
-        snprintf(channelLabel, sizeof(channelLabel), "Post Ch: Local");
-    }
-    options[1].label = At6668L1s::receptionOn() ? "L1S Reception: On" : "L1S Reception: Off";
-    options[2].label = channelLabel;
+    if (gps->isAt6668Detected()) {
+        static char channelLabel[32];
+        const uint8_t ch = At6668L1s::postingChannel();
+        const bool validSecondary =
+            ch > 0 && ch < channels.getNumChannels() && channels.getByIndex(ch).role == meshtastic_Channel_Role_SECONDARY;
+#if defined(OLED_TINY)
+        if (validSecondary) {
+            snprintf(channelLabel, sizeof(channelLabel), "Ch: %u", static_cast<unsigned>(ch));
+        } else if (ch > 0) {
+            snprintf(channelLabel, sizeof(channelLabel), "Ch: %u(off)", static_cast<unsigned>(ch));
+        } else {
+            snprintf(channelLabel, sizeof(channelLabel), "Ch: Local");
+        }
 #else
-    options[1].label = QzssDcr::isEnabled() ? "L1S Reception: On" : "L1S Reception: Off";
-    options[2].label = QzssDcr::isForwardingEnabled() ? "LoRa Forwarding: On" : "LoRa Forwarding: Off";
+        if (validSecondary) {
+            const char *name = channels.getByIndex(ch).settings.name;
+            if (name && name[0])
+                snprintf(channelLabel, sizeof(channelLabel), "Ch: %u (%s)", static_cast<unsigned>(ch), name);
+            else
+                snprintf(channelLabel, sizeof(channelLabel), "Ch: %u", static_cast<unsigned>(ch));
+        } else if (ch > 0) {
+            snprintf(channelLabel, sizeof(channelLabel), "Ch: %u (off)", static_cast<unsigned>(ch));
+        } else {
+            snprintf(channelLabel, sizeof(channelLabel), "Ch: Local");
+        }
 #endif
+        options[1].label = At6668L1s::receptionOn() ? "DCR: On" : "DCR: Off";
+        options[2].label = channelLabel;
+    } else
+#endif
+    {
+        options[1].label = QzssDcr::isEnabled() ? "DCR: On" : "DCR: Off";
+        options[2].label = QzssDcr::isForwardingEnabled() ? "FWD: On" : "FWD: Off";
+    }
     constexpr size_t optionCount = sizeof(options) / sizeof(options[0]);
     static std::array<const char *, optionCount> labels{};
 
     auto bannerOptions = createStaticBannerOptions("QZSS", options, labels, [](const MenuOption<bool> &option, int) {
-        if (option.action == OptionsAction::Back) {
+        if (option.action == OptionsAction::Back || !gps || !gps->supportsL1sReception()) {
             menuQueue = PositionBaseMenu;
         } else {
 #ifdef L1S_AT6668
-            if (option.value) {
-                At6668L1s::setReceptionEnabled(!At6668L1s::receptionOn());
-            } else {
-                const uint8_t cur = At6668L1s::postingChannel();
-                const uint8_t count = channels.getNumChannels();
-                uint8_t next = 0;
-                for (uint8_t i = cur + 1; i < count; ++i) {
-                    const auto &c = channels.getByIndex(i);
-                    if (c.role == meshtastic_Channel_Role_SECONDARY &&
-                        (!c.has_settings || strcasecmp(c.settings.name, "l1s-cmd") != 0)) {
-                        next = i;
-                        break;
+            if (gps->isAt6668Detected()) {
+                if (option.value) {
+                    At6668L1s::setReceptionEnabled(!At6668L1s::receptionOn());
+                } else {
+                    const uint8_t cur = At6668L1s::postingChannel();
+                    const uint8_t count = channels.getNumChannels();
+                    uint8_t next = 0;
+                    for (uint8_t i = cur + 1; i < count; ++i) {
+                        const auto &c = channels.getByIndex(i);
+                        if (c.role == meshtastic_Channel_Role_SECONDARY &&
+                            (!c.has_settings || strcasecmp(c.settings.name, "l1s-cmd") != 0)) {
+                            next = i;
+                            break;
+                        }
                     }
+                    At6668L1s::setPostingChannel(next);
                 }
-                At6668L1s::setPostingChannel(next);
-            }
-#else
-            if (option.value)
-                QzssDcr::setReceptionEnabled(!QzssDcr::isEnabled());
-            else
-                QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());
+            } else
 #endif
+            {
+                if (option.value)
+                    QzssDcr::setReceptionEnabled(!QzssDcr::isEnabled());
+                else
+                    QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());
+            }
             menuQueue = QzssDcrToggleMenu;
         }
         screen->runNow();
