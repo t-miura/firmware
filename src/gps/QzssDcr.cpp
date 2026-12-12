@@ -3799,12 +3799,14 @@ bool setupChannel(bool createIfMissing)
     for (ChannelIndex i = 0; i < channelFile.channels_count; ++i) {
         meshtastic_Channel &channel = channels.getByIndex(i);
         if (channel.has_settings && std::strcmp(channel.settings.name, CHANNEL_NAME) == 0) {
-            channelIndex = i;
-            if (createIfMissing && channel.role == meshtastic_Channel_Role_DISABLED) {
+            if (channel.role == meshtastic_Channel_Role_DISABLED) {
+                if (!createIfMissing)
+                    return false;
                 channel.role = meshtastic_Channel_Role_SECONDARY;
                 channels.onConfigChanged();
                 nodeDB->saveToDisk(SEGMENT_CHANNELS);
             }
+            channelIndex = i;
             return true;
         }
     }
