@@ -1,11 +1,13 @@
 #pragma once
 #include "Channels.h"
+#include "GPSLog.h"
 #include "MeshService.h"
 #include "PowerStatus.h"
 #include "QzssDcr.h"
 #include "Router.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
+#include <cstring>
 
 namespace L1s
 {

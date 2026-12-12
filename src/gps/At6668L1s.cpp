@@ -4,6 +4,7 @@
 #include "At6668L1sCodec.h"
 #include "Channels.h"
 #include "GPS.h"
+#include "GPSLog.h"
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "QzssDcr.h"
@@ -74,6 +75,16 @@ void handleLine(char *text)
     unsigned satId = 0;
     uint8_t frame[32] = {};
     const auto result = At6668L1sCodec::parseQzqsmLine(text, satId, frame);
+#if GPS_DEBUG
+    const bool dumpRaw =
+        result == At6668L1sCodec::ParseResult::InvalidChecksum || result == At6668L1sCodec::ParseResult::InvalidFormat ||
+        (result == At6668L1sCodec::ParseResult::Frame && (((frame[1] >> 2) & 0x3fu) == 43 || ((frame[1] >> 2) & 0x3fu) == 44));
+    if (dumpRaw) {
+        char hex[2 * sizeof(line) + 1];
+        formatGpsHex(reinterpret_cast<const uint8_t *>(text), std::strlen(text), hex);
+        LOG_DEBUG_GPS("AT6668 UART QZQSM %s raw: %s", result == At6668L1sCodec::ParseResult::Frame ? "valid" : "invalid", hex);
+    }
+#endif
     if (result == At6668L1sCodec::ParseResult::InvalidChecksum) {
         LOG_WARN("AT6668: $QZQSM checksum mismatch");
         return;

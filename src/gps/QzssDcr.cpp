@@ -292,6 +292,29 @@ struct UbxParser {
         checksumA = static_cast<uint8_t>(checksumA + byte);
         checksumB = static_cast<uint8_t>(checksumB + checksumA);
     }
+
+#if GPS_DEBUG
+    void logL1s(uint8_t receivedChecksumB, bool checksumValid) const
+    {
+        constexpr uint16_t maxLength = 8 + 9 * 4;
+        if (payloadTooLarge || messageClass != 0x02 || messageId != 0x13 || (length != 8 + 8 * 4 && length != maxLength) ||
+            payload[0] != 5 || payload[2] != 1)
+            return;
+        const unsigned messageType = payload[10] >> 2;
+        if (checksumValid && messageType != 43 && messageType != 44)
+            return;
+
+        uint8_t wire[6 + maxLength + 2] = {
+            0xB5, 0x62, messageClass, messageId, static_cast<uint8_t>(length), static_cast<uint8_t>(length >> 8)};
+        std::memcpy(wire + 6, payload, length);
+        wire[6 + length] = receivedChecksumA;
+        wire[7 + length] = receivedChecksumB;
+        char hex[2 * sizeof(wire) + 1];
+        formatGpsHex(wire, 8 + length, hex);
+        LOG_DEBUG_GPS("M10 UART UBX-RXM-SFRBX MT%u SV%u %s raw: %s", messageType, 192u + payload[1],
+                      checksumValid ? "valid" : "invalid", hex);
+    }
+#endif
 };
 
 UbxParser parser;
@@ -3204,6 +3227,12 @@ bool publishChat(std::string_view text, NodeNum sender, uint8_t channel, bool lo
 #if HAS_SCREEN || defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS)
     messageStore.tryAddFromPacket(*packet);
 #endif
+    char line[sizeof(packet->decoded.payload.bytes) + 1];
+    const size_t copyLen = std::min(text.size(), sizeof(packet->decoded.payload.bytes));
+    std::replace_copy_if(text.begin(), text.begin() + copyLen, line, [](char c) { return c == '\r' || c == '\n'; }, ' ');
+    line[copyLen] = '\0';
+    LOG_INFO("QZSS chat id=0x%08lx from=0x%08lx: %s", static_cast<unsigned long>(packet->id), static_cast<unsigned long>(sender),
+             line);
     service->sendToPhone(packet);
     return true;
 }
@@ -4160,10 +4189,15 @@ bool consumeByte(uint8_t byte)
         parser.receivedChecksumA = byte;
         parser.state = ParserState::ChecksumB;
         return true;
-    case ParserState::ChecksumB:
+    case ParserState::ChecksumB: {
+        const bool checksumValid = parser.receivedChecksumA == parser.checksumA && byte == parser.checksumB;
+#if GPS_DEBUG
+        if (isUbloxM10Detected())
+            parser.logL1s(byte, checksumValid);
+#endif
         if (parser.payloadTooLarge && parser.messageClass == 0x02 && parser.messageId == 0x13)
             ++sfrbxOversizeMessages;
-        else if (parser.receivedChecksumA != parser.checksumA || byte != parser.checksumB) {
+        else if (!checksumValid) {
             if (parser.messageClass == 0x02 && parser.messageId == 0x13)
                 ++sfrbxChecksumErrors;
         } else if (receptionEnabled()) {
@@ -4171,6 +4205,7 @@ bool consumeByte(uint8_t byte)
         }
         parser.reset();
         return true;
+    }
     }
     parser.reset();
     return false;
