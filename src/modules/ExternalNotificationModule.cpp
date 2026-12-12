@@ -31,6 +31,7 @@
 #include "mesh/Throttle.h"
 #include "mesh/generated/meshtastic/rtttl.pb.h"
 #include <Arduino.h>
+#include <algorithm>
 
 #if HAS_LIBNOTIFY
 #include "meshUtils.h"
@@ -208,13 +209,15 @@ int32_t ExternalNotificationModule::runOnce()
 #if !MESHTASTIC_EXCLUDE_RTTTL
         // now let the PWM buzzer play
         if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio && canBuzz() && buzzerShouldAlert) {
+            // PWM holds the current note until the player advances it.
+            constexpr uint32_t pwmRingtonePollMs = 5;
             if (rtttl::isPlaying()) {
                 rtttl::play();
-                delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+                delay = std::min(delay, pwmRingtonePollMs);
             } else if (repeatAlert && !nagWindowExpired) {
                 // start the song again if we have time left
                 rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
-                delay = EXT_NOTIFICATION_FAST_THREAD_MS;
+                delay = std::min(delay, pwmRingtonePollMs);
             } else {
                 rtttl::stop();
                 buzzerShouldAlert = false;
