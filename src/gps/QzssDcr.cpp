@@ -1708,6 +1708,7 @@ class DcrChat
     {
         constexpr std::string_view FULLWIDTH_SPACE = "　";
         constexpr std::string_view IDEOGRAPHIC_COMMA = "、";
+        constexpr std::string_view IDEOGRAPHIC_FULL_STOP = "。";
         while (!text.empty()) {
             const size_t bodyStart = activeHeader().size() + 1;
             const size_t capacity = bodyCapacity();
@@ -1738,6 +1739,15 @@ class DcrChat
                 if (ideographicComma != text.npos && (split == text.npos || ideographicComma > split)) {
                     split = ideographicComma;
                     delimiterLength = IDEOGRAPHIC_COMMA.size();
+                    includeDelimiter = true;
+                }
+                const size_t ideographicFullStop =
+                    available >= IDEOGRAPHIC_FULL_STOP.size()
+                        ? text.rfind(IDEOGRAPHIC_FULL_STOP, available - IDEOGRAPHIC_FULL_STOP.size())
+                        : text.npos;
+                if (ideographicFullStop != text.npos && (split == text.npos || ideographicFullStop > split)) {
+                    split = ideographicFullStop;
+                    delimiterLength = IDEOGRAPHIC_FULL_STOP.size();
                     includeDelimiter = true;
                 }
                 if (split != text.npos && split > 0) {
