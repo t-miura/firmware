@@ -14,8 +14,9 @@
 // addressed to us is dispatched to modules and forwarded to the client, and a broadcast one reaches
 // module dispatch (MessageStore, the screen). The first copy of such a frame still enters PacketHistory,
 // so a repeated copy goes down the dupe path: delete the isFromUs() guards in FloodingRouter and it is
-// reprocessed (a want_ack one is ACKed), and an "upgraded" copy evicts our own queued transmission,
-// either in perhapsHandleUpgradedPacket() or, if that lets it fall through, in perhapsCancelDupe().
+// reprocessed (a want_ack one is ACKed), an "upgraded" copy evicts our own queued transmission, and a
+// non-upgraded peer LoRa rebroadcast (e.g. a LAN peer racing us after receiving our packet via UDP
+// multicast) reaches perhapsCancelDupe() and cancels or clamps our own queued packet.
 // The echo cases also follow the implicit ACK through the real RoutingModule::sendAckNak() to the phone
 // queue, for a channel broadcast and for an opaque PKI DM: filtering our number at phone delivery
 // (#11487) or skipping the opaque ACK (#11502) loses the client's "Delivered to mesh".
@@ -40,6 +41,9 @@ static constexpr PacketId UNKNOWN_BROADCAST_ID = 0x5E1F0003;
 static constexpr PacketId REPEATED_ID = 0x5E1F0004;
 static constexpr PacketId UPGRADED_ID = 0x5E1F0005;
 static constexpr PacketId UPGRADED_SPENT_ID = 0x5E1F0006;
+static constexpr PacketId RELAYED_BROADCAST_ID = 0x5E1F0007;
+static constexpr PacketId RELAYED_ROUTER_LATE_ID = 0x5E1F0008;
+static constexpr PacketId RELAYED_UNICAST_ID = 0x5E1F0009;
 static constexpr PacketId OUR_ID = 0x0A0A0001;
 static constexpr PacketId OUR_PKI_DM_ID = 0x0A0A0002;
 
@@ -164,6 +168,75 @@ void test_upgraded_own_number_copy_with_hops_spent_keeps_our_queued_packet(void)
     TEST_ASSERT_EQUAL(0, drainPhoneQueue());
 }
 
+// A non-upgraded LoRa rebroadcast of our own broadcast arriving while our original is still in the
+// TX queue (e.g. a UDP multicast peer relayed it over RF before our own contention timer fired).
+// FloodingRouter::perhapsCancelDupe() must leave our own queued packet untouched rather than cancel it.
+void test_relayed_own_number_broadcast_keeps_our_queued_packet(void)
+{
+    meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    ours.id = RELAYED_BROADCAST_ID;
+    ours.hop_limit = 3;
+    ours.hop_start = 3;
+    ours.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    const meshtastic_MeshPacket encoded = channelEncode(ours);
+    pipelineRouter->remember(&encoded);
+    pipelineRadio->holdInTxQueue(LOCAL_NODE, RELAYED_BROADCAST_ID);
+
+    runPipelineIngress(makeRelayedCopy(encoded));
+
+    TEST_ASSERT_TRUE_MESSAGE(pipelineRadio->txQueueHolds(LOCAL_NODE, RELAYED_BROADCAST_ID),
+                             "a peer's LoRa rebroadcast must not cancel our own queued broadcast");
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->cancelCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->clampCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_EQUAL(0, drainPhoneQueue());
+}
+
+// Same non-upgraded own-packet echo on ROUTER_LATE: perhapsCancelDupe() must not demote our own
+// originated packet into the late rebroadcast window either.
+void test_relayed_own_number_broadcast_router_late_does_not_clamp_our_queued_packet(void)
+{
+    config.device.role = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+    meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, NODENUM_BROADCAST, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    ours.id = RELAYED_ROUTER_LATE_ID;
+    ours.hop_limit = 3;
+    ours.hop_start = 3;
+    ours.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    const meshtastic_MeshPacket encoded = channelEncode(ours);
+    pipelineRouter->remember(&encoded);
+    pipelineRadio->holdInTxQueue(LOCAL_NODE, RELAYED_ROUTER_LATE_ID);
+
+    runPipelineIngress(makeRelayedCopy(encoded));
+
+    TEST_ASSERT_TRUE(pipelineRadio->txQueueHolds(LOCAL_NODE, RELAYED_ROUTER_LATE_ID));
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->cancelCalls);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, pipelineRadio->clampCalls, "ROUTER_LATE must not clamp our own queued broadcast");
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_EQUAL(0, drainPhoneQueue());
+}
+
+// Same scenario for a unicast frame through NextHopRouter::shouldFilterReceived() -> perhapsCancelDupe().
+void test_relayed_own_number_unicast_keeps_our_queued_packet(void)
+{
+    meshtastic_MeshPacket ours = makeDecoded(LOCAL_NODE, REMOTE_NODE, meshtastic_PortNum_TEXT_MESSAGE_APP, SMALL_PAYLOAD);
+    ours.id = RELAYED_UNICAST_ID;
+    ours.hop_limit = 3;
+    ours.hop_start = 3;
+    ours.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    const meshtastic_MeshPacket encoded = channelEncode(ours);
+    pipelineRouter->remember(&encoded);
+    pipelineRadio->holdInTxQueue(LOCAL_NODE, RELAYED_UNICAST_ID);
+
+    runPipelineIngress(makeRelayedCopy(encoded));
+
+    TEST_ASSERT_TRUE_MESSAGE(pipelineRadio->txQueueHolds(LOCAL_NODE, RELAYED_UNICAST_ID),
+                             "a peer's LoRa rebroadcast must not cancel our own queued unicast");
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->cancelCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineRadio->clampCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, pipelineModule->calls);
+    TEST_ASSERT_EQUAL(0, drainPhoneQueue());
+}
+
 // Drain the phone queue and require exactly one frame: the success ACK for `requestId`, as the client
 // sees it ("Delivered to mesh"). Anything else there - the echo itself, a second ACK - fails.
 static void expectOnlyImplicitAckOnPhone(PacketId requestId)
@@ -249,6 +322,9 @@ void setup()
     RUN_TEST(test_repeated_own_number_frame_is_not_reprocessed);
     RUN_TEST(test_upgraded_own_number_copy_keeps_our_queued_packet);
     RUN_TEST(test_upgraded_own_number_copy_with_hops_spent_keeps_our_queued_packet);
+    RUN_TEST(test_relayed_own_number_broadcast_keeps_our_queued_packet);
+    RUN_TEST(test_relayed_own_number_broadcast_router_late_does_not_clamp_our_queued_packet);
+    RUN_TEST(test_relayed_own_number_unicast_keeps_our_queued_packet);
     RUN_TEST(test_echo_of_our_own_packet_still_acks_implicitly);
     RUN_TEST(test_opaque_echo_of_our_pki_dm_delivers_implicit_ack_to_phone);
     const int result = UNITY_END();

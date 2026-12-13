@@ -147,6 +147,10 @@ bool FloodingRouter::roleAllowsCancelingDupe(const meshtastic_MeshPacket *p)
 
 void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
 {
+    // We never relay our own packets: an overheard peer rebroadcast (e.g. after UDP multicast) must not cancel or clamp ours.
+    if (p->from == 0 || (nodeDB && isFromUs(p)))
+        return;
+
     // Only LoRa duplicates mean another node has already rebroadcast this packet over RF.
     if (p->transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA)
         return;

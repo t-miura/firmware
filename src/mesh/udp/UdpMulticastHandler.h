@@ -138,6 +138,7 @@ class UdpMulticastHandler final
 #endif
         if (mp->transport_mechanism == meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP) {
             LOG_ERROR("Attempt to send UDP sourced packet over UDP");
+            return false;
         }
         LOG_DEBUG("Broadcasting packet over UDP (id=%u)", mp->id);
         uint8_t buffer[meshtastic_MeshPacket_size];
