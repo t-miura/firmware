@@ -68,8 +68,8 @@ constexpr uint8_t QZSS_L1S_SIG_ID = 1;
 constexpr size_t RECENT_MESSAGE_CAPACITY = 64;
 constexpr uint8_t MAX_DECODED_QZSS_MESSAGES = 16;
 constexpr uint32_t FORWARD_WAIT_MS = 6000;
-constexpr uint32_t MULTIPART_TIMEOUT_MS = 20000;
-constexpr uint32_t TX_QUEUE_TIMEOUT_MS = 15000;
+constexpr uint32_t MULTIPART_TIMEOUT_MS = 60000;
+constexpr uint32_t TX_QUEUE_TIMEOUT_MS = 45000;
 constexpr size_t MAX_PENDING_REPORTS = 8;
 constexpr size_t MAX_RECEIVED_REPORTS = 8;
 
@@ -78,6 +78,7 @@ struct RecentMtFrame {
     uint64_t satelliteId;
     uint32_t insertionOrder;
     uint16_t displayedParts;
+    uint16_t sentParts;
     bool used : 1;
     bool onLoRa : 1;
     bool displayComplete : 1;
@@ -465,7 +466,7 @@ RecentMtFrame &rememberReport(uint64_t fingerprint)
     if (availableIndex == RECENT_MESSAGE_CAPACITY)
         availableIndex = oldestIndex;
     recentCacheDirty.store(true);
-    return recentMtFrames[availableIndex] = {fingerprint, 0, nextRecentOrder++, 0, true, false, false, false};
+    return recentMtFrames[availableIndex] = {fingerprint, 0, nextRecentOrder++, 0, 0, true, false, false, false};
 }
 
 uint32_t recentCacheChecksum(const PersistedRecentCache &cache)
@@ -543,6 +544,7 @@ bool loadRecentCache()
         recent.satelliteId = entry.satelliteId;
         recent.insertionOrder = entry.insertionOrder;
         recent.displayedParts = entry.displayedParts;
+        recent.sentParts = 0;
         recent.used = true;
         recent.onLoRa = entry.flags & RECENT_ON_LORA_FLAG;
         recent.displayComplete = entry.flags & RECENT_DISPLAY_COMPLETE_FLAG;
@@ -563,15 +565,25 @@ bool loadRecentCache()
 #endif
 }
 
-bool saveRecentCache()
+bool shouldFlushOnLoRa()
+{
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    return !t1000eDedupBypass.load();
+#else
+    return true;
+#endif
+}
+
+bool saveRecentCache(bool force = false)
 {
     const uint32_t now = Time::getMillis();
     if (!recentCacheFlushTimerStarted.load()) {
         lastRecentCacheFlushCheckMs.store(now);
         recentCacheFlushTimerStarted.store(true);
-        return true;
+        if (!force)
+            return true;
     }
-    if (!Throttle::hasElapsed(lastRecentCacheFlushCheckMs.load(), RECENT_CACHE_FLUSH_INTERVAL_MS))
+    if (!force && !Throttle::hasElapsed(lastRecentCacheFlushCheckMs.load(), RECENT_CACHE_FLUSH_INTERVAL_MS))
         return true;
     lastRecentCacheFlushCheckMs.store(now);
     if (!recentCacheDirty.exchange(false))
@@ -3124,6 +3136,7 @@ struct PendingReport {
     uint64_t id;
     uint32_t due;
     uint8_t nextPart = 0;
+    bool started = false;
     std::deque<std::string> parts;
 };
 
@@ -3206,6 +3219,15 @@ bool allPartsDisplayed(const RecentMtFrame &report, uint8_t total)
 {
     const uint32_t mask = (1U << total) - 1;
     return (report.displayedParts & mask) == mask;
+}
+
+uint8_t firstUnsentPart(const RecentMtFrame &report, size_t total)
+{
+    for (size_t i = 0; i < total; ++i) {
+        if (!(report.sentParts & partBit(static_cast<uint8_t>(i + 1))))
+            return static_cast<uint8_t>(i);
+    }
+    return static_cast<uint8_t>(total);
 }
 
 void cancelMatchingReport(uint64_t id);
@@ -3348,14 +3370,17 @@ void publishIncoming(const IncomingReport &incoming)
         hash.addPart(incoming.parts[i].text);
     const auto id = hash.value();
     auto &report = rememberReport(id);
+    bool flushNow = false;
     if (incoming.loRa) {
-        if (!report.onLoRa)
+        if (!report.onLoRa) {
             recentCacheDirty.store(true);
+            flushNow = shouldFlushOnLoRa();
+        }
         report.onLoRa = true;
         cancelMatchingReport(id);
     }
     if (report.displayComplete) {
-        saveRecentCache();
+        saveRecentCache(flushNow);
         return;
     }
     const bool firstDisplay = report.displayedParts == 0;
@@ -3379,7 +3404,7 @@ void publishIncoming(const IncomingReport &incoming)
         if (externalNotificationModule)
             externalNotificationModule->startNotification();
     }
-    saveRecentCache();
+    saveRecentCache(flushNow);
 }
 
 int32_t ForwardingThread::runOnce()
@@ -3396,13 +3421,17 @@ int32_t ForwardingThread::runOnce()
 
     if (cancelForwarding.exchange(false) || !canForward() || effectiveChannel() == NO_CHANNEL) {
         if (const auto id = queuedPacket.exchange(0)) {
-            if (txResult.load() == TxResult::Sent && !pendingReports.empty() &&
-                pendingReports.front().nextPart + 1 == pendingReports.front().parts.size()) {
-                auto &report = rememberReport(pendingReports.front().id);
-                if (!report.onLoRa)
-                    recentCacheDirty.store(true);
-                report.onLoRa = true;
-                saveRecentCache();
+            if (txResult.load() == TxResult::Sent && !pendingReports.empty()) {
+                auto &front = pendingReports.front();
+                auto &report = rememberReport(front.id);
+                report.sentParts |= partBit(front.nextPart + 1);
+                if (firstUnsentPart(report, front.parts.size()) >= front.parts.size()) {
+                    const bool newlyOnLoRa = !report.onLoRa;
+                    if (newlyOnLoRa)
+                        recentCacheDirty.store(true);
+                    report.onLoRa = true;
+                    saveRecentCache(newlyOnLoRa && shouldFlushOnLoRa());
+                }
             }
             service->cancelSending(id);
         }
@@ -3424,13 +3453,18 @@ int32_t ForwardingThread::runOnce()
         queuedPacket.store(0);
         auto &report = pendingReports.front();
         if (result == TxResult::Sent) {
-            if (++report.nextPart == report.parts.size()) {
-                auto &recent = rememberReport(report.id);
-                if (!recent.onLoRa)
+            auto &recent = rememberReport(report.id);
+            recent.sentParts |= partBit(report.nextPart + 1);
+            report.nextPart = firstUnsentPart(recent, report.parts.size());
+            if (report.nextPart >= report.parts.size()) {
+                const bool newlyOnLoRa = !recent.onLoRa;
+                if (newlyOnLoRa)
                     recentCacheDirty.store(true);
                 recent.onLoRa = true;
-                saveRecentCache();
+                saveRecentCache(newlyOnLoRa && shouldFlushOnLoRa());
                 pendingReports.pop_front();
+            } else {
+                report.started = true;
             }
         } else {
             pendingReports.pop_front();
@@ -3442,7 +3476,7 @@ int32_t ForwardingThread::runOnce()
     if (std::any_of(incomingReports.begin(), incomingReports.end(), [](const auto &report) { return report.loRa; }))
         return 25;
 
-    if (pendingReports.front().nextPart == 0) {
+    if (!pendingReports.front().started) {
         const uint32_t now = Time::getMillis();
         const auto ready = std::find_if(pendingReports.begin(), pendingReports.end(),
                                         [now](const auto &report) { return Throttle::deadlinePassedAt(now, report.due); });
@@ -3624,6 +3658,7 @@ void publishFrame(const uint8_t *payload)
 #if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
     if (t1000eDedupBypass.load()) {
         report.displayedParts = 0;
+        report.sentParts = 0;
         report.displayComplete = false;
         report.onLoRa = false;
     }
@@ -3657,13 +3692,25 @@ void publishFrame(const uint8_t *payload)
     }
 
     const bool needsForwarding = shouldForward(report);
-    if (needsForwarding && pendingReports.size() < MAX_PENDING_REPORTS) {
-        auto &pending = pendingReports.emplace_back(PendingReport{id, now + static_cast<uint32_t>(random(FORWARD_WAIT_MS + 1))});
-        for (uint8_t i = 0; i < messages.count; ++i)
-            pending.parts.emplace_back(messages.text[i], messages.length[i]);
-        wakeForwarding();
-    } else if (needsForwarding) {
-        LOG_WARN("QZSS forwarding buffer full");
+    if (needsForwarding) {
+        const uint8_t startPart = firstUnsentPart(report, messages.count);
+        if (startPart >= messages.count) {
+            const bool newlyOnLoRa = !report.onLoRa;
+            if (newlyOnLoRa)
+                recentCacheDirty.store(true);
+            report.onLoRa = true;
+            saveRecentCache(newlyOnLoRa && shouldFlushOnLoRa());
+            return;
+        }
+        if (pendingReports.size() < MAX_PENDING_REPORTS) {
+            auto &pending = pendingReports.emplace_back(
+                PendingReport{id, now + static_cast<uint32_t>(random(FORWARD_WAIT_MS + 1)), startPart, false, {}});
+            for (uint8_t i = 0; i < messages.count; ++i)
+                pending.parts.emplace_back(messages.text[i], messages.length[i]);
+            wakeForwarding();
+        } else {
+            LOG_WARN("QZSS forwarding buffer full");
+        }
     }
     saveRecentCache();
 }
@@ -3771,9 +3818,12 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
         hash.addPart(part.text);
         const auto id = hash.value();
         auto &report = rememberReport(id);
+        bool flushNow = false;
         if (loRa) {
-            if (!report.onLoRa)
+            if (!report.onLoRa) {
                 recentCacheDirty.store(true);
+                flushNow = shouldFlushOnLoRa();
+            }
             report.onLoRa = true;
             cancelMatchingReport(id);
         }
@@ -3787,7 +3837,7 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
             report.displayComplete = true;
             recentCacheDirty.store(true);
         }
-        saveRecentCache();
+        saveRecentCache(flushNow);
         return;
     }
 
@@ -3820,7 +3870,8 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
         if (const auto queued = queuedPacket.load(); queued && service->cancelSending(queued)) {
             queuedPacket.store(0);
             auto &front = pendingReports.front();
-            front.nextPart = 0;
+            front.nextPart = firstUnsentPart(rememberReport(front.id), front.parts.size());
+            front.started = false;
             front.due = now + static_cast<uint32_t>(random(FORWARD_WAIT_MS + 1));
         }
     }
@@ -4115,9 +4166,7 @@ bool resetDedupCache()
     if (!chatBuffers)
         return false;
     clearRecentCache();
-    recentCacheFlushTimerStarted.store(true);
-    lastRecentCacheFlushCheckMs.store(Time::getMillis() - RECENT_CACHE_FLUSH_INTERVAL_MS - 1);
-    return saveRecentCache();
+    return saveRecentCache(true);
 }
 #endif
 
