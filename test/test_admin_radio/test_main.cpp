@@ -582,7 +582,9 @@ static void test_validateConfigLora_invalidPresetIsQuiet()
     resetUnnamedPrimaryChannel();
 
     for (auto preset :
-         {meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE}) {
+         {meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE,
+          meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO,
+          meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_TURBO}) {
         meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
         cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
         cfg.use_preset = true;
@@ -1346,9 +1348,10 @@ static void test_clampConfigLora_JP_pendingPresetSwitch()
 
 static void test_clampConfigLora_JP_preAribSlotMigratesQuietly()
 {
-    // Pre-ARIB JP firmware had 12 slots on 250 kHz (LONG_FAST) and 6 slots on 500 kHz (SHORT_TURBO).
-    // Moving onto the ARIB split grid (7 / 5 slots) must migrate pre-ARIB pinned slots (8..12 at
-    // 250 kHz, 6 at 500 kHz) to 0 at INFO without latching Critical Fault #7, while slots exceeding
+    // Pre-ARIB JP firmware had 12 slots on 250 kHz (LONG_FAST), 24 slots on 125 kHz (LITE_FAST),
+    // and 6 slots on 500 kHz (custom BW; 500 kHz presets are retired on JP). Moving onto the ARIB
+    // split grid (7 / 15 / 5 slots) must migrate pre-ARIB pinned slots (8..12 at 250 kHz, 16..24 at
+    // 125 kHz, 6 at 500 kHz) to 0 at INFO without latching Critical Fault #7, while slots exceeding
     // the pre-ARIB ceiling still log ERROR and latch INVALID_RADIO_SETTING.
     resetUnnamedPrimaryChannel();
 
@@ -1381,7 +1384,64 @@ static void test_clampConfigLora_JP_preAribSlotMigratesQuietly()
         TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
     }
 
-    // 500 kHz (SHORT_TURBO): ARIB count is 5, pre-ARIB count was 6 -> slot 6 migrates at INFO, 7 errors.
+    // 125 kHz (LITE_FAST): ARIB count is 15, pre-ARIB count was 24 -> slot 24 migrates at INFO, 25 errors.
+    {
+        resetEvents();
+        meshtastic_Config_LoRaConfig lite = meshtastic_Config_LoRaConfig_init_zero;
+        lite.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        lite.use_preset = true;
+        lite.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        lite.channel_num = 24;
+
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lite));
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+        RadioInterface::clampConfigLora(lite);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, lite.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(0, lite.channel_num);
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+
+        resetEvents();
+        lite.channel_num = 25;
+        RadioInterface::clampConfigLora(lite);
+        TEST_ASSERT_EQUAL_UINT32(0, lite.channel_num);
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
+        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
+    }
+
+    // Custom 500 kHz: ARIB count is 5, pre-ARIB count was 6 -> slot 6 migrates at INFO, 7 errors.
+    {
+        resetEvents();
+        meshtastic_Config_LoRaConfig wide = meshtastic_Config_LoRaConfig_init_zero;
+        wide.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        wide.use_preset = false;
+        wide.bandwidth = 500;
+        wide.spread_factor = 7;
+        wide.coding_rate = 5;
+        wide.channel_num = 6;
+
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(wide));
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+        RadioInterface::clampConfigLora(wide);
+        TEST_ASSERT_FALSE(wide.use_preset);
+        TEST_ASSERT_EQUAL_UINT32(0, wide.channel_num);
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+
+        resetEvents();
+        wide.channel_num = 7;
+        RadioInterface::clampConfigLora(wide);
+        TEST_ASSERT_EQUAL_UINT32(0, wide.channel_num);
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
+        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
+    }
+
+    // Retired 500 kHz preset (SHORT_TURBO): migrates to LONG_FAST (250 kHz, 7 slots) at INFO;
+    // slot 6 fits LONG_FAST and stays preserved, while slot 8 exceeds both LONG_FAST (7) and pre-ARIB 500 kHz (6) and errors.
     {
         resetEvents();
         meshtastic_Config_LoRaConfig turbo = meshtastic_Config_LoRaConfig_init_zero;
@@ -1393,18 +1453,25 @@ static void test_clampConfigLora_JP_preAribSlotMigratesQuietly()
         TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(turbo));
         TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
         RadioInterface::clampConfigLora(turbo);
-        TEST_ASSERT_EQUAL_UINT32(0, turbo.channel_num);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, turbo.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(6, turbo.channel_num);
         TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+        TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
         TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
 
         resetEvents();
-        turbo.channel_num = 7;
+        turbo.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
+        turbo.channel_num = 8;
         RadioInterface::clampConfigLora(turbo);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, turbo.modem_preset);
         TEST_ASSERT_EQUAL_UINT32(0, turbo.channel_num);
         TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
+        TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[1]);
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[1]);
     }
 
     // 250 kHz slot 13 exceeds even the pre-ARIB ceiling (12) -> ERROR + INVALID_RADIO_SETTING on both validate and clamp.
