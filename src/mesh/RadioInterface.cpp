@@ -55,7 +55,7 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP[] = {
     PRESET(LONG_FAST), PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST), PRESET(SHORT_SLOW),  PRESET(SHORT_FAST),
     PRESET(LITE_FAST), PRESET(LITE_SLOW),   PRESET(NARROW_FAST), PRESET(NARROW_SLOW), MODEM_PRESET_END};
 
-// Presets retired from JP by ARIB STD-T108 (4 s max airtime): migrated to defaultPreset at INFO.
+// Presets retired from JP (4 s max airtime or 500 kHz BW): migrated to defaultPreset at INFO.
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP_RETIRED[] = {
     PRESET(LONG_SLOW), PRESET(LONG_MODERATE), PRESET(SHORT_TURBO), PRESET(LONG_TURBO), PRESET(MEDIUM_TURBO), MODEM_PRESET_END};
 
