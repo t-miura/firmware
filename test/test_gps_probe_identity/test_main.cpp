@@ -20,6 +20,7 @@
 // Lives beside its only caller in src/gps/GPS.cpp, which the native build compiles; a signature change
 // breaks the link rather than silently diverging.
 int gpsMatchAnyIdentity(const char *buf, size_t len, const char *const *messages, size_t count);
+bool gpsIsAt6668L1sFirmware(const char *reply);
 
 static const char *const kCm121[] = {"CM121", "CC1167Q"};
 static const char *const kUc6580[] = {"UC6580", "UM600"};
@@ -68,6 +69,24 @@ void test_tolerates_null_entries_and_empty_lists(void)
     TEST_ASSERT_EQUAL_INT(-1, gpsMatchAnyIdentity(kCc1167qReply, strlen(kCc1167qReply), nullptr, 2));
 }
 
+void test_at6668_l1s_firmware_accepts_uranus6_6_3_8_and_newer(void)
+{
+    TEST_ASSERT_TRUE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.3.8.0*1C\r\n"));
+    TEST_ASSERT_TRUE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.3.8.1,extra*00\r\n"));
+    TEST_ASSERT_TRUE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.3.9.0*00\r\n"));
+    TEST_ASSERT_TRUE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.4.0.0*00\r\n"));
+    TEST_ASSERT_TRUE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V7.0.0.0*00\r\n"));
+}
+
+void test_at6668_l1s_firmware_rejects_older_uranus6_and_non_uranus6(void)
+{
+    TEST_ASSERT_FALSE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.3.2.0*00\r\n"));
+    TEST_ASSERT_FALSE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.2.9.0*00\r\n"));
+    TEST_ASSERT_FALSE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS5,V6.3.8.0*00\r\n"));
+    TEST_ASSERT_FALSE(gpsIsAt6668L1sFirmware("$GPTXT,01,01,02,SW=URANUS6,V6.3.8x*00\r\n"));
+    TEST_ASSERT_FALSE(gpsIsAt6668L1sFirmware(nullptr));
+}
+
 void setUp(void) {}
 void tearDown(void) {}
 
@@ -81,6 +100,8 @@ void setup()
     RUN_TEST(test_unrelated_reply_does_not_match);
     RUN_TEST(test_respects_the_length_limit);
     RUN_TEST(test_tolerates_null_entries_and_empty_lists);
+    RUN_TEST(test_at6668_l1s_firmware_accepts_uranus6_6_3_8_and_newer);
+    RUN_TEST(test_at6668_l1s_firmware_rejects_older_uranus6_and_non_uranus6);
     exit(UNITY_END());
 }
 
