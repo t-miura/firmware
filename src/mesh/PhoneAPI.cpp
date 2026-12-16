@@ -432,6 +432,10 @@ void PhoneAPI::handleStartConfig()
 void PhoneAPI::close()
 {
     LOG_DEBUG("PhoneAPI::close()");
+    if ((service->api_state == service->STATE_BLE && api_type == TYPE_BLE) ||
+        (service->api_state == service->STATE_WIFI && api_type == TYPE_WIFI))
+        service->setPhoneTextPacingEnabled(false);
+
     if (service->api_state == service->STATE_BLE && api_type == TYPE_BLE)
         service->api_state = service->STATE_DISCONNECTED;
     else if (service->api_state == service->STATE_WIFI && api_type == TYPE_WIFI)
@@ -1162,6 +1166,7 @@ size_t PhoneAPI::getFromRadio(uint8_t *buf)
 #endif
             {
                 printPacket("phone downloaded packet", packetForPhone);
+                service->notePhoneTextSent(packetForPhone);
                 // Encapsulate as a FromRadio packet
                 fromRadioScratch.which_payload_variant = meshtastic_FromRadio_packet_tag;
                 fromRadioScratch.packet = *packetForPhone;
@@ -1249,6 +1254,7 @@ void PhoneAPI::sendConfigComplete()
     } else if (api_type == TYPE_ETH) {
         service->api_state = service->STATE_ETH;
     }
+    service->setPhoneTextPacingEnabled(api_type == TYPE_BLE || api_type == TYPE_WIFI);
 
 #if defined(MESHTASTIC_ENCRYPTED_STORAGE) && defined(MESHTASTIC_PHONEAPI_ACCESS_CONTROL)
     if (!EncryptedStorage::isLockdownActive()) {
@@ -1831,8 +1837,13 @@ bool PhoneAPI::available()
         if (!packetForPhone)
             packetForPhone = service->getForPhone();
         hasPacket = !!packetForPhone;
-        if (hasPacket)
-            return true;
+        if (hasPacket) {
+#ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
+            if (!getAdminAuthorized())
+                return true;
+#endif
+            return !service->shouldDelayPhoneText(packetForPhone);
+        }
         // Trailing replay drain - feeds cached satellite-DB packets alongside
         // (lower priority than) live traffic.
         if (replayPending())

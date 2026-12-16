@@ -229,6 +229,11 @@ class MeshService
     /// Send a packet to the phone
     void sendToPhone(meshtastic_MeshPacket *p);
 
+    /// Pace decoded text packets delivered over phone transports to preserve fragment order.
+    void setPhoneTextPacingEnabled(bool enabled);
+    bool shouldDelayPhoneText(const meshtastic_MeshPacket *p);
+    void notePhoneTextSent(const meshtastic_MeshPacket *p);
+
     /// Send an MQTT message to the phone for client proxying
     virtual void sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m);
 

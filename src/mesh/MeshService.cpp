@@ -28,6 +28,7 @@
 #include "modules/PositionModule.h"
 #include "modules/RoutingModule.h"
 #include <assert.h>
+#include <atomic>
 #include <string>
 
 #if ARCH_PORTDUINO
@@ -69,6 +70,21 @@ Allocator<meshtastic_MqttClientProxyMessage> &mqttClientProxyMessagePool = stati
 Allocator<meshtastic_ClientNotification> &clientNotificationPool = staticClientNotificationPool;
 
 Allocator<meshtastic_QueueStatus> &queueStatusPool = staticQueueStatusPool;
+
+namespace
+{
+constexpr uint32_t PHONE_TEXT_PACKET_INTERVAL_MS = 1000;
+std::atomic<bool> phoneTextPacingEnabled{false};
+std::atomic<bool> phoneTextPacketPending{false};
+std::atomic<bool> phoneTextPacketPreviouslySent{false};
+std::atomic<uint32_t> phoneTextPacketLastSentMs{0};
+
+bool isPhoneTextPacket(const meshtastic_MeshPacket *p)
+{
+    return p && p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+           p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP;
+}
+} // namespace
 
 #include "PositionPrecision.h"
 #include "Router.h"
@@ -161,6 +177,11 @@ void MeshService::loop()
         if (qs.free != lastQueueStatus.free)
             (void)sendQueueStatusToPhone(qs, 0, 0);
     }
+    if (phoneTextPacingEnabled.load() && phoneTextPacketPending.load() && phoneTextPacketPreviouslySent.load() &&
+        Throttle::hasElapsed(phoneTextPacketLastSentMs.load(), PHONE_TEXT_PACKET_INTERVAL_MS) &&
+        phoneTextPacketPending.exchange(false)) {
+        fromNum++;
+    }
     if (oldFromNum != fromNum) { // We don't want to generate extra notifies for multiple new packets
         // Snapshot both first: the identity move can run on another task, and anything it bumps during
         // the pass must still be pending afterwards rather than being marked delivered.
@@ -172,6 +193,42 @@ void MeshService::loop()
             identityGenerationSeen = generation;
         }
     }
+}
+
+void MeshService::setPhoneTextPacingEnabled(bool enabled)
+{
+    const bool wasEnabled = phoneTextPacingEnabled.exchange(enabled);
+    if (enabled && !wasEnabled) {
+        phoneTextPacketPreviouslySent = false;
+        phoneTextPacketPending = false;
+    } else if (!enabled) {
+        phoneTextPacketPending = false;
+        phoneTextPacketPreviouslySent = false;
+    }
+}
+
+bool MeshService::shouldDelayPhoneText(const meshtastic_MeshPacket *p)
+{
+    if (!phoneTextPacingEnabled.load() || !isPhoneTextPacket(p) || !phoneTextPacketPreviouslySent.load())
+        return false;
+
+    if (Throttle::isWithinTimespanMs(phoneTextPacketLastSentMs.load(), PHONE_TEXT_PACKET_INTERVAL_MS)) {
+        phoneTextPacketPending.store(true);
+        return true;
+    }
+
+    phoneTextPacketPending.store(false);
+    return false;
+}
+
+void MeshService::notePhoneTextSent(const meshtastic_MeshPacket *p)
+{
+    if (!phoneTextPacingEnabled.load() || !isPhoneTextPacket(p))
+        return;
+
+    phoneTextPacketLastSentMs.store(Time::getMillis());
+    phoneTextPacketPreviouslySent.store(true);
+    phoneTextPacketPending.store(false);
 }
 
 /// The radioConfig object just changed, call this to force the hw to change to the new settings
