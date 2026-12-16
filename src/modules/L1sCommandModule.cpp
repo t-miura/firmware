@@ -13,8 +13,8 @@
 #include "gps/GPS.h"
 #ifdef L1S_AT6668
 #include "gps/At6668L1s.h"
-#include "gps/QzssDcr.h"
 #endif
+#include "gps/QzssDcr.h"
 
 #include <cctype>
 #include <cstdlib>
@@ -26,13 +26,19 @@ static const char *CMD_CHANNEL = "l1s-cmd";
 static const char *REMOTE_FILE = "/prefs/l1s_cmd.dat";
 static const uint32_t REMOTE_MAGIC = 0x4c31434d; // "L1CM"
 
+// v2 appends hop/mqttOk/channelMigrated (owned by QzssDcr); keep layout aligned with CmdSettingsRecord.
 struct RemoteRecord {
     uint32_t magic;
     uint8_t version;
     uint8_t remoteAllowed;
     uint8_t langEnglish;
-    uint8_t reserved;
+    uint8_t reserved1;
+    uint8_t hop;
+    uint8_t mqttOk;
+    uint8_t channelMigrated;
+    uint8_t reserved2;
 };
+static_assert(sizeof(RemoteRecord) == 12);
 
 L1sCommandModule::L1sCommandModule() : SinglePortModule("l1s-cmd", meshtastic_PortNum_TEXT_MESSAGE_APP)
 {
@@ -59,7 +65,8 @@ void L1sCommandModule::loadRemote()
         bytesRead = file.read(reinterpret_cast<uint8_t *>(&record), sizeof(record));
         file.close();
     }
-    if (bytesRead == sizeof(record) && record.magic == REMOTE_MAGIC && record.version == 1) {
+    if (record.magic == REMOTE_MAGIC &&
+        ((record.version == 1 && bytesRead >= 8) || (record.version == 2 && bytesRead == sizeof(record)))) {
         remoteAllowed = record.remoteAllowed != 0;
         langEnglish = record.langEnglish != 0;
     }
@@ -69,8 +76,15 @@ void L1sCommandModule::loadRemote()
 bool L1sCommandModule::saveRemote()
 {
 #ifdef FSCom
-    const RemoteRecord record = {REMOTE_MAGIC, 1, static_cast<uint8_t>(remoteAllowed ? 1 : 0),
-                                 static_cast<uint8_t>(langEnglish ? 1 : 0), 0};
+    const RemoteRecord record = {REMOTE_MAGIC,
+                                 2,
+                                 static_cast<uint8_t>(remoteAllowed ? 1 : 0),
+                                 static_cast<uint8_t>(langEnglish ? 1 : 0),
+                                 0,
+                                 QzssDcr::postingHopLimit(),
+                                 static_cast<uint8_t>(QzssDcr::postingMqttOk() ? 1 : 0),
+                                 static_cast<uint8_t>(QzssDcr::channelDefaultMigrated() ? 1 : 0),
+                                 0};
     {
         concurrency::LockGuard guard(spiLock);
         FSCom.mkdir("/prefs");
@@ -154,14 +168,16 @@ void L1sCommandModule::replyStatus(const meshtastic_MeshPacket &mp, bool local, 
 #else
     bool en = min > 0 && min <= 120 && !config.position.fixed_position;
 #endif
-    char text[220];
+    char text[256];
 #ifdef L1S_AT6668
-    snprintf(text, sizeof(text), "%s en=%u ch=%u dbg=%u remote=%u lang=%s node=!%08lx", prefix, en ? 1 : 0, (w >> 9) & 7,
-             (w & 0x2000) ? 1 : 0, remoteAllowed ? 1 : 0, langEnglish ? "en" : "ja", (unsigned long)nodeDB->getNodeNum());
-#else
-    snprintf(text, sizeof(text), "%s en=%u min=%u per=%lus usb=%u ch=%u dbg=%u remote=%u lang=%s node=!%08lx", prefix, en ? 1 : 0,
-             min, (unsigned long)config.position.gps_update_interval, (w & 0x100) ? 1 : 0, (w >> 9) & 7, (w & 0x2000) ? 1 : 0,
+    snprintf(text, sizeof(text), "%s en=%u ch=%u dbg=%u hop=%u mqtt=%u remote=%u lang=%s node=!%08lx", prefix, en ? 1 : 0,
+             (w >> 9) & 7, (w & 0x2000) ? 1 : 0, QzssDcr::postingHopLimit(), QzssDcr::postingMqttOk() ? 1 : 0,
              remoteAllowed ? 1 : 0, langEnglish ? "en" : "ja", (unsigned long)nodeDB->getNodeNum());
+#else
+    snprintf(text, sizeof(text), "%s en=%u min=%u per=%lus usb=%u ch=%u dbg=%u hop=%u mqtt=%u remote=%u lang=%s node=!%08lx",
+             prefix, en ? 1 : 0, min, (unsigned long)config.position.gps_update_interval, (w & 0x100) ? 1 : 0, (w >> 9) & 7,
+             (w & 0x2000) ? 1 : 0, QzssDcr::postingHopLimit(), QzssDcr::postingMqttOk() ? 1 : 0, remoteAllowed ? 1 : 0,
+             langEnglish ? "en" : "ja", (unsigned long)nodeDB->getNodeNum());
 #endif
     reply(mp, local, text);
 }
@@ -204,6 +220,8 @@ void L1sCommandModule::replyHelp(const meshtastic_MeshPacket &mp, bool local)
               "!l1s on|off - reception on/off (continuous)\n"
               "!l1s ch <0-7> - posting channel (0=none, local display on l1s-cmd only)\n"
               "!l1s dbg on|off - debug (dedup bypass)\n"
+              "!l1s hop <0-7> - posting hop limit (default 0, no relay)\n"
+              "!l1s mqtt on|off - allow others to uplink posts to MQTT (default off)\n"
               "!l1s reset - reset dedup cache\n"
               "!l1s remote on|off - allow LoRa commands (local only to change, default off)\n"
               "!l1s lang ja|en - reply language (default ja)\n"
@@ -218,6 +236,8 @@ void L1sCommandModule::replyHelp(const meshtastic_MeshPacket &mp, bool local)
               "!l1s usb on|off - continuous while USB powered\n"
               "!l1s ch <0-7> - posting channel (0=none, local display on l1s-cmd only)\n"
               "!l1s dbg on|off - debug (dedup bypass)\n"
+              "!l1s hop <0-7> - posting hop limit (default 0, no relay)\n"
+              "!l1s mqtt on|off - allow others to uplink posts to MQTT (default off)\n"
               "!l1s act [1|3|5|10] - active reception minutes\n"
               "!l1s reset - reset dedup cache\n"
               "!l1s remote on|off - allow LoRa commands (local only to change, default off)\n"
@@ -235,6 +255,8 @@ void L1sCommandModule::replyHelp(const meshtastic_MeshPacket &mp, bool local)
           "!l1s on|off - 受信の有効/無効（常時受信）\n"
           "!l1s ch <0-7> - 投稿先チャネル（0=投稿なし、手元表示はl1s-cmdのみ）\n"
           "!l1s dbg on|off - Debug（重複排除の無効化）\n"
+          "!l1s hop <0-7> - 投稿のhop limit（既定0、中継なし）\n"
+          "!l1s mqtt on|off - 他ノードのMQTT uplink許可（既定OFF）\n"
           "!l1s reset - 重複排除キャッシュのリセット\n"
           "!l1s remote on|off - LoRa経由コマンドの許可（変更はローカルのみ、既定OFF）\n"
           "!l1s lang ja|en - 応答言語（既定 ja）\n"
@@ -249,6 +271,8 @@ void L1sCommandModule::replyHelp(const meshtastic_MeshPacket &mp, bool local)
           "!l1s usb on|off - USB給電中は常時受信\n"
           "!l1s ch <0-7> - 投稿先チャネル（0=投稿なし、手元表示はl1s-cmdのみ）\n"
           "!l1s dbg on|off - Debug（重複排除の無効化）\n"
+          "!l1s hop <0-7> - 投稿のhop limit（既定0、中継なし）\n"
+          "!l1s mqtt on|off - 他ノードのMQTT uplink許可（既定OFF）\n"
           "!l1s act [1|3|5|10] - 能動的受信（分）\n"
           "!l1s reset - 重複排除キャッシュのリセット\n"
           "!l1s remote on|off - LoRa経由コマンドの許可（変更はローカルのみ、既定OFF）\n"
@@ -335,18 +359,22 @@ ProcessMessage L1sCommandModule::handleReceived(const meshtastic_MeshPacket &mp)
         if (langEnglish)
             reply(mp, local,
 #ifdef L1S_AT6668
-                  "[QZSS] L1S usage: !l1s [@xxxx] on|off|ch <0-7>|dbg on|off|reset|remote on|off|lang ja|en|help|?"
+                  "[QZSS] L1S usage: !l1s [@xxxx] on|off|ch <0-7>|dbg on|off|hop <0-7>|mqtt on|off|reset|remote on|off|lang "
+                  "ja|en|help|?"
 #else
-                  "[QZSS] L1S usage: !l1s [@xxxx] on|off|min <0-120>|per <sec>|usb on|off|ch <0-7>|dbg on|off|act "
+                  "[QZSS] L1S usage: !l1s [@xxxx] on|off|min <0-120>|per <sec>|usb on|off|ch <0-7>|dbg on|off|hop <0-7>|mqtt "
+                  "on|off|act "
                   "[1|3|5|10]|reset|remote on|off|lang ja|en|help|?"
 #endif
             );
         else
             reply(mp, local,
 #ifdef L1S_AT6668
-                  "[QZSS] L1S 使い方: !l1s [@xxxx] on|off|ch <0-7>|dbg on|off|reset|remote on|off|lang ja|en|help|?"
+                  "[QZSS] L1S 使い方: !l1s [@xxxx] on|off|ch <0-7>|dbg on|off|hop <0-7>|mqtt on|off|reset|remote on|off|lang "
+                  "ja|en|help|?"
 #else
-                  "[QZSS] L1S 使い方: !l1s [@xxxx] on|off|min <0-120>|per <秒>|usb on|off|ch <0-7>|dbg on|off|act "
+                  "[QZSS] L1S 使い方: !l1s [@xxxx] on|off|min <0-120>|per <秒>|usb on|off|ch <0-7>|dbg on|off|hop <0-7>|mqtt "
+                  "on|off|act "
                   "[1|3|5|10]|reset|remote on|off|lang ja|en|help|?"
 #endif
             );
@@ -467,6 +495,26 @@ ProcessMessage L1sCommandModule::handleReceived(const meshtastic_MeshPacket &mp)
         }
         w = (w & ~(0x4000u | 0x1000u | 0x80u)) | 0x4000u | ((code & 1) << 7) | ((code >> 1) << 12);
         changed = true;
+    } else if (!strcasecmp(cmd, "hop")) {
+        unsigned v;
+        if (!parseUInt(arg, 7, v)) {
+            usage();
+            return ProcessMessage::CONTINUE;
+        }
+        if (!QzssDcr::setPostingHopLimit(static_cast<uint8_t>(v)))
+            LOG_WARN("L1S command: failed to save hop setting");
+        replyStatus(mp, local, "[QZSS] L1S ok");
+        return ProcessMessage::CONTINUE;
+    } else if (!strcasecmp(cmd, "mqtt")) {
+        bool on;
+        if (!parseOnOff(arg, on)) {
+            usage();
+            return ProcessMessage::CONTINUE;
+        }
+        if (!QzssDcr::setPostingMqttOk(on))
+            LOG_WARN("L1S command: failed to save mqtt setting");
+        replyStatus(mp, local, "[QZSS] L1S ok");
+        return ProcessMessage::CONTINUE;
     } else if (!strcasecmp(cmd, "reset")) {
 #ifdef L1S_AT6668
         bool ok = QzssDcr::resetDedupCache();

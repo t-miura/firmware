@@ -27,6 +27,12 @@ void ensureChannelIfEnabled();
 void begin();
 bool isEnabled();
 bool isForwardingEnabled();
+uint8_t postingHopLimit();
+bool postingMqttOk();
+bool setPostingHopLimit(uint8_t hop);
+bool setPostingMqttOk(bool ok);
+bool channelDefaultMigrated();
+bool markChannelDefaultMigrated();
 bool setForwardingEnabled(bool enabled);
 #if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
 void setT1000ePosting(int channel, bool forwarding, bool dedupBypass);

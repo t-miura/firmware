@@ -164,6 +164,10 @@ bool receptionEnabled()
 #endif
 }
 std::atomic<bool> cancelForwarding{false};
+std::atomic<uint8_t> postingHop{0};
+std::atomic<bool> postingMqtt{false};
+std::atomic<bool> cmdChannelMigrated{false};
+std::atomic<bool> cmdSettingsLoaded{false};
 std::atomic<bool> m10Detected{false};
 std::atomic<bool> settingsLoaded{false};
 std::atomic<bool> parserResetPending{false};
@@ -259,6 +263,91 @@ bool saveSettings()
     }
     auto file = SafeFile(SETTINGS_FILE_NAME, true);
     return file.write(reinterpret_cast<const uint8_t *>(&record), sizeof(record)) == sizeof(record) && file.close();
+#else
+    return true;
+#endif
+}
+
+// /prefs/l1s_cmd.dat v2 shares remote/lang (L1sCommandModule) with hop/mqttOk/channelMigrated (QzssDcr).
+constexpr char CMD_SETTINGS_FILE_NAME[] = "/prefs/l1s_cmd.dat";
+constexpr uint32_t CMD_SETTINGS_MAGIC = 0x4c31434d; // "L1CM"
+struct CmdSettingsRecord {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t remoteAllowed;
+    uint8_t langEnglish;
+    uint8_t reserved1;
+    uint8_t hop;
+    uint8_t mqttOk;
+    uint8_t channelMigrated;
+    uint8_t reserved2;
+};
+static_assert(sizeof(CmdSettingsRecord) == 12);
+
+bool readCmdSettingsRecord(CmdSettingsRecord &record)
+{
+    record = {};
+#ifdef FSCom
+    size_t bytesRead = 0;
+    {
+        concurrency::LockGuard guard(spiLock);
+        if (!FSCom.exists(CMD_SETTINGS_FILE_NAME))
+            return false;
+        auto file = FSCom.open(CMD_SETTINGS_FILE_NAME, FILE_O_READ);
+        if (!file)
+            return false;
+        bytesRead = file.read(reinterpret_cast<uint8_t *>(&record), sizeof(record));
+        file.close();
+    }
+    if (record.magic != CMD_SETTINGS_MAGIC)
+        return false;
+    if (record.version == 1)
+        return bytesRead >= 8;
+    return record.version == 2 && bytesRead == sizeof(record);
+#else
+    return false;
+#endif
+}
+
+void loadCmdSettings()
+{
+    if (cmdSettingsLoaded.exchange(true))
+        return;
+    CmdSettingsRecord record;
+    if (readCmdSettingsRecord(record) && record.version == 2) {
+        postingHop.store(record.hop <= 7 ? record.hop : 0);
+        postingMqtt.store(record.mqttOk != 0);
+        cmdChannelMigrated.store(record.channelMigrated != 0);
+    }
+}
+
+bool saveCmdSettings()
+{
+#ifdef FSCom
+    CmdSettingsRecord record;
+    const bool hadRecord = readCmdSettingsRecord(record);
+    record.magic = CMD_SETTINGS_MAGIC;
+    record.version = 2;
+    if (!hadRecord) {
+        record.remoteAllowed = 0;
+        record.langEnglish = 0;
+    }
+    record.reserved1 = 0;
+    record.hop = postingHop.load();
+    record.mqttOk = postingMqtt.load() ? 1 : 0;
+    record.channelMigrated = cmdChannelMigrated.load() ? 1 : 0;
+    record.reserved2 = 0;
+    {
+        concurrency::LockGuard guard(spiLock);
+        FSCom.mkdir("/prefs");
+    }
+    auto file = SafeFile(CMD_SETTINGS_FILE_NAME, true);
+    size_t written = 0;
+    {
+        concurrency::LockGuard guard(spiLock);
+        written = file.write(reinterpret_cast<const uint8_t *>(&record), sizeof(record));
+    }
+    return written == sizeof(record) && file.close();
 #else
     return true;
 #endif
@@ -3510,10 +3599,10 @@ int32_t ForwardingThread::runOnce()
     }
     if (auto *packet = router->allocForSending()) {
         packet->channel = sendChannel;
-#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
-        if (!t1000eForwarding.load())
-#endif
-            packet->hop_limit = 0;
+        // Presetting has_bitfield makes Router::perhapsEncode() keep this ok_to_mqtt value.
+        packet->hop_limit = postingHop.load();
+        packet->decoded.has_bitfield = true;
+        packet->decoded.bitfield = postingMqtt.load() ? 1 : 0;
         packet->want_ack = false;
         packet->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
         const auto &text = report.parts[report.nextPart];
@@ -3780,6 +3869,7 @@ bool setupChannel(bool createIfMissing);
 
 void begin()
 {
+    loadCmdSettings();
     setupChannel(false);
     ensureChannelIfEnabled();
     if (!chatBuffers) {
@@ -4148,6 +4238,67 @@ bool isForwardingEnabled()
 {
     loadSettings();
     return forwardingEnabled.load();
+}
+
+uint8_t postingHopLimit()
+{
+    loadCmdSettings();
+    return postingHop.load();
+}
+
+bool postingMqttOk()
+{
+    loadCmdSettings();
+    return postingMqtt.load();
+}
+
+bool setPostingHopLimit(uint8_t hop)
+{
+    loadCmdSettings();
+    if (hop > 7)
+        return false;
+    const uint8_t previous = postingHop.exchange(hop);
+    if (previous == hop)
+        return true;
+    if (!saveCmdSettings()) {
+        postingHop.store(previous);
+        LOG_WARN("Failed to save QZSS posting hop setting");
+        return false;
+    }
+    return true;
+}
+
+bool setPostingMqttOk(bool ok)
+{
+    loadCmdSettings();
+    const bool previous = postingMqtt.exchange(ok);
+    if (previous == ok)
+        return true;
+    if (!saveCmdSettings()) {
+        postingMqtt.store(previous);
+        LOG_WARN("Failed to save QZSS posting mqtt setting");
+        return false;
+    }
+    return true;
+}
+
+bool channelDefaultMigrated()
+{
+    loadCmdSettings();
+    return cmdChannelMigrated.load();
+}
+
+bool markChannelDefaultMigrated()
+{
+    loadCmdSettings();
+    if (cmdChannelMigrated.exchange(true))
+        return true;
+    if (!saveCmdSettings()) {
+        cmdChannelMigrated.store(false);
+        LOG_WARN("Failed to save QZSS channel migration flag");
+        return false;
+    }
+    return true;
 }
 
 bool setForwardingEnabled(bool value)
