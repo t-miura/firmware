@@ -14,6 +14,9 @@
 #include "UptimeClock.h"
 #include "airtime.h"
 #include "gps/RTC.h"
+#if defined(HAS_QZSS_DCR)
+#include "gps/QzssDcr.h"
+#endif
 #if !MESHTASTIC_EXCLUDE_MQTT
 #include "mqtt/MQTT.h"
 #endif
@@ -649,6 +652,18 @@ void InkHUD::MenuApplet::execute(MenuItem item)
         service->reloadConfig(SEGMENT_CONFIG);
 #endif
         break;
+
+#if defined(HAS_QZSS_DCR)
+    case TOGGLE_QZSS_DCR:
+        if (gps && gps->supportsL1sReception())
+            QzssDcr::setReceptionEnabled(!QzssDcr::isEnabled());
+        break;
+
+    case TOGGLE_QZSS_RELAY:
+        if (gps && gps->supportsL1sReception())
+            QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());
+        break;
+#endif
 
     case TOGGLE_SMART_POSITION:
         config.position.position_broadcast_smart_enabled = !config.position.position_broadcast_smart_enabled;
@@ -1604,6 +1619,14 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
                                                     config.position.gps_update_interval, "Default"));
             items.push_back(MenuItem(nodeConfigLabels.back().c_str(), MenuAction::NO_ACTION,
                                      MenuPage::NODE_CONFIG_POSITION_GPS_UPDATE_INTERVAL));
+#if defined(HAS_QZSS_DCR)
+            if (gps && gps->supportsL1sReception()) {
+                items.push_back(MenuItem(QzssDcr::isEnabled() ? "QZSS DCR: On" : "QZSS DCR: Off", MenuAction::TOGGLE_QZSS_DCR,
+                                         MenuPage::NODE_CONFIG_POSITION));
+                items.push_back(MenuItem(QzssDcr::isForwardingEnabled() ? "QZSS Relay: On" : "QZSS Relay: Off",
+                                         MenuAction::TOGGLE_QZSS_RELAY, MenuPage::NODE_CONFIG_POSITION));
+            }
+#endif
         }
 #endif
 

@@ -27,6 +27,9 @@
 #include "mesh/TypeConversions.h"
 #include "meshUtils.h"
 #include "modules/ExternalNotificationModule.h"
+#ifdef MESHTASTIC_INCLUDE_INKHUD
+#include "modules/TextMessageModule.h"
+#endif
 #ifdef MESHTASTIC_ENCRYPTED_STORAGE
 #include "security/EncryptedStorage.h"
 #endif
@@ -3256,7 +3259,10 @@ bool publishChat(std::string_view text, NodeNum sender, uint8_t channel, bool lo
     packet->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
     packet->decoded.payload.size = text.size();
     std::memcpy(packet->decoded.payload.bytes, text.data(), text.size());
-#if HAS_SCREEN || defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS)
+#if defined(MESHTASTIC_INCLUDE_INKHUD)
+    if (messageStore.tryAddFromPacket(*packet) && textMessageModule)
+        textMessageModule->notifyObservers(packet);
+#elif HAS_SCREEN || defined(MESHTASTIC_INCLUDE_NICHE_GRAPHICS)
     messageStore.tryAddFromPacket(*packet);
 #endif
     char line[sizeof(packet->decoded.payload.bytes) + 1];
