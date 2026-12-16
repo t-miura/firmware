@@ -83,6 +83,13 @@ static inline bool keepAt6668L1sActive(GnssModel_t model)
            config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED;
 }
 #endif
+#ifdef TRACKER_T1000_E
+// Full AG3335 debug bursts need extra UART receive headroom when the GPS thread is delayed.
+static constexpr int32_t T1000E_QZSS_DEBUG_POLL_MS = 100;
+static bool t1000eDetailedDebugEnabled = false;
+static bool t1000eHasDebugRequestMs = false;
+static uint32_t t1000eLastDebugRequestMs = 0;
+#endif
 
 static inline bool isAiroha(GnssModel_t model)
 {
@@ -1759,6 +1766,16 @@ void GPS::setPowerState(GPSPowerState newState, uint32_t sleepTime)
         lastGgaFixMs = 0; // and not before a GGA reports a fix after the wake
     }
 #endif
+#ifdef TRACKER_T1000_E
+    if (newState != GPS_ACTIVE) {
+        if (t1000eDetailedDebugEnabled && _serial_gps && gnssModel == GNSS_MODEL_AG3335) {
+            _serial_gps->write("$PAIR086,0*28\r\n");
+            _serial_gps->flush();
+        }
+        t1000eDetailedDebugEnabled = false;
+        L1s::resetParser();
+    }
+#endif
 
     switch (newState) {
     case GPS_ACTIVE:
@@ -2420,6 +2437,9 @@ int32_t GPS::runOnce()
             L1s::running = true;
             L1s::pairRestart = false;
             stage = 0;
+            t1000eDetailedDebugEnabled = false;
+            t1000eHasDebugRequestMs = false;
+            L1s::resetParser();
             digitalWrite(GPS_RTC_INT, HIGH);
             delay(3);
             digitalWrite(GPS_RTC_INT, LOW);
@@ -2427,10 +2447,42 @@ int32_t GPS::runOnce()
         }
         if (powerState == GPS_ACTIVE) {
             static const uint16_t offsets[] = {150, 500, 2500, 3200, 4000, 4800};
-            static const char *const cmds[] = {"$PAIR382,1*2E\r\n", "$PAIR066,1,1,1,1,1,0*3B\r\n", "$PAIR410,0*23\r\n",
-                                               "$PAIR420,1*21\r\n", "$PAIR400,3*21\r\n",           "$PAIR513*3D\r\n"};
+            static const char *const cmds[] = {"$PAIR382,1*2E\r\n$PAIR086,0*28\r\n",
+                                               "$PAIR066,1,1,1,1,1,0*3B\r\n",
+                                               "$PAIR410,0*23\r\n",
+                                               "$PAIR420,1*21\r\n",
+                                               "$PAIR400,3*21\r\n",
+                                               "$PAIR513*3D\r\n"};
             if (stage < 6 && Throttle::hasElapsed(L1s::start, offsets[stage]))
                 _serial_gps->write(cmds[stage++]);
+            if (stage >= 6 && _serial_gps && gnssModel == GNSS_MODEL_AG3335 && !t1000eDetailedDebugEnabled &&
+                (!t1000eHasDebugRequestMs || Throttle::hasElapsed(t1000eLastDebugRequestMs, 2000))) {
+                t1000eLastDebugRequestMs = Time::getMillis();
+                t1000eHasDebugRequestMs = true;
+                _serial_gps->write("$PAIR086,1*29\r\n");
+                const char *ack = "$PAIR001,086,0*";
+                if (getACKAny(&ack, 1, 350) == GNSS_RESPONSE_OK) {
+                    t1000eDetailedDebugEnabled = true;
+                    LOG_INFO("AG3335 detailed debug output enabled");
+                }
+            }
+        }
+    } else if (t1000eDetailedDebugEnabled) {
+        if (powerState == GPS_ACTIVE && _serial_gps && gnssModel == GNSS_MODEL_AG3335) {
+            if (!t1000eHasDebugRequestMs || Throttle::hasElapsed(t1000eLastDebugRequestMs, 2000)) {
+                t1000eLastDebugRequestMs = Time::getMillis();
+                t1000eHasDebugRequestMs = true;
+                _serial_gps->write("$PAIR086,0*28\r\n");
+                const char *ack = "$PAIR001,086,0*";
+                if (getACKAny(&ack, 1, 350) == GNSS_RESPONSE_OK) {
+                    t1000eDetailedDebugEnabled = false;
+                    L1s::resetParser();
+                    LOG_INFO("AG3335 detailed debug output disabled");
+                }
+            }
+        } else {
+            t1000eDetailedDebugEnabled = false;
+            L1s::resetParser();
         }
     }
 #endif
@@ -2534,6 +2586,11 @@ int32_t GPS::runOnce()
     }
 #ifdef TRACKER_T1000_E
     if (L1s::receiving() && powerState == GPS_ACTIVE && L1s::done()) {
+        if (t1000eDetailedDebugEnabled) {
+            _serial_gps->write("$PAIR086,0*28\r\n");
+            t1000eDetailedDebugEnabled = false;
+        }
+        L1s::resetParser();
         _serial_gps->write("$PAIR382,0*2F\r\n");
         _serial_gps->flush();
         digitalWrite(GPS_SLEEP_INT, HIGH);
@@ -2566,6 +2623,10 @@ int32_t GPS::runOnce()
 #ifdef L1S_AT6668
     if (keepAt6668L1sActive(gnssModel))
         return GPS_THREAD_INTERVAL + (int32_t)random(16);
+#endif
+#ifdef TRACKER_T1000_E
+    if (L1s::receiving() && powerState == GPS_ACTIVE && t1000eDetailedDebugEnabled)
+        return T1000E_QZSS_DEBUG_POLL_MS + (int32_t)random(16);
 #endif
     // The spread keeps drains from locking to the GPS's 1 s bursts, so NMEA arrival bounds tighten (NmeaTimeEstimator)
     return (powerState == GPS_ACTIVE) ? GPS_THREAD_INTERVAL + (int32_t)random(16) : 5000;

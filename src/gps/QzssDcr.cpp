@@ -57,7 +57,12 @@ constexpr uint32_t SETTINGS_MAGIC = 0x515A4C31;
 constexpr uint8_t SETTINGS_VERSION = 2;
 constexpr char RECENT_CACHE_FILE_NAME[] = "/prefs/qzss_dcr_recent.dat";
 constexpr uint32_t RECENT_CACHE_MAGIC = 0x51445243;
+#ifdef TRACKER_T1000_E
+// Older T1000-E caches may contain reports accepted without a matching zero status byte.
+constexpr uint8_t RECENT_CACHE_VERSION = 2;
+#else
 constexpr uint8_t RECENT_CACHE_VERSION = 1;
+#endif
 constexpr uint32_t RECENT_CACHE_FLUSH_INTERVAL_MS = 10 * 60 * 1000UL;
 constexpr uint32_t CAPTURE_TIMEOUT_MS = 60000;
 constexpr uint32_t DIAGNOSTIC_LOG_INTERVAL_MS = 30000;
