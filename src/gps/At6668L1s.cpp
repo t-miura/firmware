@@ -142,6 +142,7 @@ bool At6668L1s::setPostingChannel(uint8_t channel)
         return false;
     unsigned w = settingsWord();
     w = (w & ~(7u << 9)) | (static_cast<unsigned>(channel) << 9);
+    QzssDcr::markChannelDefaultMigrated();
     persistSettingsWord(w);
     return true;
 }

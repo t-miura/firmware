@@ -3870,8 +3870,7 @@ bool setupChannel(bool createIfMissing);
 void begin()
 {
     loadCmdSettings();
-    setupChannel(false);
-    ensureChannelIfEnabled();
+    ensureChannel();
     if (!chatBuffers) {
 #if defined(ARCH_ESP32) && defined(BOARD_HAS_PSRAM)
         if (auto *memory = ps_malloc(sizeof(ChatBuffers)))
@@ -4007,7 +4006,7 @@ bool setupChannel(bool createIfMissing)
     if (!createIfMissing)
         return false;
 
-    for (ChannelIndex i = 0; i < channelFile.channels_count; ++i) {
+    for (ChannelIndex i = 1; i < channelFile.channels_count; ++i) {
         meshtastic_Channel &channel = channels.getByIndex(i);
         if (channel.role != meshtastic_Channel_Role_DISABLED ||
             (channel.has_settings && !isEmptyChannelSettings(channel.settings)))
@@ -4029,15 +4028,27 @@ bool setupChannel(bool createIfMissing)
     return false;
 }
 
-void ensureChannelIfEnabled()
+void ensureChannel()
 {
-#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
-    return;
-#else
-    if (!receptionEnabled() || channelIndex != NO_CHANNEL)
+    loadCmdSettings();
+    if (channelIndex == NO_CHANNEL)
+        setupChannel(true);
+    if (channelIndex == NO_CHANNEL || cmdChannelMigrated.load())
         return;
-    setupChannel(true);
+    // One-time migration: make the auto-created QZSS-DCR channel the default posting destination.
+#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+    if (channelIndex == 0)
+        return; // ch bits cannot express the primary channel; retry later
+    unsigned w = config.position.gps_attempt_time;
+    if ((w >> 16) != 0x4c53)
+        w = 0x4c530000u; // reception stays off (minutes = 0)
+    w = (w & ~(7u << 9)) | (static_cast<unsigned>(channelIndex) << 9);
+    config.position.gps_attempt_time = w;
+    nodeDB->saveToDisk(SEGMENT_CONFIG);
+    t1000ePostingChannel.store(channelIndex);
 #endif
+    if (markChannelDefaultMigrated())
+        LOG_INFO("QZSS-DCR channel %u is now the default posting channel", channelIndex);
 }
 
 bool isEnabled()
@@ -4223,7 +4234,7 @@ bool setEnabled(bool value)
     if (!value)
         cancelForwarding.store(true);
     else
-        ensureChannelIfEnabled();
+        ensureChannel();
     hasCapturedSatellite.store(false);
     hasSatelliteReport.store(false);
     for (auto &satellite : qzssSatelliteData)

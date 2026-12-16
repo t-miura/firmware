@@ -1456,7 +1456,7 @@ bool GPS::setup()
             (void)saveProbeCache();
 #if defined(HAS_QZSS_DCR)
             if (gnssModel == GNSS_MODEL_UBLOX10)
-                QzssDcr::ensureChannelIfEnabled();
+                QzssDcr::ensureChannel();
 #endif
 #ifdef HAS_AIROHA_SLEEP
             // Sleep misses while unidentified (e.g. knob off) must not lock out the identified receiver.
