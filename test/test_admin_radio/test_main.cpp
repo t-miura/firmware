@@ -8,11 +8,7 @@
  *  3. RadioInterface::validateConfigLora()
  *  4. RadioInterface::clampConfigLora()
  *  5. RegionInfo preset lists (PRESETS_STD, PRESETS_EU_868, PRESETS_UNDEF)
- *  6. RegionInfo::getSlotPlan() in src/mesh/MeshRadio.h and RadioInterface::frequencySlotCount() /
- *     clampConfigLora() in src/mesh/RadioInterface.cpp: real-region slot counts, unit-channel raster
- *     padding (JP ARIB STD-T108 200 kHz grid), relative-epsilon floor slot counts on unit-channel
- *     rasters (keeping develop's round() off-raster), and the invariant that no unit-channel-raster
- *     preset top slot extends past freqEnd (plus agreement between slot-count callers).
+ *  6. RadioInterface::frequencySlotCount() on real region tables
  *  7. ClientNotification.type on the paths that do not set it as a literal at the send site:
  *     AdminModule's channel-warning queue (queueChannelWarning()/flushChannelWarnings()) and
  *     RadioInterface::checkConfigRegion(), which hands its failure type to validateConfigRegion().
@@ -43,13 +39,14 @@
 #include "meshtastic/config.pb.h"
 #include "support/AdminModuleTestShim.h"
 
+extern meshtastic_Channel dummyChannel; // Channels.cpp: what getByIndex() returns for an out-of-range index
+
 // Every client notification the AdminModule emits flows through sendClientNotification();
 // capture each formatted message so the warning/coalescing tests can assert on the exact
 // set of messages produced by a sequence of admin messages. This shadows test/support/MockMeshService.h's
 // release-only stub because these tests need to inspect the captured message text, not just avoid leaks.
 static std::vector<std::string> capturedWarnings;
 static std::vector<meshtastic_ClientNotification_NotificationType> capturedTypes; // parallel to capturedWarnings
-static std::vector<meshtastic_LogRecord_Level> capturedLevels;                    // parallel to capturedWarnings
 
 class MockMeshService : public MeshService
 {
@@ -58,7 +55,6 @@ class MockMeshService : public MeshService
     {
         capturedWarnings.push_back(n->message);
         capturedTypes.push_back(n->type);
-        capturedLevels.push_back(n->level);
         releaseClientNotificationToPool(n);
     }
 };
@@ -383,8 +379,111 @@ static void test_clampLoadedLoraConfig_legacyDefaultPrimaryGetsThePresetSlot()
                              RadioInterface::resolveFrequencySlot(config.lora, channelFile.channels[0].settings.name));
 }
 
-static bool restorePrefsOnDisk = false;
-static meshtastic_CriticalErrorCode savedErrorCode;
+// Channels::ensurePrimary() restores a PRIMARY when the saved table has none. The boot-time clamp must call it
+// first: the clamp and the radio take the primary's name for the slot, and without a PRIMARY that is whatever
+// name slot 0 holds.
+static void test_clampLoadedLoraConfig_noPrimaryRestoresTheDefaultBeforeHashing()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    channelFile.channels[0].role = meshtastic_Channel_Role_DISABLED;
+    strncpy(channelFile.channels[0].settings.name, "A", sizeof(channelFile.channels[0].settings.name));
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    meshtastic_Config_LoRaConfig unset = config.lora;
+    const uint32_t presetSlot = RadioInterface::resolveFrequencySlot(unset, "");
+    config.lora.channel_num = 200; // more than US LongFast's 104 slots
+
+    nodeDB->clampLoadedLoraConfig();
+
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_EQUAL_UINT32(presetSlot,
+                             RadioInterface::resolveFrequencySlot(config.lora, channelFile.channels[0].settings.name));
+}
+
+// A SECONDARY at the stale primary slot is promoted with its own key, not replaced by the default:
+// replacing it would silently move the node to the public default channel.
+static void test_onConfigChanged_noPrimaryPromotesTheSecondaryWithItsKey()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    strncpy(ch.settings.name, "private", sizeof(ch.settings.name));
+    ch.settings.psk.size = 16;
+    memset(ch.settings.psk.bytes, 0x5A, ch.settings.psk.size);
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_EQUAL_STRING("private", ch.settings.name);
+    TEST_ASSERT_EQUAL(16, ch.settings.psk.size);
+    TEST_ASSERT_EQUAL_HEX8(0x5A, ch.settings.psk.bytes[0]);
+}
+
+// A SECONDARY with no settings must get the default, not be promoted: fixupChannel() disables a settings-less
+// slot, so promoting it would leave the table with no PRIMARY again.
+static void test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_SECONDARY;
+    ch.has_settings = false;
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(0, channels.getPrimaryIndex());
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_TRUE(ch.has_settings);
+    TEST_ASSERT_EQUAL(1, ch.settings.psk.size); // the default PSK index
+}
+
+// On a fresh install the boot-time clamp runs before initDefaults() fills the channel table. Restoring or fixing
+// up slot 0 of the empty table writes getByIndex()'s shared dummy channel instead; with the default key in it,
+// every out-of-range channel index resolves to a key, and setCrypto() reads hashes[] past its end
+// (test_packet_signing's test_C13 caught this under AddressSanitizer).
+static void test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone()
+{
+    dummyChannel = meshtastic_Channel_init_zero;
+    dummyChannel.index = -1;
+    memset(&channelFile, 0, sizeof(channelFile));
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+
+    nodeDB->clampLoadedLoraConfig();
+
+    TEST_ASSERT_EQUAL(0, channelFile.channels_count);
+    TEST_ASSERT_FALSE(dummyChannel.has_settings);
+    TEST_ASSERT_EQUAL(0, dummyChannel.settings.psk.size);
+    TEST_ASSERT_LESS_THAN(0, channels.getKey(MAX_NUM_CHANNELS).length);
+}
+
+// The default channel restored in place of a disabled slot is not an AEAD channel. A use_aead left on that slot
+// would put 0xAE into its hash, so default-channel peers would no longer match it.
+static void test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead()
+{
+    channels.initDefaults();
+    channels.onConfigChanged();
+    meshtastic_Channel &ch = channelFile.channels[0];
+    ch.role = meshtastic_Channel_Role_DISABLED;
+    ch.settings.use_aead = true;
+
+    channels.onConfigChanged();
+
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, ch.role);
+    TEST_ASSERT_FALSE(ch.settings.use_aead);
+    TEST_ASSERT_FALSE(channels.isAEADEnabled(0));
+}
 
 static void test_clampConfigLora_customBwTooWideClampedToDefaultBw()
 {
@@ -532,207 +631,6 @@ static void test_clampConfigLora_narrowPresetOnHam125cmDoesNotSwap()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW, cfg.modem_preset);
 }
 
-static void resetUnnamedPrimaryChannel()
-{
-    channels.initDefaults();
-    channels.resolvePrimaryIndex();
-    channels.getByIndex(channels.getPrimaryIndex()).settings.name[0] = '\0';
-}
-
-static void test_clampConfigLora_longSlowOnJPClampedToLongFast()
-{
-    // Regulatory migration of removed JP LONG_SLOW clamps to LONG_FAST at INFO without Critical Fault #7.
-    resetUnnamedPrimaryChannel();
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    cfg.use_preset = true;
-    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-
-    RadioInterface::clampConfigLora(cfg);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, cfg.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-}
-
-static void test_clampConfigLora_longModerateOnJPClampedToLongFast()
-{
-    // Regulatory migration of removed JP LONG_MODERATE clamps to LONG_FAST at INFO without Critical Fault #7.
-    resetUnnamedPrimaryChannel();
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    cfg.use_preset = true;
-    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE;
-
-    RadioInterface::clampConfigLora(cfg);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, cfg.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-}
-
-static void test_validateConfigLora_invalidPresetIsQuiet()
-{
-    // Pure validation (clamp == false) must return false without emitting client notifications or
-    // latching a critical error so local callers can defer cleanly to clampConfigLora().
-    resetUnnamedPrimaryChannel();
-
-    for (auto preset :
-         {meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE,
-          meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO,
-          meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_TURBO}) {
-        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        cfg.use_preset = true;
-        cfg.modem_preset = preset;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL_INT(0, (int)capturedTypes.size());
-    }
-
-    // Outside a region's retiredPresets list an invalid preset is still a fault, as before
-    meshtastic_Config_LoRaConfig euCfg = meshtastic_Config_LoRaConfig_init_zero;
-    euCfg.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
-    euCfg.use_preset = true;
-    euCfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
-    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(euCfg));
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-}
-
-static void test_clampConfigLora_jpPresetMigrationRepairsSlot()
-{
-    // JP LONG_MODERATE and LONG_SLOW ran at 125 kHz (24 pre-ARIB slots / 15 ARIB slots).
-    // Migrating to 250 kHz LONG_FAST (7 ARIB slots) invalidates slots 8..24 solely because bandwidth
-    // widened: the derived slot repair must stay informational (no Critical Fault #7), clear the
-    // failed pin to 0 (Auto), and resolve the fallback slot (6) from the pending migrated preset
-    // rather than stale global config.lora.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE;
-
-    // Case 1: LONG_MODERATE with slot 14 (<=24) -> clears pin to 0, resolves to LONG_FAST slot 6.
-    meshtastic_Config_LoRaConfig modCfg = meshtastic_Config_LoRaConfig_init_zero;
-    modCfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    modCfg.use_preset = true;
-    modCfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE;
-    modCfg.channel_num = 14;
-
-    RadioInterface::clampConfigLora(modCfg);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, modCfg.modem_preset);
-    TEST_ASSERT_EQUAL_UINT32(0, modCfg.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(modCfg, ""));
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[1]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[1]);
-
-    // Case 2: LONG_SLOW at upper valid pre-ARIB slot (24) -> clears pin to 0, resolves to LONG_FAST slot 6 at INFO.
-    capturedWarnings.clear();
-    capturedTypes.clear();
-    capturedLevels.clear();
-
-    meshtastic_Config_LoRaConfig slowCfg = meshtastic_Config_LoRaConfig_init_zero;
-    slowCfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    slowCfg.use_preset = true;
-    slowCfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-    slowCfg.channel_num = 24;
-
-    RadioInterface::clampConfigLora(slowCfg);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, slowCfg.modem_preset);
-    TEST_ASSERT_EQUAL_UINT32(0, slowCfg.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(slowCfg, ""));
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[1]);
-}
-
-static void test_clampConfigLora_jpMigrationPreservesValidSlot()
-{
-    // A pre-migration JP LONG_SLOW slot that still fits in LONG_FAST (e.g. slot 3 <= 7) must be
-    // preserved untouched with only the single preset-migration INFO notification.
-    resetUnnamedPrimaryChannel();
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    cfg.use_preset = true;
-    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-    cfg.channel_num = 3;
-
-    RadioInterface::clampConfigLora(cfg);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, cfg.modem_preset);
-    TEST_ASSERT_EQUAL_UINT32(3, cfg.channel_num);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-}
-
-static void test_clampConfigLora_jpMigrationStillErrorsBadSlot()
-{
-    // Slots that were already invalid before migration (>24 for pre-ARIB JP 125 kHz, or paired with a
-    // fabricated preset enum) must retain ERROR reporting and INVALID_RADIO_SETTING.
-    resetUnnamedPrimaryChannel();
-
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    cfg.use_preset = true;
-    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-    cfg.channel_num = 25;
-
-    RadioInterface::clampConfigLora(cfg);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, cfg.modem_preset);
-    TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(cfg, ""));
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-    TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[1]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[1]);
-
-    // Fabricated enum values are not known presets and must not downgrade an out-of-range slot.
-    error_code = meshtastic_CriticalErrorCode_NONE;
-    capturedWarnings.clear();
-    capturedTypes.clear();
-    capturedLevels.clear();
-
-    meshtastic_Config_LoRaConfig bogus = meshtastic_Config_LoRaConfig_init_zero;
-    bogus.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    bogus.use_preset = true;
-    bogus.modem_preset = (meshtastic_Config_LoRaConfig_ModemPreset)99;
-    bogus.channel_num = 10;
-
-    RadioInterface::clampConfigLora(bogus);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, bogus.modem_preset);
-    TEST_ASSERT_EQUAL_UINT32(0, bogus.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(bogus, ""));
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-    TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[1]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[1]);
-}
-
 static void test_validateConfigLora_siblingLockedPresetStillFailsValidation()
 {
     // Validation (no clamp) must keep failing so callers route into clampConfigLora,
@@ -743,77 +641,6 @@ static void test_validateConfigLora_siblingLockedPresetStillFailsValidation()
     cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_NARROW_FAST;
 
     TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
-}
-
-static void test_clampConfigLora_pendingPresetSwitchUsesPendingName()
-{
-    // With an unnamed primary channel, checkOrClampConfigLora() must resolve the default name from the
-    // prospective loraConfig rather than stale global config.lora.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST; // hash("ShortFast") % 104 + 1 == 68
-
-    // Case 1: pending switches from preset (SHORT_FAST) to custom (use_preset=false) with OOB channel_num=105.
-    meshtastic_Config_LoRaConfig toCustom = meshtastic_Config_LoRaConfig_init_zero;
-    toCustom.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    toCustom.use_preset = false;
-    toCustom.bandwidth = 250;
-    toCustom.spread_factor = 11;
-    toCustom.coding_rate = 5;
-    toCustom.channel_num = 105;
-    RadioInterface::clampConfigLora(toCustom);
-    TEST_ASSERT_EQUAL_UINT32(0, toCustom.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(toCustom));
-
-    // Case 2a: pending switches from SHORT_FAST (slot 68) to LONG_FAST (slot 20) with OOB channel_num=105.
-    meshtastic_Config_LoRaConfig toLongFast = meshtastic_Config_LoRaConfig_init_zero;
-    toLongFast.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    toLongFast.use_preset = true;
-    toLongFast.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    toLongFast.channel_num = 105;
-    RadioInterface::clampConfigLora(toLongFast);
-    TEST_ASSERT_EQUAL_UINT32(0, toLongFast.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(20, RadioInterface::resolveFrequencySlot(toLongFast, ""));
-
-    // Case 2b: pending LONG_FAST pinned to its own default slot 20 while global is still SHORT_FAST.
-    toLongFast.channel_num = 20;
-    RadioInterface::clampConfigLora(toLongFast);
-    TEST_ASSERT_EQUAL_UINT32(20, toLongFast.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-
-    // Case 3: explicitly named primary channel keeps uses_custom_channel_name=true.
-    strncpy(channels.getByIndex(channels.getPrimaryIndex()).settings.name, "CustomMesh",
-            sizeof(channels.getByIndex(channels.getPrimaryIndex()).settings.name) - 1);
-    toLongFast.channel_num = 0;
-    RadioInterface::clampConfigLora(toLongFast);
-    TEST_ASSERT_TRUE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-}
-
-static void test_clampConfigLora_allowRegionSwapFalseClampsEuSibling()
-{
-    // Disabling allowRegionSwap keeps an EU sibling region and clamps its preset to the region default.
-    resetUnnamedPrimaryChannel();
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_EU_866;
-    cfg.use_preset = true;
-    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-
-    RadioInterface::clampConfigLora(cfg, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_866, cfg.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
 }
 
 // -----------------------------------------------------------------------
@@ -906,13 +733,6 @@ static void test_regionTable_profileInvariants()
             if (r->getAvailablePresets()[i] == r->getDefaultPreset())
                 defaultFound = true;
         TEST_ASSERT_TRUE_MESSAGE(defaultFound, msg);
-        if (r->profile->retiredPresets) {
-            for (size_t i = 0; r->profile->retiredPresets[i] != MODEM_PRESET_END; i++) {
-                const auto retired = r->profile->retiredPresets[i];
-                TEST_ASSERT_TRUE_MESSAGE(isKnownModemPreset(retired), msg);
-                TEST_ASSERT_FALSE_MESSAGE(r->supportsPreset(retired), msg);
-            }
-        }
 
         if (r->code == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
             break;
@@ -941,7 +761,7 @@ static void test_onlyLORA24HasWideLora()
 }
 
 // -----------------------------------------------------------------------
-// RegionInfo::getSlotPlan() & RadioInterface::frequencySlotCount() on real region tables
+// RadioInterface::frequencySlotCount() on real region tables
 // -----------------------------------------------------------------------
 
 // EU_868 fits exactly one 250 kHz LONG_FAST channel, and EU_866's PROFILE_LITE carries non-zero spacing and
@@ -965,580 +785,6 @@ static void test_frequencySlotCount_realRegions()
     TEST_ASSERT_EQUAL_UINT32(4, RadioInterface::frequencySlotCount(cfg));
 }
 
-static void test_channelSpacingCalculation_US_LONG_FAST()
-{
-    const RegionInfo *us = getRegion(meshtastic_Config_LoRaConfig_RegionCode_US);
-    float bw = modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, us->wideLora);
-    const RegionInfo::SlotPlan plan = us->getSlotPlan(bw);
-
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.250f, plan.width);
-    TEST_ASSERT_EQUAL_UINT32(104, plan.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 902.125f, plan.firstCenter);
-}
-
-static void test_channelSpacingCalculation_EU868_LONG_FAST()
-{
-    const RegionInfo *eu = getRegion(meshtastic_Config_LoRaConfig_RegionCode_EU_868);
-    float bw = modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, eu->wideLora);
-    const RegionInfo::SlotPlan plan = eu->getSlotPlan(bw);
-
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.250f, plan.width);
-    TEST_ASSERT_EQUAL_UINT32(1, plan.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 869.525f, plan.firstCenter);
-}
-
-static void test_slotPlan_JP_250kHz_longFast()
-{
-    // ARIB STD-T108 Part 2 §3.2.3 & Table 3-12: 250 kHz bonds 2x200 kHz unit channels without
-    // crossing 922.3 MHz (ch 32/33 bonding is prohibited). Lower sub-band [920.5, 922.3] holds
-    // 4 slots (ch 24-31; ch 32 unbonded) and upper [922.3, 923.5] holds 3 slots (ch 33-38).
-    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
-    const float bw = modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, jp->wideLora);
-    const RegionInfo::SlotPlan plan = jp->getSlotPlan(bw);
-
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.200f, jp->profile->unitChannelMHz);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.300f, jp->bandSplitMHz);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.400f, plan.width);
-    TEST_ASSERT_EQUAL_UINT32(7, plan.count);
-    TEST_ASSERT_EQUAL_UINT32(4, plan.lowerCount);
-
-    const float expected[7] = {920.700f, 921.100f, 921.500f, 921.900f, 922.500f, 922.900f, 923.300f};
-    for (uint32_t s = 0; s < 7; s++) {
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, expected[s], plan.centerFreq(s));
-    }
-}
-
-static void test_slotPlan_JP_500kHz_shortTurbo()
-{
-    // ARIB STD-T108 Part 2 Table 3-13: 500 kHz bonds 3x200 kHz unit channels -> 3 lower + 2 upper = 5 slots.
-    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
-    const float bw = modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, jp->wideLora);
-    const RegionInfo::SlotPlan plan = jp->getSlotPlan(bw);
-
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.600f, plan.width);
-    TEST_ASSERT_EQUAL_UINT32(5, plan.count);
-    TEST_ASSERT_EQUAL_UINT32(3, plan.lowerCount);
-
-    const float expected[5] = {920.800f, 921.400f, 922.000f, 922.600f, 923.200f};
-    for (uint32_t s = 0; s < 5; s++) {
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, expected[s], plan.centerFreq(s));
-    }
-}
-
-static void test_slotPlan_JP_125kHz_and_62_5kHz()
-{
-    // ARIB STD-T108 Part 2 Table 3-11: <=200 kHz occupies 1 unit channel -> 9 lower (ch 24-32) +
-    // 6 upper (ch 33-38) = 15 slots. Pins ch 32 (922.2) and ch 33 (922.4) against float32 cancellation
-    // in (922.3f - 920.5f).
-    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
-    for (float bw : {125.0f, 62.5f}) {
-        const RegionInfo::SlotPlan plan = jp->getSlotPlan(bw);
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.200f, plan.width);
-        TEST_ASSERT_EQUAL_UINT32(15, plan.count);
-        TEST_ASSERT_EQUAL_UINT32(9, plan.lowerCount);
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.600f, plan.centerFreq(0));
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.200f, plan.centerFreq(8));
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.400f, plan.centerFreq(9));
-        TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.400f, plan.centerFreq(14));
-    }
-}
-
-static void test_slotPlan_JP_exactAndOverUnitMultiples()
-{
-    // Guards the unit-channel ceiling boundary and ARIB Tables 3-14/3-15 wider custom BWs:
-    // exact multiples stay in n units, fractional LoRa BWs (203.125 / 406.25 kHz) bond n+1 units,
-    // 800/1000 kHz stay legal on either side of 922.3 MHz, and 2000 kHz exceeds both sub-bands.
-    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
-
-    const RegionInfo::SlotPlan p200 = jp->getSlotPlan(200.0f);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.200f, p200.width);
-    TEST_ASSERT_EQUAL_UINT32(15, p200.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.600f, p200.centerFreq(0));
-
-    const RegionInfo::SlotPlan p203 = jp->getSlotPlan(bwCodeToKHz(200));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.400f, p203.width);
-    TEST_ASSERT_EQUAL_UINT32(7, p203.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.700f, p203.centerFreq(0));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.500f, p203.centerFreq(4));
-
-    const RegionInfo::SlotPlan p400 = jp->getSlotPlan(400.0f);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.400f, p400.width);
-    TEST_ASSERT_EQUAL_UINT32(7, p400.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.700f, p400.centerFreq(0));
-
-    const RegionInfo::SlotPlan p406 = jp->getSlotPlan(bwCodeToKHz(400));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.600f, p406.width);
-    TEST_ASSERT_EQUAL_UINT32(5, p406.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, p406.centerFreq(0));
-
-    const RegionInfo::SlotPlan p600 = jp->getSlotPlan(600.0f);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.600f, p600.width);
-    TEST_ASSERT_EQUAL_UINT32(5, p600.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, p600.centerFreq(0));
-
-    // Table 3-14 (4 units / 800 kHz): ch 24-27 (920.9), ch 28-31 (921.7) | ch 33-36 (922.7)
-    const RegionInfo::SlotPlan p800 = jp->getSlotPlan(800.0f);
-    TEST_ASSERT_EQUAL_UINT32(3, p800.count);
-    TEST_ASSERT_EQUAL_UINT32(2, p800.lowerCount);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.900f, p800.centerFreq(0));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 921.700f, p800.centerFreq(1));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.700f, p800.centerFreq(2));
-
-    // Table 3-15 (5 units / 1000 kHz): ch 24-28 (921.0) | ch 33-37 (922.8)
-    const RegionInfo::SlotPlan p1000 = jp->getSlotPlan(1000.0f);
-    TEST_ASSERT_EQUAL_UINT32(2, p1000.count);
-    TEST_ASSERT_EQUAL_UINT32(1, p1000.lowerCount);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 921.000f, p1000.centerFreq(0));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.800f, p1000.centerFreq(1));
-
-    // 2000 kHz exceeds both the 1800 kHz lower and 1200 kHz upper sub-bands.
-    TEST_ASSERT_EQUAL_UINT32(0, jp->getSlotPlan(2000.0f).count);
-}
-
-static void test_slotPlan_bandSplitLowerEmptyUsesUpper()
-{
-    // When a split region's lower sub-band is too narrow for the requested BW while the upper sub-band
-    // still fits slots (lowerCount == 0, upperCount > 0), slot 0 and firstCenter must land in the upper
-    // sub-band rather than pointing at the unusable lower sub-band.
-    const RegionInfo asymmetricSplit = {
-        meshtastic_Config_LoRaConfig_RegionCode_US,
-        920.5f,
-        923.5f,
-        100,
-        13,
-        false,
-        false,
-        &PROFILE_STD,
-        meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
-        0,
-        "TEST_ASYM_SPLIT",
-        920.9f, // lower span 0.4 MHz < 0.5 MHz BW; upper span 2.6 MHz -> 5 slots
-    };
-    const RegionInfo::SlotPlan plan = asymmetricSplit.getSlotPlan(500.0f);
-    TEST_ASSERT_EQUAL_UINT32(5, plan.count);
-    TEST_ASSERT_EQUAL_UINT32(0, plan.lowerCount);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 921.150f, plan.firstCenter);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 921.150f, plan.centerFreq(0));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.150f, plan.centerFreq(4));
-}
-
-static void test_slotPlan_nonPositiveBwReturnsEmpty()
-{
-    // Guards against silently substituting 250 kHz when a caller passes bwKHz <= 0.
-    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
-    TEST_ASSERT_EQUAL_UINT32(0, jp->getSlotPlan(0.0f).count);
-    TEST_ASSERT_EQUAL_UINT32(0, jp->getSlotPlan(-250.0f).count);
-}
-
-static void test_slotPlan_narrowSlotRelativeEpsilon()
-{
-    // An absolute +0.001 MHz epsilon inflated US bw=1 kHz to 26001 and was 12% of a 7.8 kHz slot.
-    // Relative (1 + 1e-6f) keeps exact multiples exact without overshooting freqEnd.
-    const RegionInfo *us = getRegion(meshtastic_Config_LoRaConfig_RegionCode_US);
-    const RegionInfo::SlotPlan p1 = us->getSlotPlan(1.0f);
-    TEST_ASSERT_EQUAL_UINT32(26000, p1.count);
-
-    const float bw78 = bwCodeToKHz(8); // 7.8 kHz
-    const RegionInfo::SlotPlan p78 = us->getSlotPlan(bw78);
-    TEST_ASSERT_EQUAL_UINT32(3333, p78.count);
-    TEST_ASSERT_TRUE(p78.firstCenter + (p78.count - 1) * p78.width + (bw78 / 2000.0f) <= us->freqEnd + 1e-4f);
-}
-
-static void test_slotPlan_spacedAndPaddedRegions()
-{
-    // EU_866 (spacing=0.4, padding=0.0375): 4 slots at 865.7, 866.3, 866.9, 867.5 MHz.
-    const RegionInfo *eu866 = getRegion(meshtastic_Config_LoRaConfig_RegionCode_EU_866);
-    const RegionInfo::SlotPlan lite =
-        eu866->getSlotPlan(modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, eu866->wideLora));
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.600f, lite.width);
-    TEST_ASSERT_EQUAL_UINT32(4, lite.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 865.700f, lite.firstCenter);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 867.500f, lite.firstCenter + 3 * lite.width);
-
-    // EU_N_868 (padding=0.0104): 3 slots at 869.442, 869.525, 869.608 MHz.
-    const RegionInfo *eun = getRegion(meshtastic_Config_LoRaConfig_RegionCode_EU_N_868);
-    const RegionInfo::SlotPlan narrow =
-        eun->getSlotPlan(modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW, eun->wideLora));
-    TEST_ASSERT_EQUAL_UINT32(3, narrow.count);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 869.442f, narrow.firstCenter);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 869.608f, narrow.firstCenter + 2 * narrow.width);
-}
-
-static void test_slotPlan_allRegionsPresetsStayInBand()
-{
-    // Band-edge and sub-band-split invariants: every slot must start at/after freqStart, never overlap its neighbor,
-    // never straddle bandSplitMHz when configured, agree with RadioInterface::frequencySlotCount(), and stay within
-    // freqEnd on unit-channel raster regions (off-raster regions retain round() counts whose top slot can pass freqEnd).
-    const RegionInfo *r = regions;
-    while (true) {
-        const meshtastic_Config_LoRaConfig_ModemPreset *presets = r->getAvailablePresets();
-        const bool hasSplit = (r->bandSplitMHz > r->freqStart && r->bandSplitMHz < r->freqEnd);
-        for (size_t i = 0; presets[i] != MODEM_PRESET_END; i++) {
-            const float bwKHz = modemPresetToBwKHz(presets[i], r->wideLora);
-            const float halfBwMHz = bwKHz / 2000.0f;
-            const RegionInfo::SlotPlan plan = r->getSlotPlan(bwKHz);
-
-            char msg[160];
-            snprintf(msg, sizeof(msg), "Region %s preset %d: count must be >= 1", r->name, (int)presets[i]);
-            TEST_ASSERT_GREATER_OR_EQUAL_UINT32_MESSAGE(1, plan.count, msg);
-
-            float prevUpper = 0.0f;
-            for (uint32_t s = 0; s < plan.count; s++) {
-                const float center = plan.centerFreq(s);
-                const float lowerEdge = center - halfBwMHz;
-                const float upperEdge = center + halfBwMHz;
-                snprintf(msg, sizeof(msg), "Region %s preset %d slot %u: lower %.4f < freqStart %.4f", r->name, (int)presets[i],
-                         (unsigned)(s + 1), lowerEdge, r->freqStart);
-                TEST_ASSERT_TRUE_MESSAGE(lowerEdge >= r->freqStart - 1e-4f, msg);
-                // Off the unit-channel raster round() keeps existing counts, whose top slot can pass freqEnd.
-                if (r->profile->unitChannelMHz > 0.0f) {
-                    snprintf(msg, sizeof(msg), "Region %s preset %d slot %u: upper %.4f > freqEnd %.4f", r->name, (int)presets[i],
-                             (unsigned)(s + 1), upperEdge, r->freqEnd);
-                    TEST_ASSERT_TRUE_MESSAGE(upperEdge <= r->freqEnd + 1e-4f, msg);
-                }
-                if (s > 0) {
-                    snprintf(msg, sizeof(msg), "Region %s preset %d slot %u: overlaps previous slot (%.4f < %.4f)", r->name,
-                             (int)presets[i], (unsigned)(s + 1), lowerEdge, prevUpper);
-                    TEST_ASSERT_TRUE_MESSAGE(lowerEdge >= prevUpper - 1e-4f, msg);
-                }
-                if (hasSplit) {
-                    const bool belowSplit = upperEdge <= r->bandSplitMHz + 1e-4f;
-                    const bool aboveSplit = lowerEdge >= r->bandSplitMHz - 1e-4f;
-                    snprintf(msg, sizeof(msg), "Region %s preset %d slot %u: [%.4f, %.4f] straddles split %.4f", r->name,
-                             (int)presets[i], (unsigned)(s + 1), lowerEdge, upperEdge, r->bandSplitMHz);
-                    TEST_ASSERT_TRUE_MESSAGE(belowSplit || aboveSplit, msg);
-                }
-                prevUpper = upperEdge;
-            }
-
-            if (r->code != meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
-                meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
-                probe.region = r->code;
-                probe.use_preset = true;
-                probe.modem_preset = presets[i];
-                snprintf(msg, sizeof(msg), "Region %s preset %d: frequencySlotCount drifted from getSlotPlan", r->name,
-                         (int)presets[i]);
-                TEST_ASSERT_EQUAL_UINT32_MESSAGE(plan.count, RadioInterface::frequencySlotCount(probe), msg);
-            }
-        }
-
-        if (r->code == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
-            break;
-        r++;
-    }
-}
-
-static void test_slotPlan_nonRasterRegionsKeepRoundedCount()
-{
-    // Off the unit-channel raster the count is develop's round(): changing it moves the default channel's slot.
-    const struct {
-        meshtastic_Config_LoRaConfig_RegionCode region;
-        uint32_t slots;
-    } cases[] = {{meshtastic_Config_LoRaConfig_RegionCode_PH_868, 6},
-                 {meshtastic_Config_LoRaConfig_RegionCode_LORA_24, 103},
-                 {meshtastic_Config_LoRaConfig_RegionCode_ANZ_433, 7},
-                 {meshtastic_Config_LoRaConfig_RegionCode_US, 104}};
-    for (const auto &c : cases) {
-        const RegionInfo *r = getRegion(c.region);
-        TEST_ASSERT_EQUAL_UINT32(
-            c.slots, r->getSlotPlan(modemPresetToBwKHz(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, r->wideLora)).count);
-    }
-}
-
-static void test_clampConfigLora_JP_slotBounds()
-{
-    // JP LongFast has 7 slots on the ARIB 200 kHz split grid (was 12). Slot 7 is valid; old slot 8+
-    // must be rejected by validateConfigLora() and cleared to 0 by clampConfigLora() so the region
-    // rule resolves the default slot (6 = 922.9 MHz) with uses_default_frequency_slot=true.
-    resetUnnamedPrimaryChannel();
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    cfg.use_preset = true;
-    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    cfg.channel_num = 7;
-
-    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
-
-    cfg.channel_num = 8;
-    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
-
-    RadioInterface::clampConfigLora(cfg);
-    TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(cfg, ""));
-}
-
-static void test_clampConfigLora_JP_customModeSlotBounds()
-{
-    // With use_preset=false and an unnamed primary channel, both channelName and presetNameDisplay
-    // resolve to "Custom" so uses_custom_channel_name is false. Clamping an out-of-range slot (>7 on
-    // JP 250 kHz) must clear channel_num to 0 so a subsequent validateConfigLora() accepts it, while
-    // leaving an in-range custom pin (<=7) intact.
-    resetUnnamedPrimaryChannel();
-    config.lora.use_preset = false;
-
-    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    cfg.use_preset = false;
-    cfg.bandwidth = 250;
-    cfg.spread_factor = 11;
-    cfg.coding_rate = 5;
-    cfg.channel_num = 7;
-
-    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
-    RadioInterface::clampConfigLora(cfg);
-    TEST_ASSERT_EQUAL_UINT32(7, cfg.channel_num);
-
-    cfg.channel_num = 8;
-    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
-    RadioInterface::clampConfigLora(cfg);
-    TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
-}
-
-static void test_clampConfigLora_JP_pendingPresetSwitch()
-{
-    // AdminModule::handleSetConfig() validates/clamps the pending loraConfig before updating global
-    // config.lora. With an unnamed primary channel, checkOrClampConfigLora() must resolve the default
-    // channel name from the pending loraConfig rather than stale global config.lora; otherwise:
-    //  1. Switching preset->custom falsely sets uses_custom_channel_name=true,
-    //  2. Switching presetA->presetB falsely compares/hashes presetA instead of presetB.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST; // hash("ShortFast") % 7 + 1 == 2
-
-    // Case 1: pending switches from preset (SHORT_FAST) to custom (use_preset=false) with OOB channel_num=8.
-    meshtastic_Config_LoRaConfig toCustom = meshtastic_Config_LoRaConfig_init_zero;
-    toCustom.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    toCustom.use_preset = false;
-    toCustom.bandwidth = 250;
-    toCustom.spread_factor = 11;
-    toCustom.coding_rate = 5;
-    toCustom.channel_num = 8;
-    RadioInterface::clampConfigLora(toCustom);
-    TEST_ASSERT_EQUAL_UINT32(0, toCustom.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(toCustom));
-
-    // Case 2a: pending switches from SHORT_FAST (slot 2) to LONG_FAST (slot 6) with OOB channel_num=8.
-    meshtastic_Config_LoRaConfig toLongFast = meshtastic_Config_LoRaConfig_init_zero;
-    toLongFast.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    toLongFast.use_preset = true;
-    toLongFast.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    toLongFast.channel_num = 8;
-    RadioInterface::clampConfigLora(toLongFast);
-    TEST_ASSERT_EQUAL_UINT32(0, toLongFast.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(toLongFast, ""));
-
-    // Case 2b: pending LONG_FAST pinned to its own default slot 6 while global is still SHORT_FAST.
-    toLongFast.channel_num = 6;
-    RadioInterface::clampConfigLora(toLongFast);
-    TEST_ASSERT_EQUAL_UINT32(6, toLongFast.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_FALSE(RadioInterface::uses_custom_channel_name);
-}
-
-static void test_clampConfigLora_JP_preAribSlotMigratesQuietly()
-{
-    // Pre-ARIB JP firmware had 12 slots on 250 kHz (LONG_FAST), 24 slots on 125 kHz (LITE_FAST),
-    // and 6 slots on 500 kHz (custom BW; 500 kHz presets are retired on JP). Moving onto the ARIB
-    // split grid (7 / 15 / 5 slots) must migrate pre-ARIB pinned slots (8..12 at 250 kHz, 16..24 at
-    // 125 kHz, 6 at 500 kHz) to 0 at INFO without latching Critical Fault #7, while slots exceeding
-    // the pre-ARIB ceiling still log ERROR and latch INVALID_RADIO_SETTING.
-    resetUnnamedPrimaryChannel();
-
-    auto resetEvents = []() {
-        error_code = meshtastic_CriticalErrorCode_NONE;
-        capturedWarnings.clear();
-        capturedTypes.clear();
-        capturedLevels.clear();
-    };
-
-    for (uint16_t preAribSlot : {8, 11, 12}) {
-        resetEvents();
-        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        cfg.use_preset = true;
-        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-        cfg.channel_num = preAribSlot;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_TRUE(capturedTypes.empty());
-
-        RadioInterface::clampConfigLora(cfg);
-        TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
-        TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-        TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(cfg, ""));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[0]);
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-    }
-
-    // 125 kHz (LITE_FAST): ARIB count is 15, pre-ARIB count was 24 -> slot 24 migrates at INFO, 25 errors.
-    {
-        resetEvents();
-        meshtastic_Config_LoRaConfig lite = meshtastic_Config_LoRaConfig_init_zero;
-        lite.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        lite.use_preset = true;
-        lite.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
-        lite.channel_num = 24;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(lite));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        RadioInterface::clampConfigLora(lite);
-        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, lite.modem_preset);
-        TEST_ASSERT_EQUAL_UINT32(0, lite.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-
-        resetEvents();
-        lite.channel_num = 25;
-        RadioInterface::clampConfigLora(lite);
-        TEST_ASSERT_EQUAL_UINT32(0, lite.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
-    }
-
-    // Custom 500 kHz: ARIB count is 5, pre-ARIB count was 6 -> slot 6 migrates at INFO, 7 errors.
-    {
-        resetEvents();
-        meshtastic_Config_LoRaConfig wide = meshtastic_Config_LoRaConfig_init_zero;
-        wide.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        wide.use_preset = false;
-        wide.bandwidth = 500;
-        wide.spread_factor = 7;
-        wide.coding_rate = 5;
-        wide.channel_num = 6;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(wide));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        RadioInterface::clampConfigLora(wide);
-        TEST_ASSERT_FALSE(wide.use_preset);
-        TEST_ASSERT_EQUAL_UINT32(0, wide.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-
-        resetEvents();
-        wide.channel_num = 7;
-        RadioInterface::clampConfigLora(wide);
-        TEST_ASSERT_EQUAL_UINT32(0, wide.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
-    }
-
-    // Retired 500 kHz preset (SHORT_TURBO): migrates to LONG_FAST (250 kHz, 7 slots) at INFO;
-    // slot 6 fits LONG_FAST and stays preserved, while slot 8 exceeds both LONG_FAST (7) and pre-ARIB 500 kHz (6) and errors.
-    {
-        resetEvents();
-        meshtastic_Config_LoRaConfig turbo = meshtastic_Config_LoRaConfig_init_zero;
-        turbo.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        turbo.use_preset = true;
-        turbo.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
-        turbo.channel_num = 6;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(turbo));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        RadioInterface::clampConfigLora(turbo);
-        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, turbo.modem_preset);
-        TEST_ASSERT_EQUAL_UINT32(6, turbo.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-
-        resetEvents();
-        turbo.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
-        turbo.channel_num = 8;
-        RadioInterface::clampConfigLora(turbo);
-        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, turbo.modem_preset);
-        TEST_ASSERT_EQUAL_UINT32(0, turbo.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
-        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[1]);
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[1]);
-    }
-
-    // 250 kHz slot 13 exceeds even the pre-ARIB ceiling (12) -> ERROR + INVALID_RADIO_SETTING on both validate and clamp.
-    {
-        resetEvents();
-        meshtastic_Config_LoRaConfig tooHigh = meshtastic_Config_LoRaConfig_init_zero;
-        tooHigh.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        tooHigh.use_preset = true;
-        tooHigh.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-        tooHigh.channel_num = 13;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(tooHigh));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
-
-        resetEvents();
-        RadioInterface::clampConfigLora(tooHigh);
-        TEST_ASSERT_EQUAL_UINT32(0, tooHigh.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
-    }
-
-    // Custom mode on JP 250 kHz: slot 11 migrates quietly; slot 13 errors.
-    {
-        resetEvents();
-        meshtastic_Config_LoRaConfig custom = meshtastic_Config_LoRaConfig_init_zero;
-        custom.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-        custom.use_preset = false;
-        custom.bandwidth = 250;
-        custom.spread_factor = 11;
-        custom.coding_rate = 5;
-        custom.channel_num = 11;
-
-        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(custom));
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        RadioInterface::clampConfigLora(custom);
-        TEST_ASSERT_EQUAL_UINT32(0, custom.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-
-        resetEvents();
-        custom.channel_num = 13;
-        RadioInterface::clampConfigLora(custom);
-        TEST_ASSERT_EQUAL_UINT32(0, custom.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
-    }
-
-    // Non-JP regions are unaffected by unrasteredSlotCount() (always returns 0) -> OOB slots still error.
-    {
-        resetEvents();
-        meshtastic_Config_LoRaConfig usCfg = meshtastic_Config_LoRaConfig_init_zero;
-        usCfg.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-        usCfg.use_preset = true;
-        usCfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-        usCfg.channel_num = 105;
-
-        RadioInterface::clampConfigLora(usCfg);
-        TEST_ASSERT_EQUAL_UINT32(0, usCfg.channel_num);
-        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING, error_code);
-        TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
-        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_ERROR, capturedLevels[0]);
-    }
-}
-
 // -----------------------------------------------------------------------
 // handleSetConfig fromOthers dispatch tests
 // -----------------------------------------------------------------------
@@ -1552,6 +798,8 @@ static meshtastic_DeviceState savedDeviceState;
 static meshtastic_User savedOwner;
 static meshtastic_LocalConfig savedConfig;
 static meshtastic_ChannelFile savedChannelFile;
+static meshtastic_CriticalErrorCode savedErrorCode;
+static bool restorePrefsOnDisk = false;
 // Only the ham dispatcher test installs a router (allocErrorResponse() allocates through it).
 // Saved/torn down for every test so a failed assertion's longjmp cannot leave one dangling.
 static Router *savedRouter;
@@ -1604,30 +852,31 @@ static void restoreAdminRadioGlobals()
     initRegion();
 }
 
-// NodeDB::loadFromDisk() runs clampLoadedLoraConfig() before NodeDB::NodeDB() snapshots configCRC
-// and channelFileCRC. Mutations applied by the clamp (clearing an invalid channel_num or renaming a
-// legacy "Default" primary channel to "") must still be flagged for persistence, or the same invalid
-// config is reloaded on every subsequent reboot.
+static void rebootReplacementNodeDB()
+{
+    delete replacementNodeDB;
+    replacementNodeDB = nullptr;
+    nodeDB = nullptr;
+    nodeDatabase.version = 0;
+    nodeDatabase.nodes.clear();
+    devicestate = meshtastic_DeviceState_init_zero;
+    config = meshtastic_LocalConfig_init_zero;
+    channelFile = meshtastic_ChannelFile_init_zero;
+    error_code = meshtastic_CriticalErrorCode_NONE;
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    replacementNodeDB = new NodeDB();
+    nodeDB = replacementNodeDB;
+}
+
+// Under test: boot-clamp persistence across NodeDB::loadFromDisk() and NodeDB::NodeDB() in src/mesh/NodeDB.cpp.
+// Why: loadFromDisk() runs clampLoadedLoraConfig() before NodeDB::NodeDB() snapshots configCRC and channelFileCRC,
+// so mutations applied by the clamp (clearing an invalid channel_num or renaming a legacy "Default" primary to "")
+// must still be flagged for persistence.
+// Regression guarded: clamped LoRa/channel state stayed RAM-only and reloaded the same invalid files on every reboot.
 static void test_nodedb_bootClampLoraConfigPersistsToDisk()
 {
     restorePrefsOnDisk = true;
-
-    auto rebootNodeDB = []() {
-        delete replacementNodeDB;
-        replacementNodeDB = nullptr;
-        nodeDB = nullptr;
-        nodeDatabase.version = 0;
-        nodeDatabase.nodes.clear();
-        devicestate = meshtastic_DeviceState_init_zero;
-        config = meshtastic_LocalConfig_init_zero;
-        channelFile = meshtastic_ChannelFile_init_zero;
-        error_code = meshtastic_CriticalErrorCode_NONE;
-        capturedWarnings.clear();
-        capturedTypes.clear();
-        capturedLevels.clear();
-        replacementNodeDB = new NodeDB();
-        nodeDB = replacementNodeDB;
-    };
 
     // Settle key generation and boot interval defaults first so only the clamp mutates the next boot.
     config.has_lora = true;
@@ -1638,14 +887,14 @@ static void test_nodedb_bootClampLoraConfigPersistsToDisk()
     config.lora.channel_num = 1;
     channels.initDefaults();
     TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
-    rebootNodeDB();
+    rebootReplacementNodeDB();
 
     config.lora.channel_num = 200; // exceeds US LongFast's 104 slots
     strncpy(channelFile.channels[0].settings.name, "Default", sizeof(channelFile.channels[0].settings.name));
     TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
 
     // Boot 1: clamps in memory AND must persist both repaired segments back to disk.
-    rebootNodeDB();
+    rebootReplacementNodeDB();
     TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
     TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
 
@@ -1662,9 +911,60 @@ static void test_nodedb_bootClampLoraConfigPersistsToDisk()
     TEST_ASSERT_EQUAL_STRING("", diskChannels.channels[0].settings.name);
 
     // Boot 2: reads clean persisted files without re-clamping or re-latching INVALID_RADIO_SETTING.
-    rebootNodeDB();
+    rebootReplacementNodeDB();
     TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
     TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+    TEST_ASSERT_TRUE(capturedTypes.empty());
+}
+
+// Under test: channelsClampedOnLoad persistence for Channels::ensurePrimary() inside NodeDB::clampLoadedLoraConfig()
+// (src/mesh/NodeDB.cpp).
+// Why: when a saved channel table has no PRIMARY channel, clampLoadedLoraConfig() restores the default PRIMARY before
+// NodeDB::NodeDB() snapshots channelFileCRC; that repair must be written back to channels.proto even when config.lora
+// itself is valid and unchanged.
+// Regression guarded: a missing-PRIMARY repair stayed RAM-only and re-ran on every reboot.
+static void test_nodedb_bootClampRestoredPrimaryPersistsToDisk()
+{
+    restorePrefsOnDisk = true;
+
+    // Settle a valid LoRa config (channel_num = 1 needs no clamping) and default channels first.
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.channel_num = 1;
+    channels.initDefaults();
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
+    rebootReplacementNodeDB();
+
+    // Persist a malformed channel table with no PRIMARY slot, a stale name, and stale use_aead.
+    channelFile.channels[0].role = meshtastic_Channel_Role_DISABLED;
+    strncpy(channelFile.channels[0].settings.name, "A", sizeof(channelFile.channels[0].settings.name));
+    channelFile.channels[0].settings.use_aead = true;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CHANNELS));
+
+    // Boot 1: ensurePrimary() restores default PRIMARY in RAM AND NodeDB persists channels.proto back to disk.
+    rebootReplacementNodeDB();
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_FALSE(channelFile.channels[0].settings.use_aead);
+
+    meshtastic_ChannelFile diskChannels = meshtastic_ChannelFile_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(channelFileName, meshtastic_ChannelFile_size, sizeof(meshtastic_ChannelFile),
+                                        &meshtastic_ChannelFile_msg, &diskChannels));
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, diskChannels.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", diskChannels.channels[0].settings.name);
+    TEST_ASSERT_FALSE(diskChannels.channels[0].settings.use_aead);
+    TEST_ASSERT_EQUAL(1, diskChannels.channels[0].settings.psk.size);
+
+    // Boot 2: reads the repaired channels.proto cleanly without re-latching errors or notifications.
+    rebootReplacementNodeDB();
+    TEST_ASSERT_EQUAL(meshtastic_Channel_Role_PRIMARY, channelFile.channels[0].role);
+    TEST_ASSERT_EQUAL_STRING("", channelFile.channels[0].settings.name);
+    TEST_ASSERT_FALSE(channelFile.channels[0].settings.use_aead);
     TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
     TEST_ASSERT_TRUE(capturedTypes.empty());
 }
@@ -2212,139 +1512,6 @@ static void test_handleSetConfig_fromOthers_invalidPresetRejected()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, config.lora.modem_preset);
 }
 
-static void test_handleSetConfig_fromLocal_regionChangeToJpClampsPreset()
-{
-    // Changing US/LONG_SLOW to JP/LONG_SLOW via local client must clamp to LONG_FAST and apply JP.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c =
-        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW);
-    testAdmin->handleSetConfig(c, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, myRegion->code);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-}
-
-static void test_handleSetConfig_fromLocal_unsetLongSlowToJpInitsRegion()
-{
-    // First-time local region selection from UNSET/LONG_SLOW to JP/LONG_SLOW must clamp, enable TX, and mint PKI keys.
-    resetUnnamedPrimaryChannel();
-    owner = meshtastic_User_init_zero;
-    owner.is_licensed = false;
-    config.security = meshtastic_Config_SecurityConfig_init_zero;
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-    config.lora.tx_enabled = false;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c =
-        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW);
-    testAdmin->handleSetConfig(c, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, myRegion->code);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
-    TEST_ASSERT_TRUE(config.lora.tx_enabled);
-    TEST_ASSERT_EQUAL_UINT(32, config.security.public_key.size);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-}
-
-static void test_handleSetConfig_fromLocal_regionChangeToJpRepairsSlot()
-{
-    // Switching US/LONG_MODERATE slot 14 to JP/LONG_MODERATE slot 14 must clamp to LONG_FAST and clear the out-of-range pin at
-    // INFO.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE;
-    config.lora.channel_num = 14;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
-                                            meshtastic_Config_LoRaConfig_ModemPreset_LONG_MODERATE);
-    c.payload_variant.lora.channel_num = 14;
-    testAdmin->handleSetConfig(c, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
-    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
-    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(2, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[1]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[1]);
-}
-
-static void test_handleSetConfig_fromLocal_unlicensedRegionRejectedWithoutClamp()
-{
-    // An invalid/unlicensed region must be rejected before clamping so no spurious preset notification is emitted.
-    resetUnnamedPrimaryChannel();
-    owner = meshtastic_User_init_zero;
-    owner.is_licensed = false;
-    devicestate.owner.is_licensed = false;
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_ITU1_2M, true,
-                                            meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
-    testAdmin->handleSetConfig(c, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, myRegion->code);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_REGION_REQUIRES_LICENSE, capturedTypes[0]);
-}
-
-static void test_handleSetConfig_fromOthers_regionChangeToJpInvalidPresetRejected()
-{
-    // Remote admin requests with an unsupported preset for the target region must still be rejected with a WARNING notification.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c =
-        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW);
-    testAdmin->handleSetConfig(c, true);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, myRegion->code);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_SLOW, config.lora.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
-}
-
 static void test_handleSetConfig_fromLocal_invalidPresetClamped()
 {
     // Baseline is not the region default (LONG_FAST), so a rejection cannot pass for a clamp
@@ -2363,58 +1530,6 @@ static void test_handleSetConfig_fromLocal_invalidPresetClamped()
     // fromOthers=false: invalid preset should be clamped to the region's default
     const RegionInfo *eu868 = getRegion(meshtastic_Config_LoRaConfig_RegionCode_EU_868);
     TEST_ASSERT_EQUAL(eu868->getDefaultPreset(), config.lora.modem_preset);
-}
-
-static void test_handleSetConfig_fromLocal_explicitEuSiblingRegionClampsPreset()
-{
-    // Switching directly from EU_868/LONG_FAST to EU_866/LONG_FAST keeps EU_866 and clamps to LITE_FAST.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_EU_866, true,
-                                            meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
-    testAdmin->handleSetConfig(c, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_866, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_866, myRegion->code);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-}
-
-static void test_handleSetConfig_fromLocal_customModeToEu866ClampsPreset()
-{
-    // Switching from custom mode into EU_866 with default LONG_FAST clamps to LITE_FAST instead of swapping back to EU_868.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
-    config.lora.use_preset = false;
-    config.lora.bandwidth = 250;
-    config.lora.spread_factor = 11;
-    config.lora.coding_rate = 5;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    initRegion();
-    testAdmin->deferSaves();
-
-    meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_EU_866, true,
-                                            meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
-    testAdmin->handleSetConfig(c, false);
-
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_866, config.lora.region);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_EU_866, myRegion->code);
-    TEST_ASSERT_TRUE(config.lora.use_preset);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
-    TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
-    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
-    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
 }
 
 static void test_handleSetConfig_fromOthers_validPresetAccepted()
@@ -2456,38 +1571,6 @@ static void test_handleSetConfig_fromOthers_invalidChannelNumFullyRejected()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region);
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
     TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
-}
-
-static void test_handleSetConfig_JP_presetToCustomClamp()
-{
-    // End-to-end admin path: node starts on JP LongFast (unnamed primary), receives a local
-    // set_config switching to custom JP 250 kHz. Out-of-range slot 8 must clamp to 0 (not hash of
-    // stale "LongFast" -> 6), while an in-range custom slot 7 must be preserved.
-    resetUnnamedPrimaryChannel();
-    config.lora = meshtastic_Config_LoRaConfig_init_zero;
-    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    initRegion();
-
-    meshtastic_Config c =
-        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
-    c.payload_variant.lora.bandwidth = 250;
-    c.payload_variant.lora.spread_factor = 11;
-    c.payload_variant.lora.coding_rate = 5;
-    c.payload_variant.lora.channel_num = 8;
-
-    testAdmin->handleSetConfig(c, false); // fromOthers = false (local admin clamps)
-    TEST_ASSERT_FALSE(config.lora.use_preset);
-    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
-
-    // Reset to preset mode and confirm in-range slot 7 is preserved across the transition.
-    config.lora.use_preset = true;
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
-    c.payload_variant.lora.channel_num = 7;
-    testAdmin->handleSetConfig(c, false);
-    TEST_ASSERT_FALSE(config.lora.use_preset);
-    TEST_ASSERT_EQUAL_UINT32(7, config.lora.channel_num);
 }
 
 // clampBandwidthCode: an unset (0) bandwidth code maps to the default; any other code is left as-is.
@@ -3838,7 +2921,6 @@ void setUp(void)
     testAdmin = new AdminModuleTestShim();
     capturedWarnings.clear();
     capturedTypes.clear();
-    capturedLevels.clear();
     // Every test gets its own NodeDB and its own copy of the globals the admin handlers write.
     replaceAdminRadioGlobals();
 }
@@ -3919,18 +3001,18 @@ void setup()
 
     // clampConfigLora()
     RUN_TEST(test_clampLoadedLoraConfig_legacyDefaultPrimaryGetsThePresetSlot);
+    RUN_TEST(test_clampLoadedLoraConfig_noPrimaryRestoresTheDefaultBeforeHashing);
+    RUN_TEST(test_onConfigChanged_noPrimaryPromotesTheSecondaryWithItsKey);
+    RUN_TEST(test_onConfigChanged_noPrimarySettingsLessSecondaryGetsTheDefault);
+    RUN_TEST(test_clampLoadedLoraConfig_emptyTableLeavesTheDummyChannelAlone);
+    RUN_TEST(test_onConfigChanged_noPrimaryRestoredDefaultIsNotAead);
     RUN_TEST(test_nodedb_bootClampLoraConfigPersistsToDisk);
+    RUN_TEST(test_nodedb_bootClampRestoredPrimaryPersistsToDisk);
     RUN_TEST(test_clampConfigLora_customBwTooWideClampedToDefaultBw);
     RUN_TEST(test_clampConfigLora_customBwValidLeftUnchanged);
     RUN_TEST(test_clampConfigLora_bogusPresetOnUnsetClampedToLongFast);
     RUN_TEST(test_clampConfigLora_unsetRegionKeepsRealPreset);
     RUN_TEST(test_clampConfigLora_invalidPresetOnLORA24ClampedToDefault);
-    RUN_TEST(test_clampConfigLora_longSlowOnJPClampedToLongFast);
-    RUN_TEST(test_clampConfigLora_longModerateOnJPClampedToLongFast);
-    RUN_TEST(test_validateConfigLora_invalidPresetIsQuiet);
-    RUN_TEST(test_clampConfigLora_jpPresetMigrationRepairsSlot);
-    RUN_TEST(test_clampConfigLora_jpMigrationPreservesValidSlot);
-    RUN_TEST(test_clampConfigLora_jpMigrationStillErrorsBadSlot);
 
     // Region-locked preset swap
     RUN_TEST(test_clampConfigLora_narrowPresetOnEU866SwapsToEUN868);
@@ -3939,8 +3021,6 @@ void setup()
     RUN_TEST(test_clampConfigLora_litePresetOnUSDoesNotSwap);
     RUN_TEST(test_clampConfigLora_narrowPresetOnHam125cmDoesNotSwap);
     RUN_TEST(test_validateConfigLora_siblingLockedPresetStillFailsValidation);
-    RUN_TEST(test_clampConfigLora_pendingPresetSwitchUsesPendingName);
-    RUN_TEST(test_clampConfigLora_allowRegionSwapFalseClampsEuSibling);
 
     // RegionInfo preset list integrity
     RUN_TEST(test_presetsStd_hasTenEntries);
@@ -3951,38 +3031,14 @@ void setup()
     RUN_TEST(test_regionTable_profileInvariants);
     RUN_TEST(test_onlyLORA24HasWideLora);
 
-    // RadioInterface::frequencySlotCount() and RegionInfo::getSlotPlan()
+    // RadioInterface::frequencySlotCount()
     RUN_TEST(test_frequencySlotCount_realRegions);
-    RUN_TEST(test_channelSpacingCalculation_US_LONG_FAST);
-    RUN_TEST(test_channelSpacingCalculation_EU868_LONG_FAST);
-    RUN_TEST(test_slotPlan_JP_250kHz_longFast);
-    RUN_TEST(test_slotPlan_JP_500kHz_shortTurbo);
-    RUN_TEST(test_slotPlan_JP_125kHz_and_62_5kHz);
-    RUN_TEST(test_slotPlan_JP_exactAndOverUnitMultiples);
-    RUN_TEST(test_slotPlan_bandSplitLowerEmptyUsesUpper);
-    RUN_TEST(test_slotPlan_nonPositiveBwReturnsEmpty);
-    RUN_TEST(test_slotPlan_narrowSlotRelativeEpsilon);
-    RUN_TEST(test_slotPlan_spacedAndPaddedRegions);
-    RUN_TEST(test_slotPlan_allRegionsPresetsStayInBand);
-    RUN_TEST(test_slotPlan_nonRasterRegionsKeepRoundedCount);
-    RUN_TEST(test_clampConfigLora_JP_slotBounds);
-    RUN_TEST(test_clampConfigLora_JP_customModeSlotBounds);
-    RUN_TEST(test_clampConfigLora_JP_pendingPresetSwitch);
-    RUN_TEST(test_clampConfigLora_JP_preAribSlotMigratesQuietly);
 
     // handleSetConfig fromOthers dispatch
     RUN_TEST(test_handleSetConfig_fromOthers_invalidPresetRejected);
     RUN_TEST(test_handleSetConfig_fromLocal_invalidPresetClamped);
-    RUN_TEST(test_handleSetConfig_fromLocal_explicitEuSiblingRegionClampsPreset);
-    RUN_TEST(test_handleSetConfig_fromLocal_customModeToEu866ClampsPreset);
-    RUN_TEST(test_handleSetConfig_fromLocal_regionChangeToJpClampsPreset);
-    RUN_TEST(test_handleSetConfig_fromLocal_unsetLongSlowToJpInitsRegion);
-    RUN_TEST(test_handleSetConfig_fromLocal_regionChangeToJpRepairsSlot);
-    RUN_TEST(test_handleSetConfig_fromLocal_unlicensedRegionRejectedWithoutClamp);
-    RUN_TEST(test_handleSetConfig_fromOthers_regionChangeToJpInvalidPresetRejected);
     RUN_TEST(test_handleSetConfig_fromOthers_validPresetAccepted);
     RUN_TEST(test_handleSetConfig_fromOthers_invalidChannelNumFullyRejected);
-    RUN_TEST(test_handleSetConfig_JP_presetToCustomClamp);
     RUN_TEST(test_clampBandwidthCode_zeroMapsToDefaultOthersUnchanged);
     RUN_TEST(test_handleSetConfig_fromLocal_customBandwidthZeroClampedToDefault);
     RUN_TEST(test_handleSetConfig_fromOthers_customBandwidthZeroClampedToDefault);
