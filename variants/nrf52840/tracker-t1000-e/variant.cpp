@@ -23,6 +23,14 @@
 #include "wiring_constants.h"
 #include "wiring_digital.h"
 
+#ifdef T1000E_GNSS_BRIDGE
+#include "Arduino.h"
+#include "Throttle.h"
+#include "UptimeClock.h"
+#include "power/PowerHAL.h"
+#include <algorithm>
+#endif
+
 const uint32_t g_ADigitalPinMap[] = {
     // P0
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
@@ -61,3 +69,60 @@ void initVariant()
 
     pinMode(GPS_RESETB_OUT, INPUT_PULLUP);
 }
+
+#ifdef T1000E_GNSS_BRIDGE
+namespace
+{
+constexpr uint32_t GNSS_BRIDGE_USB_BAUD = 460800;
+constexpr uint32_t GNSS_BRIDGE_STARTUP_MS = 8000;
+
+void relayGnssBytes(Stream &source, Stream &destination)
+{
+    uint8_t bytes[64];
+    const int count = std::min<int>({source.available(), destination.availableForWrite(), sizeof(bytes)});
+    int read = 0;
+    for (; read < count; ++read) {
+        const int byte = source.read();
+        if (byte < 0)
+            break;
+        bytes[read] = static_cast<uint8_t>(byte);
+    }
+    if (read)
+        destination.write(bytes, read);
+}
+} // namespace
+
+void earlyInitVariant()
+{
+    if (!powerHAL_isVBUSConnected())
+        return;
+
+    Serial.begin(GPS_BAUDRATE);
+    const uint32_t started = Time::getMillis();
+    while (!(Serial && Serial.baud() == GNSS_BRIDGE_USB_BAUD)) {
+        if (!powerHAL_isVBUSConnected() || Throttle::hasElapsed(started, GNSS_BRIDGE_STARTUP_MS))
+            return;
+        delay(5);
+    }
+
+    Serial1.begin(GPS_BAUDRATE);
+    digitalWrite(GPS_RTC_INT, HIGH);
+    delay(3);
+    digitalWrite(GPS_RTC_INT, LOW);
+    delay(50);
+    digitalWrite(GPS_SLEEP_INT, LOW);
+    Serial1.print("$PAIR382,1*2E\r\n");
+    Serial.print("T1000E GNSS BRIDGE\r\n");
+    Serial.flush();
+    while (powerHAL_isVBUSConnected() && Serial && Serial.baud() == GNSS_BRIDGE_USB_BAUD) {
+        relayGnssBytes(Serial, Serial1);
+        relayGnssBytes(Serial1, Serial);
+        Serial.flush();
+        delay(1);
+    }
+
+    Serial1.print("$PAIR382,0*2F\r\n");
+    Serial1.flush();
+    NVIC_SystemReset();
+}
+#endif
