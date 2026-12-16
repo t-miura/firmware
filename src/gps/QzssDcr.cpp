@@ -1838,6 +1838,9 @@ class DcrChat
 
     bool appendLine(std::string_view text) { return appendText(text, true, '\n'); }
 
+    // Defers a blank line until the next non-empty append on the same part.
+    void startParagraph() { paragraphBreak = true; }
+
     bool appendText(std::string_view text, bool keepTogether = false, char separator = ' ')
     {
         constexpr std::string_view FULLWIDTH_SPACE = "　";
@@ -1849,7 +1852,9 @@ class DcrChat
             const size_t index = messages.count - 1;
             const size_t used = messages.length[index];
             const bool hasBody = used > bodyStart;
-            const size_t occupied = used - bodyStart + hasBody;
+            const bool useParagraphBreak = hasBody && paragraphBreak;
+            const size_t sepLen = hasBody ? (useParagraphBreak ? 2 : 1) : 0;
+            const size_t occupied = used - bodyStart + sepLen;
             const size_t available = occupied < capacity ? capacity - occupied : 0;
             size_t length = text.size();
             size_t advance = length;
@@ -1902,11 +1907,16 @@ class DcrChat
             }
 
             char *tail = messages.text[index] + used;
-            if (hasBody)
+            if (useParagraphBreak) {
+                *tail++ = '\n';
+                *tail++ = '\n';
+            } else if (hasBody) {
                 *tail++ = separator;
+            }
             std::memcpy(tail, text.data(), length);
             tail[length] = '\0';
-            messages.length[index] += static_cast<uint16_t>(length + hasBody);
+            messages.length[index] += static_cast<uint16_t>(length + sepLen);
+            paragraphBreak = false;
             text.remove_prefix(advance);
             if (!text.empty() && !startPart())
                 return false;
@@ -1948,12 +1958,14 @@ class DcrChat
         text[partHeader.size()] = '\n';
         text[partHeader.size() + 1] = '\0';
         messages.length[index] = static_cast<uint16_t>(partHeader.size() + 1);
+        paragraphBreak = false;
         return true;
     }
 
     DecodedQzssMessages &messages;
     std::string_view header;
     std::string_view typeHeader;
+    bool paragraphBreak = false;
 };
 
 const char *dcrName(DcrCode table, uint64_t code, const char *fallback)
@@ -2484,23 +2496,31 @@ bool appendDcrRegionalWarnings(DcrChat &chat, const uint8_t *frame, const DcrReg
         char heading[128];
         const char *warning = dcrName(layout.warningTable, code, nullptr);
         if (warning)
-            std::snprintf(heading, sizeof(heading), "■%s%s:", warning, state);
+            std::snprintf(heading, sizeof(heading), "**%s%s**", warning, state);
         else
-            std::snprintf(heading, sizeof(heading), "■警報種別不明(コード%u)%s:", code, state);
-        if (!chat.appendLine(heading))
-            return false;
+            std::snprintf(heading, sizeof(heading), "**警報種別不明(コード%u)%s**", code, state);
+        bool firstRegion = true;
         for (unsigned j = 0; j < layout.count; ++j) {
             if (layout.warning(frame, j) != code)
                 continue;
             const uint64_t region = layout.region(frame, j);
             if (!region)
                 continue;
-            char line[96];
+            char line[192];
             const char *name = dcrName(layout.regionTable, region, nullptr);
-            if (name)
+            if (firstRegion) {
+                chat.startParagraph();
+                // Keep the warning heading paired with its first region across multipart splits.
+                if (name)
+                    std::snprintf(line, sizeof(line), "%s\n%s", heading, name);
+                else
+                    std::snprintf(line, sizeof(line), "%s\n地域名不明(コード%llu)", heading, (unsigned long long)region);
+                firstRegion = false;
+            } else if (name) {
                 std::snprintf(line, sizeof(line), "%s", name);
-            else
+            } else {
                 std::snprintf(line, sizeof(line), "地域名不明(コード%llu)", (unsigned long long)region);
+            }
             if (!chat.appendLine(line))
                 return false;
         }
@@ -2620,6 +2640,7 @@ bool formatDcrMessage(const uint8_t *frame, DecodedQzssMessages &messages)
     DcrChat chat(messages, header);
     if (!chat.appendLine(issuedText))
         return false;
+    chat.startParagraph();
     if (std::strcmp(name, category) != 0 && !chat.appendLine(name))
         return false;
     bool ok = true;
