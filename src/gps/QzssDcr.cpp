@@ -147,11 +147,8 @@ uint32_t lastNodeHeardUpdateMs = 0;
 bool hasNodeHeardUpdate = false;
 
 uint8_t channelIndex = NO_CHANNEL;
-#if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
+// Default off on every device; screen toggle or l1s-cmd enables it (persisted settings kept).
 std::atomic<bool> enabled{false};
-#else
-std::atomic<bool> enabled{true};
-#endif
 std::atomic<bool> forwardingEnabled{false};
 #if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
 std::atomic<int> t1000ePostingChannel{-1};
@@ -3619,11 +3616,11 @@ void publishFrame(const uint8_t *payload)
     const uint8_t postChannel = effectiveChannel();
 #if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
     const uint8_t displayChannel = postChannel == NO_CHANNEL ? localDisplayChannel() : postChannel;
-    const bool canPublish = chatBuffers && router && service;
 #else
-    const uint8_t displayChannel = postChannel;
-    const bool canPublish = chatBuffers && postChannel != NO_CHANNEL && router && service;
+    // Screen devices fall back to local ch 0 display when no posting channel exists (never forwarded).
+    const uint8_t displayChannel = postChannel == NO_CHANNEL ? 0 : postChannel;
 #endif
+    const bool canPublish = chatBuffers && router && service;
     if (!canPublish)
         return;
 
