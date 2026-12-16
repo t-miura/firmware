@@ -227,9 +227,11 @@ class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
             if (checkIsConnected()) {
                 pendingStartAdvertising = false; // a new physical connection beat us to it; nothing to do
             } else if (ble_hs_synced()) {
-                pendingStartAdvertising = false;
-                if (nimbleBluetooth) {
-                    nimbleBluetooth->startAdvertising();
+                if (!nimbleBluetooth || nimbleBluetooth->startAdvertising()) {
+                    pendingStartAdvertising = false;
+                } else {
+                    // Retry after a brief delay (e.g. transient heap pressure after a host reset).
+                    return 1000;
                 }
             } else {
                 return 200; // host still re-syncing after a reset; retry shortly
@@ -811,7 +813,7 @@ class NimbleBluetoothServerCallback : public BLEServerCallbacks
     }
 };
 
-void NimbleBluetooth::startAdvertising()
+bool NimbleBluetooth::startAdvertising()
 {
     BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->stop();
@@ -830,9 +832,10 @@ void NimbleBluetooth::startAdvertising()
 
     if (!pAdvertising->start(0)) {
         LOG_ERROR("BLE advertising start failed");
-    } else {
-        LOG_DEBUG("BLE Advertising started");
+        return false;
     }
+    LOG_DEBUG("BLE Advertising started");
+    return true;
 }
 
 void NimbleBluetooth::shutdown()
