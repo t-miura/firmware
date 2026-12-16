@@ -56,7 +56,9 @@ the new node can build its node db)
 
 MeshService *service;
 
+#ifndef MAX_MQTT_PROXY_MESSAGES
 #define MAX_MQTT_PROXY_MESSAGES 16
+#endif
 static MemoryPool<meshtastic_MqttClientProxyMessage, MAX_MQTT_PROXY_MESSAGES> staticMqttClientProxyMessagePool;
 
 #define MAX_QUEUE_STATUS 4
