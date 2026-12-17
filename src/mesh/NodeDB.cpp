@@ -1252,7 +1252,7 @@ void NodeDB::installDefaultConfig(bool preserveKey = false)
 #ifdef USERPREFS_LORACONFIG_MODEM_PRESET
     config.lora.modem_preset = USERPREFS_LORACONFIG_MODEM_PRESET;
 #else
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.modem_preset = getRegion(config.lora.region)->getDefaultPreset();
 #endif
 
 #ifdef USERPREFS_LORACONFIG_USE_PRESET

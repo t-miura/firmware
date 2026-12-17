@@ -2422,6 +2422,89 @@ static void test_handleSetConfig_presetChosenBeforeRegionSurvives()
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, config.lora.modem_preset);
 }
 
+// Under test: AdminModule::handleSetConfig() first-time JP region setup (src/modules/AdminModule.cpp)
+// and RadioInterface::defaultPresetForFirstRegion() (src/mesh/RadioInterface.cpp).
+// Why: JP keeps LONG_FAST in PRESETS_JP for multi-channel-certified hardware while defaulting to
+// LITE_FAST on ARIB ch 36 (slot 13, 923.0 MHz). A fresh flash starts on UNSET + LONG_FAST, so
+// clients that send region=JP with the factory LONG_FAST placeholder (CLI, iOS, Web, 2.7 apps)
+// must adopt JP's defaultPreset and resolve slot 13 instead of staying on LONG_FAST slot 6.
+// Regression guarded: RDEF_SPLIT(JP, ..., LITE_FAST, 13, 922.3f) alone silently left first-time
+// JP setups on LONG_FAST slot 6 (922.9 MHz) because supportsPreset(LONG_FAST) returned true and
+// overrideSlot 13 exceeded LONG_FAST's 7 slots.
+#ifndef USERPREFS_LORACONFIG_MODEM_PRESET
+static void test_handleSetConfig_firstJpRegionDefaultsToLiteFastSlot13()
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    initRegion();
+
+    testAdmin->deferSaves();
+    meshtastic_Config c =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+    testAdmin->handleSetConfig(c, false);
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_EQUAL_UINT32(13, RadioInterface::resolveFrequencySlot(config.lora, ""));
+    TEST_ASSERT_TRUE(capturedTypes.empty());
+}
+#endif
+
+static void test_handleSetConfig_jpAllowsExplicitLongFastAfterFirstSetup()
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    initRegion();
+
+    testAdmin->deferSaves();
+    meshtastic_Config c =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+    testAdmin->handleSetConfig(c, false);
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(config.lora, ""));
+}
+
+static void test_handleSetConfig_firstJpRespectsExplicitNonDefaultPreset()
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    initRegion();
+
+    testAdmin->deferSaves();
+    meshtastic_Config c =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+    testAdmin->handleSetConfig(c, false);
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, config.lora.modem_preset);
+}
+
+static void test_handleSetConfig_laterRegionSwitchToJpKeepsLongFast()
+{
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    initRegion();
+
+    testAdmin->deferSaves();
+    meshtastic_Config c =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+    testAdmin->handleSetConfig(c, false);
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+}
+
 static void test_handleSetConfig_unsettingRegionKeepsPreset()
 {
     // Clearing the region is a valid request in its own right. It must take effect (and
@@ -3019,17 +3102,30 @@ static void test_presetForRegionSelection_laterUsSelectionKeepsCurrentPreset()
                       graphics::menuHandler::presetForRegionSelection(lora, meshtastic_Config_LoRaConfig_RegionCode_US));
 }
 
-// The default is US-only; no other region's first selection is touched.
+// Regions whose table default is LongFast keep LongFast on first selection.
 static void test_presetForRegionSelection_firstNonUsSelectionKeepsCurrentPreset()
 {
     const meshtastic_Config_LoRaConfig lora =
         loraAt(meshtastic_Config_LoRaConfig_RegionCode_UNSET, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
 
-    for (auto region : {meshtastic_Config_LoRaConfig_RegionCode_EU_868, meshtastic_Config_LoRaConfig_RegionCode_ANZ,
-                        meshtastic_Config_LoRaConfig_RegionCode_JP})
+    for (auto region : {meshtastic_Config_LoRaConfig_RegionCode_EU_868, meshtastic_Config_LoRaConfig_RegionCode_ANZ})
         TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST,
                           graphics::menuHandler::presetForRegionSelection(lora, region));
 }
+
+#ifndef USERPREFS_LORACONFIG_MODEM_PRESET
+// Out-of-box JP setup adopts JP's table defaultPreset (LiteFast) rather than keeping the LongFast placeholder.
+static void test_presetForRegionSelection_firstJpSelectionDefaultsToLiteFast()
+{
+    const meshtastic_Config_LoRaConfig lora =
+        loraAt(meshtastic_Config_LoRaConfig_RegionCode_UNSET, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST);
+
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST,
+                      graphics::menuHandler::presetForRegionSelection(lora, meshtastic_Config_LoRaConfig_RegionCode_JP));
+    TEST_ASSERT_TRUE(getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP)
+                         ->supportsPreset(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST));
+}
+#endif
 
 // A preset off the install default is a preference on record (phone app, admin, preset menu).
 static void test_presetForRegionSelection_respectsAPresetAlreadyChosen()
@@ -3218,6 +3314,12 @@ void setup()
     RUN_TEST(test_handleSetConfig_fromOthers_siblingLockedPresetSwapsRegion);
     RUN_TEST(test_handleSetConfig_fromOthers_lockedPresetFromNonTrioRegionRejected);
     RUN_TEST(test_handleSetConfig_presetChosenBeforeRegionSurvives);
+#ifndef USERPREFS_LORACONFIG_MODEM_PRESET
+    RUN_TEST(test_handleSetConfig_firstJpRegionDefaultsToLiteFastSlot13);
+#endif
+    RUN_TEST(test_handleSetConfig_jpAllowsExplicitLongFastAfterFirstSetup);
+    RUN_TEST(test_handleSetConfig_firstJpRespectsExplicitNonDefaultPreset);
+    RUN_TEST(test_handleSetConfig_laterRegionSwitchToJpKeepsLongFast);
     RUN_TEST(test_handleSetConfig_unsettingRegionKeepsPreset);
 
     // Channel-configuration warning + coalescing
@@ -3258,6 +3360,7 @@ void setup()
     // BaseUI region chooser preset default
 #ifndef USERPREFS_LORACONFIG_MODEM_PRESET
     RUN_TEST(test_presetForRegionSelection_firstUsSelectionDefaultsToLongTurbo);
+    RUN_TEST(test_presetForRegionSelection_firstJpSelectionDefaultsToLiteFast);
 #else
     RUN_TEST(test_presetForRegionSelection_pinnedUserprefWins);
 #endif
