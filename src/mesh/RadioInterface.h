@@ -328,6 +328,12 @@ class RadioInterface
     // else the region's override slot if it fits, else the name hash (the preset name where overrideSlot is -1).
     static uint32_t resolveFrequencySlot(const meshtastic_Config_LoRaConfig &loraConfig, const char *channelName);
 
+    // First-time region setup (UNSET -> real region) replaces the factory LONG_FAST placeholder with the
+    // target region's defaultPreset, unless a build userPref or prior preset choice is already on record.
+    static meshtastic_Config_LoRaConfig_ModemPreset
+    defaultPresetForFirstRegion(const meshtastic_Config_LoRaConfig &oldLora, meshtastic_Config_LoRaConfig_RegionCode newRegion,
+                                meshtastic_Config_LoRaConfig_ModemPreset incomingPreset);
+
     // If preset is locked to a sibling of currentRegion among the swappable EU regions
     // (EU_868/EU_866/EU_N_868), return the sibling region owning the preset, else nullptr.
     static const RegionInfo *regionSwapForPreset(meshtastic_Config_LoRaConfig_RegionCode currentRegion,

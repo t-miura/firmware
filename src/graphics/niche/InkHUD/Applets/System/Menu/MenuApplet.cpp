@@ -345,7 +345,25 @@ static void applyLoRaRegion(meshtastic_Config_LoRaConfig_RegionCode region)
     if (config.lora.region == region)
         return;
 
+    // Decided first: keys off the outgoing region being UNSET.
+    const meshtastic_Config_LoRaConfig_ModemPreset selectionPreset =
+        RadioInterface::defaultPresetForFirstRegion(config.lora, region, config.lora.modem_preset);
+    if (selectionPreset != config.lora.modem_preset) {
+        LOG_INFO("First region is %s, default preset to %s", getRegion(region)->name,
+                 DisplayFormatters::getModemPresetDisplayName(selectionPreset, false, true));
+        config.lora.modem_preset = selectionPreset;
+    }
+
     config.lora.region = region;
+    config.lora.channel_num = 0;
+
+    const RegionInfo *newRegion = getRegion(region);
+    if (config.lora.use_preset && !newRegion->supportsPreset(config.lora.modem_preset)) {
+        LOG_INFO("Preset %s unavailable in %s, use default %s",
+                 DisplayFormatters::getModemPresetDisplayName(config.lora.modem_preset, false, true), newRegion->name,
+                 DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true));
+        config.lora.modem_preset = newRegion->getDefaultPreset();
+    }
 
     auto changes = SEGMENT_CONFIG;
 

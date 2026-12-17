@@ -258,21 +258,21 @@ void menuHandler::OnboardMessage()
     screen->showOverlayBanner(bannerOptions);
 }
 
-// Out-of-box US setup starts on LongTurbo rather than the region table's LongFast. Menu-only: the
-// US entry in `regions[]` keeps LongFast, so no other route onto US changes. Anything that already
-// states a preset - a pinned userpref, or a preset moved off the install default - outranks it.
+// Out-of-box setup adopts the region's defaultPreset (or LongTurbo for US, whose table entry stays LongFast).
+// A pinned userpref or any preset already moved off the install default outranks it.
 meshtastic_Config_LoRaConfig_ModemPreset menuHandler::presetForRegionSelection(const meshtastic_Config_LoRaConfig &lora,
                                                                                meshtastic_Config_LoRaConfig_RegionCode selected)
 {
 #ifdef USERPREFS_LORACONFIG_MODEM_PRESET
     (void)selected; // the pinned preset wins outright; nothing to decide
+    return lora.modem_preset;
 #else
     if (lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET && selected == meshtastic_Config_LoRaConfig_RegionCode_US &&
         lora.use_preset && lora.modem_preset == meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST) {
         return meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO;
     }
+    return RadioInterface::defaultPresetForFirstRegion(lora, selected, lora.modem_preset);
 #endif
-    return lora.modem_preset;
 }
 
 static void applyLoraRegion(meshtastic_Config_LoRaConfig_RegionCode region, bool isHam)

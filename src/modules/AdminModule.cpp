@@ -1090,10 +1090,18 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         if (validatedLora.region != myRegion->code) {
             bool regionLoraValid = RadioInterface::validateConfigRegion(validatedLora);
             if (regionLoraValid) {
-                // A local switch into a region that retired the active preset lands on its default instead of failing.
-                if (!fromOthers && validatedLora.use_preset &&
-                    getRegion(validatedLora.region)->retiresPreset(validatedLora.modem_preset))
-                    RadioInterface::clampConfigLora(validatedLora);
+                if (!fromOthers && validatedLora.use_preset) {
+                    const auto firstPreset = RadioInterface::defaultPresetForFirstRegion(oldLoraConfig, validatedLora.region,
+                                                                                         validatedLora.modem_preset);
+                    if (firstPreset != validatedLora.modem_preset) {
+                        LOG_INFO("First region is %s, default preset to %s", getRegion(validatedLora.region)->name,
+                                 DisplayFormatters::getModemPresetDisplayName(firstPreset, false, true));
+                        validatedLora.modem_preset = firstPreset;
+                    }
+                    // A local switch into a region that retired the active preset lands on its default instead of failing.
+                    if (getRegion(validatedLora.region)->retiresPreset(validatedLora.modem_preset))
+                        RadioInterface::clampConfigLora(validatedLora);
+                }
                 if (!RadioInterface::validateConfigLora(validatedLora)) {
                     regionLoraValid = false;
                     if (fromOthers)

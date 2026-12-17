@@ -256,9 +256,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE int wasm_set_region(int region)
 
     meshtastic_Config_LoRaConfig validated = config.lora;
     validated.region = newRegion;
-    // A switch into a region that retired the active preset lands on its default instead of failing.
-    if (validated.use_preset && getRegion(validated.region)->retiresPreset(validated.modem_preset))
-        RadioInterface::clampConfigLora(validated);
+    if (validated.use_preset && RadioInterface::validateConfigRegion(validated)) {
+        validated.modem_preset = RadioInterface::defaultPresetForFirstRegion(config.lora, newRegion, validated.modem_preset);
+        // A switch into a region that retired the active preset lands on its default instead of failing.
+        if (getRegion(validated.region)->retiresPreset(validated.modem_preset))
+            RadioInterface::clampConfigLora(validated);
+    }
     if (!(RadioInterface::validateConfigRegion(validated) && RadioInterface::validateConfigLora(validated)))
         return -1;
 
