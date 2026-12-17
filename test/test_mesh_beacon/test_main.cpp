@@ -1848,15 +1848,23 @@ static void test_frequencySlotCount_JP_aribUnitChannelGrid(void)
 {
     resetConfigUS();
     const auto jp = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    const auto liteFast = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
     const auto longFast = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
     const auto shortTurbo = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
 
+    TEST_ASSERT_EQUAL_UINT32(15, RadioInterface::frequencySlotCount(loraProbe(jp, liteFast, 0)));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(13, RadioInterface::resolveFrequencySlot(loraProbe(jp, liteFast, 0), "LiteFast"),
+                                     "unpinned JP LiteFast resolves to overrideSlot 13 (923.0 MHz)");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(13, RadioInterface::resolveFrequencySlot(loraProbe(jp, liteFast, 16), "LiteFast"),
+                                     "out-of-range JP LiteFast slot falls back to overrideSlot 13");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(5, RadioInterface::resolveFrequencySlot(loraProbe(jp, liteFast, 5), "LiteFast"),
+                                     "in-range JP LiteFast pin must win");
     TEST_ASSERT_EQUAL_UINT32(7, RadioInterface::frequencySlotCount(loraProbe(jp, longFast, 0)));
     TEST_ASSERT_EQUAL_UINT32(5, RadioInterface::frequencySlotCount(loraProbe(jp, shortTurbo, 0)));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(7, RadioInterface::resolveFrequencySlot(loraProbe(jp, longFast, 7), "LongFast"),
                                      "in-range JP slot 7 must win");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(6, RadioInterface::resolveFrequencySlot(loraProbe(jp, longFast, 0), "LongFast"),
-                                     "unpinned JP LongFast derives to slot 6 (922.9 MHz)");
+                                     "unpinned JP LongFast derives to slot 6 (922.9 MHz) since overrideSlot 13 > 7");
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(6, RadioInterface::resolveFrequencySlot(loraProbe(jp, longFast, 8), "LongFast"),
                                      "old JP slot 8 is past the 7-slot grid and must derive");
 }

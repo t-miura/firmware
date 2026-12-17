@@ -1105,7 +1105,7 @@ void test_clamp_config_lora_jp_clamps_custom_settings_exceeding_4s(void)
     RadioInterface::clampConfigLora(cfg);
 
     TEST_ASSERT_TRUE(cfg.use_preset);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, cfg.modem_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
 }
 
 void test_validate_config_lora_non_jp_allows_custom_settings_exceeding_4s(void)
@@ -1135,11 +1135,12 @@ void test_apply_modem_config_jp_clamps_custom_over_4s(void)
     radio.reconfigure();
 
     TEST_ASSERT_TRUE(config.lora.use_preset);
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
     TEST_ASSERT_EQUAL_UINT8(0, config.lora.coding_rate);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 250.0f, radio.getBw());
-    TEST_ASSERT_EQUAL_UINT8(11, radio.getSf());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 125.0f, radio.getBw());
+    TEST_ASSERT_EQUAL_UINT8(9, radio.getSf());
     TEST_ASSERT_EQUAL_UINT8(5, radio.getCr());
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, radio.getFreq());
 }
 
 // Bonded unit-channel G/FSK bandwidth calculation across all Meshtastic LoRa bandwidths.

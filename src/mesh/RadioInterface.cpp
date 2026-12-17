@@ -187,8 +187,9 @@ const RegionInfo regions[] = {
         https://www.arib.or.jp/english/html/overview/doc/5-STD-T108v1_5-E1.pdf
         https://qiita.com/ammo0613/items/d952154f1195b64dc29f
      */
-    // ARIB STD-T108 §3.2.3 prohibits bonding ch 24-32 (<=922.2 MHz) with ch 33+ (>=922.4 MHz) across 922.3 MHz
-    RDEF_SPLIT(JP, 920.5f, 923.5f, 100, 13, false, false, PROFILE_JP, PRESET(LONG_FAST), 0, 922.3f),
+    // ARIB STD-T108 §3.2.3 prohibits bonding ch 24-32 (<=922.2 MHz) with ch 33+ (>=922.4 MHz) across 922.3 MHz.
+    // Default to LiteFast (125 kHz) on ARIB ch 36 (slot 13, 923.000 MHz) for broad giteki compatibility.
+    RDEF_SPLIT(JP, 920.5f, 923.5f, 100, 13, false, false, PROFILE_JP, PRESET(LITE_FAST), 13, 922.3f),
 
     /*
         https://www.iot.org.au/wp/wp-content/uploads/2016/12/IoTSpectrumFactSheet.pdf
@@ -1582,6 +1583,26 @@ void RadioInterface::clampConfigLora(meshtastic_Config_LoRaConfig &loraConfig, b
     checkOrClampConfigLora(loraConfig, true, allowRegionSwap);
 }
 
+meshtastic_Config_LoRaConfig_ModemPreset
+RadioInterface::defaultPresetForFirstRegion(const meshtastic_Config_LoRaConfig &oldLora,
+                                            meshtastic_Config_LoRaConfig_RegionCode newRegion,
+                                            meshtastic_Config_LoRaConfig_ModemPreset incomingPreset)
+{
+#ifdef USERPREFS_LORACONFIG_MODEM_PRESET
+    (void)oldLora;
+    (void)newRegion;
+    return incomingPreset;
+#else
+    if (oldLora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET &&
+        newRegion != meshtastic_Config_LoRaConfig_RegionCode_UNSET && oldLora.use_preset &&
+        oldLora.modem_preset == meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST &&
+        incomingPreset == meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST) {
+        return getRegion(newRegion)->getDefaultPreset();
+    }
+    return incomingPreset;
+#endif
+}
+
 uint32_t RadioInterface::frequencySlotCount(const meshtastic_Config_LoRaConfig &loraConfig)
 {
     const RegionInfo *region = getRegion(loraConfig.region);
@@ -1706,7 +1727,7 @@ void RadioInterface::applyModemConfig()
     LOG_INFO("newRegion->freqStart -> newRegion->freqEnd: %f -> %f (%f MHz)", newRegion->freqStart, newRegion->freqEnd,
              newRegion->freqEnd - newRegion->freqStart);
     LOG_INFO("numFreqSlots: %u x %.3fkHz", numFreqSlots, bw);
-    if (newRegion->overrideSlot > 0) {
+    if (newRegion->overrideSlot > 0 && (uint32_t)newRegion->overrideSlot <= numFreqSlots) {
         LOG_INFO("Region explicit override slot: %d", newRegion->overrideSlot);
     } else if (newRegion->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) {
         LOG_INFO("Use region preset name hash for slot");

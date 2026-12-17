@@ -1112,6 +1112,15 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         if (validatedLora.region != myRegion->code) {
             bool regionLoraValid = RadioInterface::validateConfigRegion(validatedLora);
             if (regionLoraValid) {
+                if (!fromOthers && validatedLora.use_preset) {
+                    const auto firstPreset = RadioInterface::defaultPresetForFirstRegion(oldLoraConfig, validatedLora.region,
+                                                                                         validatedLora.modem_preset);
+                    if (firstPreset != validatedLora.modem_preset) {
+                        LOG_INFO("First region is %s, default preset to %s", getRegion(validatedLora.region)->name,
+                                 DisplayFormatters::getModemPresetDisplayName(firstPreset, false, true));
+                        validatedLora.modem_preset = firstPreset;
+                    }
+                }
                 const bool allowRegionSwap = oldLoraConfig.use_preset && validatedLora.modem_preset != oldLoraConfig.modem_preset;
                 if (!fromOthers && validatedLora.use_preset) {
                     if (!allowRegionSwap &&
