@@ -39,11 +39,12 @@ class AppletFont
     uint8_t widthBetweenWords(); // Width of the space character
 
     std::string decodeUTF8(const std::string &encoded);
+    uint32_t toUtf32(const std::string &utf8);
+    char mapUTF8Character(const std::string &utf8);
 
     const GFXfont *gfxFont = nullptr; // Default value: in-built AdafruitGFX font
 
   private:
-    uint32_t toUtf32(const std::string &utf8);
     char applyEncoding(const std::string &utf8);
 
     uint8_t height = 8;          // Default value: in-built AdafruitGFX font

@@ -138,6 +138,11 @@ class Applet : public GFX
 
     const char *name = nullptr; // Shown in applet selection menu. Also used as an identifier by InkHUD::getSystemApplet
 
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    using GFX::write;
+    size_t write(uint8_t c) override;
+#endif
+
   protected:
     void drawPixel(int16_t x, int16_t y, uint16_t color) override; // Place a single pixel. All drawing output passes through here
 
@@ -163,6 +168,9 @@ class Applet : public GFX
     AppletFont getFont();
     uint16_t getTextWidth(const std::string &text);
     uint16_t getTextWidth(const char *text);
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    void getTextMetrics(const char *text, int16_t &offsetX, uint16_t &textWidth);
+#endif
     uint32_t getWrappedTextHeight(int16_t left, uint16_t width, const std::string &text); // Result of printWrapped
     void printAt(int16_t x, int16_t y, const char *text, HorizontalAlignment ha = LEFT, VerticalAlignment va = TOP);
     void printAt(int16_t x, int16_t y, const std::string &text, HorizontalAlignment ha = LEFT, VerticalAlignment va = TOP);
@@ -212,6 +220,11 @@ class Applet : public GFX
     using GFX::setRotation; // Block setRotation calls. Rotation is handled globally by WindowManager.
 
     AppletFont currentFont; // As passed to setFont
+
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    std::string pendingUtf8;
+    uint8_t pendingUtf8Size = 0;
+#endif
 
     // As set by setCrop
     int16_t cropLeft = 0;

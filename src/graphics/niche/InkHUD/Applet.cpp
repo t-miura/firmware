@@ -1,4 +1,5 @@
 #include "graphics/niche/InkHUD/Tile.h"
+#include <algorithm>
 #include <cstdint>
 #ifdef MESHTASTIC_INCLUDE_INKHUD
 
@@ -7,6 +8,86 @@
 #include "main.h"
 
 #include "gps/RTC.h"
+
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+#include "inkhud_japanese_font.h"
+
+namespace
+{
+const InkHUDJapaneseGlyph *findInkHUDJapaneseGlyph(uint32_t codepoint)
+{
+    size_t low = 0;
+    size_t high = sizeof(inkHUDJapaneseGlyphs) / sizeof(inkHUDJapaneseGlyphs[0]);
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (inkHUDJapaneseGlyphs[middle].codepoint < codepoint)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    if (low == sizeof(inkHUDJapaneseGlyphs) / sizeof(inkHUDJapaneseGlyphs[0]) || inkHUDJapaneseGlyphs[low].codepoint != codepoint)
+        return nullptr;
+    return &inkHUDJapaneseGlyphs[low];
+}
+
+uint8_t utf8SequenceLength(uint8_t firstByte)
+{
+    if (firstByte >= 0xC2 && firstByte <= 0xDF)
+        return 2;
+    if (firstByte >= 0xE0 && firstByte <= 0xEF)
+        return 3;
+    if (firstByte >= 0xF0 && firstByte <= 0xF4)
+        return 4;
+    return 0;
+}
+
+size_t nextUtf8Character(const char *text, std::string &encoded, uint32_t &codepoint)
+{
+    const uint8_t firstByte = static_cast<uint8_t>(text[0]);
+    const uint8_t length = utf8SequenceLength(firstByte);
+    encoded.assign(1, text[0]);
+    if (!length) {
+        codepoint = firstByte < 0x80 ? firstByte : 0xFFFD;
+        return 1;
+    }
+
+    for (uint8_t index = 1; index < length; index++) {
+        const uint8_t continuation = static_cast<uint8_t>(text[index]);
+        if (!continuation || (continuation & 0xC0) != 0x80) {
+            codepoint = 0xFFFD;
+            return 1;
+        }
+        encoded += text[index];
+    }
+
+    codepoint = firstByte & (length == 2 ? 0x1F : length == 3 ? 0x0F : 0x07);
+    for (uint8_t index = 1; index < length; index++)
+        codepoint = (codepoint << 6) | (static_cast<uint8_t>(encoded[index]) & 0x3F);
+    const uint32_t minimum = length == 2 ? 0x80 : length == 3 ? 0x800 : 0x10000;
+    if (codepoint < minimum || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+        encoded.assign(1, text[0]);
+        codepoint = 0xFFFD;
+        return 1;
+    }
+    return length;
+}
+
+int16_t scaleJapaneseMetric(int16_t value, uint16_t targetHeight)
+{
+    const int32_t numerator = static_cast<int32_t>(value) * targetHeight;
+    const int32_t denominator = inkHUDJapaneseAscent + inkHUDJapaneseDescent;
+    if (numerator >= 0)
+        return (numerator + denominator / 2) / denominator;
+    return -((-numerator + denominator / 2) / denominator);
+}
+
+uint16_t scaleJapaneseMetric(uint16_t value, uint16_t targetHeight)
+{
+    const uint16_t sourceHeight = inkHUDJapaneseAscent + inkHUDJapaneseDescent;
+    return (static_cast<uint32_t>(value) * targetHeight + sourceHeight / 2) / sourceHeight;
+}
+} // namespace
+#endif
 
 using namespace NicheGraphics;
 
@@ -26,6 +107,68 @@ InkHUD::Applet::Applet() : GFX(0, 0)
     settings = &inkhud->persistence->settings;
     latestMessage = &inkhud->persistence->latestMessage;
 }
+
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+size_t InkHUD::Applet::write(uint8_t c)
+{
+    if (!pendingUtf8.empty()) {
+        if ((c & 0xC0) != 0x80) {
+            pendingUtf8.clear();
+            pendingUtf8Size = 0;
+            GFX::write('\x1A');
+            return write(c);
+        }
+        pendingUtf8 += static_cast<char>(c);
+        if (pendingUtf8.size() < pendingUtf8Size)
+            return 1;
+    } else if (c < 0x80) {
+        return GFX::write(c);
+    } else {
+        pendingUtf8Size = utf8SequenceLength(c);
+        if (!pendingUtf8Size) {
+            GFX::write('\x1A');
+            return 1;
+        }
+        pendingUtf8.assign(1, static_cast<char>(c));
+        return 1;
+    }
+
+    const uint32_t codepoint = currentFont.toUtf32(pendingUtf8);
+    if (const InkHUDJapaneseGlyph *glyph = findInkHUDJapaneseGlyph(codepoint)) {
+        const uint16_t targetHeight = std::max<uint8_t>(1, currentFont.lineHeight());
+        const uint16_t glyphWidth = scaleJapaneseMetric(glyph->width, targetHeight);
+        const uint16_t glyphHeight = scaleJapaneseMetric(glyph->height, targetHeight);
+        const int16_t offsetX = scaleJapaneseMetric(glyph->offsetX, targetHeight);
+        const int16_t offsetY = scaleJapaneseMetric(static_cast<int16_t>(glyph->offsetY + glyph->height), targetHeight);
+        int16_t originX = cursor_x + offsetX;
+        int16_t originY = cursor_y - offsetY;
+
+        if (wrap && originX + glyphWidth > _width) {
+            GFX::write('\n');
+            originX = cursor_x + offsetX;
+            originY = cursor_y - offsetY;
+        }
+
+        for (uint16_t y = 0; y < glyphHeight; y++) {
+            const uint16_t sourceY = y * glyph->height / glyphHeight;
+            for (uint16_t x = 0; x < glyphWidth; x++) {
+                const uint16_t sourceX = x * glyph->width / glyphWidth;
+                const uint32_t offset = glyph->bitmapOffset + sourceY * glyph->bitmapStride + sourceX / 8;
+                if (inkHUDJapaneseBitmap[offset] & (0x80u >> (sourceX % 8)))
+                    drawPixel(originX + x, originY + y, textcolor);
+            }
+        }
+
+        cursor_x += std::max<uint16_t>(1, scaleJapaneseMetric(glyph->advance, targetHeight));
+    } else {
+        GFX::write(static_cast<uint8_t>(currentFont.mapUTF8Character(pendingUtf8)));
+    }
+
+    pendingUtf8.clear();
+    pendingUtf8Size = 0;
+    return 1;
+}
+#endif
 
 // Draw a single pixel
 // The raw pixel output generated by AdafruitGFX drawing all passes through here
@@ -288,10 +431,16 @@ uint16_t InkHUD::Applet::Y(float f)
 // Print text, specifying the position of any edge / corner of the textbox
 void InkHUD::Applet::printAt(int16_t x, int16_t y, const char *text, HorizontalAlignment ha, VerticalAlignment va)
 {
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    int16_t textOffsetX;
+    uint16_t textWidth;
+    getTextMetrics(text, textOffsetX, textWidth);
+#else
     // We do still have to run getTextBounds to find the width
     int16_t textOffsetX, textOffsetY;
     uint16_t textWidth, textHeight;
     getTextBounds(text, 0, 0, &textOffsetX, &textOffsetY, &textWidth, &textHeight);
+#endif
 
     int16_t cursorX = 0;
     int16_t cursorY = 0;
@@ -338,6 +487,10 @@ void InkHUD::Applet::setFont(AppletFont f)
 {
     GFX::setFont(f.gfxFont);
     currentFont = f;
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    pendingUtf8.clear();
+    pendingUtf8Size = 0;
+#endif
 }
 
 // Get which font is currently being used for drawing
@@ -378,6 +531,21 @@ std::string InkHUD::Applet::parseShortName(meshtastic_NodeInfoLite *node)
 // Determine if all characters of a string are printable using the current font
 bool InkHUD::Applet::isPrintable(const std::string &text)
 {
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    const char *cursor = text.c_str();
+    while (*cursor) {
+        std::string encoded;
+        uint32_t codepoint;
+        cursor += nextUtf8Character(cursor, encoded, codepoint);
+        if (codepoint < 0x80) {
+            if (codepoint == 0x1A)
+                return false;
+        } else if (!findInkHUDJapaneseGlyph(codepoint) && currentFont.mapUTF8Character(encoded) == '\x1A') {
+            return false;
+        }
+    }
+    return true;
+#else
     // Scan for SUB (0x1A), which is the value assigned by AppletFont::applyEncoding if a unicode character is not handled
     for (const char &c : text) {
         if (c == '\x1A')
@@ -386,19 +554,81 @@ bool InkHUD::Applet::isPrintable(const std::string &text)
 
     // No unprintable characters found
     return true;
+#endif
 }
 
 // Gets rendered width of a string
 // Wrapper for getTextBounds
 uint16_t InkHUD::Applet::getTextWidth(const char *text)
 {
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    int16_t offsetX;
+    uint16_t textWidth;
+    getTextMetrics(text, offsetX, textWidth);
+    return textWidth;
+#else
     // We do still have to run getTextBounds to find the width
     int16_t textOffsetX, textOffsetY;
     uint16_t textWidth, textHeight;
     getTextBounds(text, 0, 0, &textOffsetX, &textOffsetY, &textWidth, &textHeight);
 
     return textWidth;
+#endif
 }
+
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+void InkHUD::Applet::getTextMetrics(const char *text, int16_t &offsetX, uint16_t &textWidth)
+{
+    int32_t cursorX = 0;
+    int32_t minimumX = 0;
+    int32_t maximumX = 0;
+    bool hasBounds = false;
+    const uint16_t targetHeight = std::max<uint8_t>(1, currentFont.lineHeight());
+    const GFXfont *font = currentFont.gfxFont;
+
+    while (*text) {
+        std::string encoded;
+        uint32_t codepoint;
+        const size_t length = nextUtf8Character(text, encoded, codepoint);
+        text += length;
+
+        if (codepoint == '\n') {
+            cursorX = 0;
+            continue;
+        }
+
+        if (const InkHUDJapaneseGlyph *glyph = findInkHUDJapaneseGlyph(codepoint)) {
+            const int16_t glyphOffset = scaleJapaneseMetric(glyph->offsetX, targetHeight);
+            const uint16_t glyphWidth = scaleJapaneseMetric(glyph->width, targetHeight);
+            if (glyphWidth) {
+                const int32_t left = cursorX + glyphOffset;
+                const int32_t right = left + glyphWidth - 1;
+                minimumX = hasBounds ? std::min(minimumX, left) : left;
+                maximumX = hasBounds ? std::max(maximumX, right) : right;
+                hasBounds = true;
+            }
+            cursorX += std::max<uint16_t>(1, scaleJapaneseMetric(glyph->advance, targetHeight));
+            continue;
+        }
+
+        const uint8_t encodedByte = static_cast<uint8_t>(currentFont.mapUTF8Character(encoded));
+        if (!font || encodedByte < font->first || encodedByte > font->last)
+            continue;
+        const GFXglyph &glyph = font->glyph[encodedByte - font->first];
+        if (glyph.width && glyph.height) {
+            const int32_t left = cursorX + glyph.xOffset * textsize_x;
+            const int32_t right = left + glyph.width * textsize_x - 1;
+            minimumX = hasBounds ? std::min(minimumX, left) : left;
+            maximumX = hasBounds ? std::max(maximumX, right) : right;
+            hasBounds = true;
+        }
+        cursorX += glyph.xAdvance * textsize_x;
+    }
+
+    offsetX = hasBounds ? minimumX : 0;
+    textWidth = hasBounds ? maximumX - minimumX + 1 : 0;
+}
+#endif
 
 // Gets rendered width of a string
 // Wrapper for getTextBounds
@@ -451,6 +681,59 @@ std::string InkHUD::Applet::hexifyNodeNum(NodeNum num)
 // Avoids splitting words in half, instead moving the entire word to a new line wherever possible
 void InkHUD::Applet::printWrapped(int16_t left, int16_t top, uint16_t width, const std::string &text)
 {
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    setCursor(left, top + getFont().heightAboveCursor());
+    const int16_t rightEdge = left + width;
+    const uint8_t spaceWidth = getFont().widthBetweenWords();
+    size_t position = 0;
+
+    while (position < text.length()) {
+        if (text[position] == '\n') {
+            setCursor(left, getCursorY() + getFont().lineHeight());
+            position++;
+            continue;
+        }
+
+        size_t end = position;
+        while (end < text.length() && text[end] != ' ' && text[end] != '\n') {
+            std::string encoded;
+            uint32_t codepoint;
+            end += nextUtf8Character(text.c_str() + end, encoded, codepoint);
+        }
+
+        const std::string word = text.substr(position, end - position);
+        const uint16_t wordWidth = getTextWidth(word);
+        if (wordWidth < width) {
+            if (getCursorX() + wordWidth + spaceWidth < rightEdge)
+                print(word.c_str());
+            else {
+                setCursor(left, getCursorY() + getFont().lineHeight());
+                print(word.c_str());
+            }
+        } else {
+            size_t characterPosition = 0;
+            while (characterPosition < word.length()) {
+                std::string encoded;
+                uint32_t codepoint;
+                const size_t length = nextUtf8Character(word.c_str() + characterPosition, encoded, codepoint);
+                const uint16_t characterWidth = getTextWidth(encoded);
+                if (getCursorX() + characterWidth > rightEdge)
+                    setCursor(left, getCursorY() + getFont().lineHeight());
+                print(encoded.c_str());
+                characterPosition += length;
+            }
+        }
+
+        position = end;
+        if (position < text.length() && text[position] == ' ') {
+            print(" ");
+            position++;
+        } else if (position < text.length() && text[position] == '\n') {
+            setCursor(left, getCursorY() + getFont().lineHeight());
+            position++;
+        }
+    }
+#else
     // Place the AdafruitGFX cursor to suit our "top" coord
     setCursor(left, top + getFont().heightAboveCursor());
 
@@ -529,6 +812,7 @@ void InkHUD::Applet::printWrapped(int16_t left, int16_t top, uint16_t width, con
             wordStart = i + 1; // New word begins after the newline. Otherwise print will add an *extra* line
         }
     }
+#endif
 }
 
 // Simulate running printWrapped, to determine how tall the block of text will be.

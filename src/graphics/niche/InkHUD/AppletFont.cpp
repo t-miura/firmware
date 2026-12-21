@@ -134,6 +134,9 @@ uint32_t InkHUD::AppletFont::toUtf32(const std::string &utf8)
 // Not all InkHUD text is passed through here, only text which could potentially contain non-ASCII chars
 std::string InkHUD::AppletFont::decodeUTF8(const std::string &encoded)
 {
+#ifdef MESHTASTIC_INKHUD_JAPANESE_FONT
+    return encoded;
+#else
     // Final processed output
     std::string decoded;
 
@@ -174,6 +177,12 @@ std::string InkHUD::AppletFont::decodeUTF8(const std::string &encoded)
 
     // All chars processed, return result
     return decoded;
+#endif
+}
+
+char InkHUD::AppletFont::mapUTF8Character(const std::string &utf8)
+{
+    return applyEncoding(utf8);
 }
 
 // Re-encode a single UTF-8 character to extended ASCII
