@@ -557,11 +557,13 @@ bool gpsIsAt6668L1sFirmware(const char *reply)
 #if defined(HAS_QZSS_DCR)
 bool GPS::detectAt6668L1s()
 {
+    // AT6668 (URANUS6) emits $PCAS06 replies on its 1-Hz epoch, so waits must exceed 1000 ms.
+    constexpr uint32_t AT6668_PCAS06_TIMEOUT_MS = 1200;
     static const char *const swReply[] = {"SW="};
     std::string reply;
     clearBuffer();
     _serial_gps->write("$PCAS06,0*1B\r\n");
-    if (getACKAny(swReply, array_count(swReply), 600, nullptr, &reply) == GNSS_RESPONSE_OK &&
+    if (getACKAny(swReply, array_count(swReply), AT6668_PCAS06_TIMEOUT_MS, nullptr, &reply) == GNSS_RESPONSE_OK &&
         gpsIsAt6668L1sFirmware(reply.c_str())) {
         while (!reply.empty() && (reply.back() == '\r' || reply.back() == '\n'))
             reply.pop_back();
@@ -569,12 +571,23 @@ bool GPS::detectAt6668L1s()
         return true;
     }
 
-    static const char *const chipIds[] = {"TXT,01,01,02,IC=AT6668-", "TXT,01,01,02,IC=AT6668,", "TXT,01,01,02,IC=AT6668*"};
+    static const char *const chipOrSw[] = {"TXT,01,01,02,IC=AT6668-", "TXT,01,01,02,IC=AT6668,", "TXT,01,01,02,IC=AT6668*",
+                                           "SW="};
+    const char *matched = nullptr;
+    reply.clear();
     clearBuffer();
     _serial_gps->write("$PCAS06,6*1D\r\n");
-    if (getACKAny(chipIds, array_count(chipIds), 600) == GNSS_RESPONSE_OK) {
-        LOG_INFO("AT6668 detected by chip identity");
-        return true;
+    if (getACKAny(chipOrSw, array_count(chipOrSw), AT6668_PCAS06_TIMEOUT_MS, &matched, &reply) == GNSS_RESPONSE_OK) {
+        if (matched != chipOrSw[3]) {
+            LOG_INFO("AT6668 detected by chip identity");
+            return true;
+        }
+        if (gpsIsAt6668L1sFirmware(reply.c_str())) {
+            while (!reply.empty() && (reply.back() == '\r' || reply.back() == '\n'))
+                reply.pop_back();
+            LOG_INFO("AT6668 L1S firmware detected: %s", reply.c_str());
+            return true;
+        }
     }
 
     // One-shot poll identifies QZQSM support without enabling periodic output.
@@ -596,7 +609,7 @@ void GPS::logAt6668SignalMask()
     static const char *const signalReply[] = {"TXT,01,01,02,SM="};
     std::string reply;
     _serial_gps->write("$PCAS06,4*1F\r\n");
-    if (getACKAny(signalReply, array_count(signalReply), 600, nullptr, &reply) != GNSS_RESPONSE_OK) {
+    if (getACKAny(signalReply, array_count(signalReply), 1200, nullptr, &reply) != GNSS_RESPONSE_OK) {
         LOG_WARN("AT6668 QZSS L1S signal mask query timed out");
         return;
     }
@@ -650,6 +663,8 @@ GPS_RESPONSE GPS::getACKAny(const char *const *messages, size_t count, uint32_t 
         feedWatchdogWhileWaiting();
         if (_serial_gps->available()) {
             b = _serial_gps->read();
+            if (b == '\0')
+                continue;
             if (b == '$')
                 bytesRead = 0;
 #if GPS_DEBUG
@@ -919,8 +934,8 @@ int GPS::getACK(uint8_t *buffer, uint16_t size, uint8_t requestedClass, uint8_t 
 // if GPS_BAUDRATE is specified in variant, only try that.
 static const int serialSpeeds[1] = {GPS_BAUDRATE};
 static const int rareSerialSpeeds[1] = {GPS_BAUDRATE};
-#elif defined(M5STACK_UNITC6L)
-// Try AT6668 speed (115200) first, then MAX-M10S defaults (9600 SPG 5.10 / 38400 SPG 5.00).
+#elif defined(M5STACK_UNITC6L) || defined(L1S_AT6668)
+// Try AT6668 speed (115200) first, then MAX-M10S / L76K defaults (9600 / 38400).
 static const int serialSpeeds[3] = {115200, 9600, 38400};
 static const int rareSerialSpeeds[3] = {4800, 57600, GPS_BAUDRATE};
 #else
@@ -1030,6 +1045,7 @@ bool GPS::verifyCachedProbePresence()
         return false;
     }
 #endif
+    delay(50);
 
     // Before trusting cached model/baud, require either active model-specific
     // response or passive NMEA flow.
@@ -1045,9 +1061,12 @@ bool GPS::verifyCachedProbePresence()
         cachedProbeModelName = "L76K/MTK";
 #if defined(HAS_QZSS_DCR)
         requireIdentity = true;
-#endif
+        _serial_gps->write("$PCAS06,0*1B\r\n");
+        present = (getACK("$GPTXT,01,01,02,SW=", 1200) == GNSS_RESPONSE_OK);
+#else
         _serial_gps->write("$PCAS06,0*1B\r\n");
         present = (getACK("$GPTXT,01,01,02,SW=", 700) == GNSS_RESPONSE_OK);
+#endif
         break;
     case GNSS_MODEL_MTK_L76B:
         cachedProbeModelName = "L76B";
@@ -1089,11 +1108,14 @@ bool GPS::verifyCachedProbePresence()
         cachedProbeModelName = "ATGM336H";
 #if defined(HAS_QZSS_DCR)
         requireIdentity = true;
+        constexpr uint32_t atgmCachedTimeoutMs = 1200;
+#else
+        constexpr uint32_t atgmCachedTimeoutMs = 900;
 #endif
         static const char *const responses[] = {"$GPTXT,01,01,02,HW=ATGM", AT6668_HW_IDENTITY};
         const char *matched = nullptr;
         _serial_gps->write("$PCAS06,1*1A\r\n");
-        present = getACKAny(responses, array_count(responses), 900, &matched) == GNSS_RESPONSE_OK;
+        present = getACKAny(responses, array_count(responses), atgmCachedTimeoutMs, &matched) == GNSS_RESPONSE_OK;
         if (present && matched == responses[1]) {
             cachedProbeModel = GNSS_MODEL_AT6668;
             cachedProbeModelName = "AT6668";
@@ -2851,7 +2873,13 @@ GnssModel_t GPS::probe(int serialSpeed)
             {"ATGM336H", "$GPTXT,01,01,02,HW=ATGM336H", GNSS_MODEL_ATGM336H},
             /* ATGM332D series (-11(GPS), -21(BDS), -31(GPS+BDS), -51(GPS+GLONASS), -71-0(GPS+BDS+GLONASS)) based on AT6558 */
             {"ATGM332D", "$GPTXT,01,01,02,HW=ATGM332D", GNSS_MODEL_ATGM336H}};
-        PROBE_FAMILY("ATGM33xx Family", "$PCAS06,1*1A", atgm, 500);
+#if defined(HAS_QZSS_DCR)
+        // AT6668 (URANUS6) emits $PCAS06 replies on its 1-Hz epoch.
+        constexpr unsigned long atgmProbeTimeoutMs = 1200;
+#else
+        constexpr unsigned long atgmProbeTimeoutMs = 500;
+#endif
+        PROBE_FAMILY("ATGM33xx Family", "$PCAS06,1*1A", atgm, atgmProbeTimeoutMs);
         currentDelay = 20;
         currentStep = 3;
         return GNSS_MODEL_UNKNOWN;
@@ -3014,6 +3042,12 @@ GnssModel_t GPS::getProbeResponse(unsigned long timeout, const std::vector<ChipI
     while (millis() - start < timeout) {
         if (_serial_gps->available()) {
             char c = _serial_gps->read();
+            if (c == '\0')
+                continue;
+            if (c == '$') {
+                responseLen = 0;
+                response[0] = '\0';
+            }
 
             // Add char to buffer if there's space
             if (responseLen < bufferSize - 1) {
