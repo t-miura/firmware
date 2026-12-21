@@ -1,6 +1,7 @@
 #ifdef MESHTASTIC_INCLUDE_INKHUD
 
 #include "./NotificationApplet.h"
+#include "graphics/QzssStoredChatDisplay.h"
 
 #include "./Notification.h"
 #include "MessageStore.h"
@@ -318,7 +319,7 @@ std::string InkHUD::NotificationApplet::getNotificationText(uint16_t widthAvaila
                 text += hexifyNodeNum(message->sender);
 
             text += ": ";
-            text += MessageStore::getText(*message);
+            text += graphics::storedMessageDisplayText(*message);
         }
     }
 

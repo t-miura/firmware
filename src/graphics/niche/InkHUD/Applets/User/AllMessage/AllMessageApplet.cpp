@@ -1,6 +1,7 @@
 #ifdef MESHTASTIC_INCLUDE_INKHUD
 
 #include "./AllMessageApplet.h"
+#include "graphics/QzssStoredChatDisplay.h"
 
 #include "MessageStore.h"
 
@@ -103,7 +104,7 @@ void InkHUD::AllMessageApplet::onRender(bool full)
     // ===================
 
     // Parse any non-ascii chars in the message
-    std::string text = parse(std::string(MessageStore::getText(*message)));
+    std::string text = parse(graphics::storedMessageDisplayText(*message));
 
     // Extra gap below the header
     int16_t textTop = headerDivY + padDivH;

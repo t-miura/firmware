@@ -57,6 +57,8 @@ class ThreadedMessageApplet : public Applet, public SinglePortModule
     void scrollBy(int delta);
 
     size_t scrollOffset = 0; // Newest messages of this channel skipped, to show older ones
+    size_t scrollInside = 0;
+    size_t maxScrollInside = 0;
 };
 
 } // namespace NicheGraphics::InkHUD

@@ -663,6 +663,11 @@ void InkHUD::MenuApplet::execute(MenuItem item)
         if (gps && gps->supportsL1sReception())
             QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());
         break;
+
+    case TOGGLE_QZSS_COMPACT:
+        if (gps && gps->supportsL1sReception())
+            QzssDcr::setCompactDisplayEnabled(!QzssDcr::isCompactDisplayEnabled());
+        break;
 #endif
 
     case TOGGLE_SMART_POSITION:
@@ -1625,6 +1630,8 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
                                          MenuPage::NODE_CONFIG_POSITION));
                 items.push_back(MenuItem(QzssDcr::isForwardingEnabled() ? "QZSS Relay: On" : "QZSS Relay: Off",
                                          MenuAction::TOGGLE_QZSS_RELAY, MenuPage::NODE_CONFIG_POSITION));
+                items.push_back(MenuItem(QzssDcr::isCompactDisplayEnabled() ? "Compact: On" : "Compact: Off",
+                                         MenuAction::TOGGLE_QZSS_COMPACT, MenuPage::NODE_CONFIG_POSITION));
             }
 #endif
         }

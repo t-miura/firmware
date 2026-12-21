@@ -2225,10 +2225,11 @@ void menuHandler::qzssDcrToggleMenu()
         return;
     }
 
-    static MenuOption<bool> options[] = {
+    static MenuOption<int> options[] = {
         {"Back", OptionsAction::Back},
-        {"", OptionsAction::Select, true},
-        {"", OptionsAction::Select, false},
+        {"", OptionsAction::Select, 0},
+        {"", OptionsAction::Select, 1},
+        {"", OptionsAction::Select, 2},
     };
 #ifdef L1S_AT6668
     if (true) { // AT6668 and MAX-M10S both follow the l1s-cmd settings word
@@ -2265,16 +2266,20 @@ void menuHandler::qzssDcrToggleMenu()
         options[1].label = QzssDcr::isEnabled() ? "DCR: On" : "DCR: Off";
         options[2].label = QzssDcr::isForwardingEnabled() ? "FWD: On" : "FWD: Off";
     }
+    options[3].label = QzssDcr::isCompactDisplayEnabled() ? "Compact: On" : "Compact: Off";
     constexpr size_t optionCount = sizeof(options) / sizeof(options[0]);
     static std::array<const char *, optionCount> labels{};
 
-    auto bannerOptions = createStaticBannerOptions("QZSS", options, labels, [](const MenuOption<bool> &option, int) {
+    auto bannerOptions = createStaticBannerOptions("QZSS", options, labels, [](const MenuOption<int> &option, int) {
         if (option.action == OptionsAction::Back || !gps || !gps->supportsL1sReception()) {
             menuQueue = PositionBaseMenu;
+        } else if (option.value == 2) {
+            QzssDcr::setCompactDisplayEnabled(!QzssDcr::isCompactDisplayEnabled());
+            menuQueue = QzssDcrToggleMenu;
         } else {
 #ifdef L1S_AT6668
             if (true) { // AT6668 and MAX-M10S both follow the l1s-cmd settings word
-                if (option.value) {
+                if (option.value == 0) {
                     At6668L1s::setReceptionEnabled(!At6668L1s::receptionOn());
                 } else {
                     const uint8_t cur = At6668L1s::postingChannel();
@@ -2293,7 +2298,7 @@ void menuHandler::qzssDcrToggleMenu()
             } else
 #endif
             {
-                if (option.value)
+                if (option.value == 0)
                     QzssDcr::setReceptionEnabled(!QzssDcr::isEnabled());
                 else
                     QzssDcr::setForwardingEnabled(!QzssDcr::isForwardingEnabled());

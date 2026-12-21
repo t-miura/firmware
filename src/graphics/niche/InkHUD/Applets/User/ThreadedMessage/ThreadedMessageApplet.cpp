@@ -1,6 +1,7 @@
 #ifdef MESHTASTIC_INCLUDE_INKHUD
 
 #include "./ThreadedMessageApplet.h"
+#include "graphics/QzssStoredChatDisplay.h"
 
 #include "gps/RTC.h"
 #include "mesh/NodeDB.h"
@@ -55,11 +56,15 @@ void InkHUD::ThreadedMessageApplet::onRender(bool full)
     int16_t msgB = height() - 1; // Vertical cursor for drawing. Messages are bottom-aligned to this value.
 
     // Iterate the global store newest-first, showing only broadcast messages on our channel
+    const bool qzssChat = graphics::isQzssDisplayChannel(channelIndex);
     const auto &allMessages = messageStore.getLiveMessages();
-    int msgIdx = (int)allMessages.size() - 1;
+    const auto grouped =
+        qzssChat ? graphics::displayedChannelMessages(channelIndex) : std::vector<graphics::StoredChatDisplayMessage>{};
+    int msgIdx = static_cast<int>(qzssChat ? grouped.size() : allMessages.size()) - 1;
 
     // Messages may have been removed since the user scrolled
-    const size_t channelMessages = countChannelMessages();
+    const size_t channelMessages = qzssChat ? grouped.size() : countChannelMessages();
+    maxScrollInside = 0;
     scrollOffset = std::min(scrollOffset, channelMessages ? channelMessages - 1 : 0);
     size_t skipped = 0;
     size_t drawn = 0;
@@ -67,9 +72,7 @@ void InkHUD::ThreadedMessageApplet::onRender(bool full)
 
     while (msgB >= (0 - fontSmall.lineHeight()) && msgIdx >= 0) {
 
-        const StoredMessage &m = allMessages.at(msgIdx);
-
-        // Skip messages that don't belong to this channel or are DMs
+        const StoredMessage &m = qzssChat ? grouped[msgIdx].message : allMessages.at(msgIdx);
         if (m.type != MessageType::BROADCAST || m.channelIndex != channelIndex) {
             msgIdx--;
             continue;
@@ -85,14 +88,16 @@ void InkHUD::ThreadedMessageApplet::onRender(bool full)
 
         // Grab data for message
         bool outgoing = (m.sender == myNodeInfo.my_node_num);
-        std::string bodyText = parse(std::string(MessageStore::getText(m))); // Parse any non-ascii chars
-
-        // Cache bottom Y of message text
-        // - Used when drawing vertical line alongside
-        const int16_t dotsB = msgB;
-
-        // Get dimensions for message text
+        const char *raw = qzssChat ? grouped[msgIdx].text() : MessageStore::getText(m);
+        std::string bodyText = parse(graphics::formatQzssDisplayMessage(raw));
         uint16_t bodyH = getWrappedTextHeight(msgL, msgW, bodyText);
+        if (qzssChat && drawn == 1) {
+            const int contentHeight = bodyH + static_cast<int>(getFont().lineHeight() * 0.2) + fontSmall.lineHeight();
+            maxScrollInside = std::max(0, contentHeight - (msgB - (dividerY + 2)));
+            scrollInside = std::min(scrollInside, maxScrollInside);
+            msgB += scrollInside;
+        }
+        const int16_t dotsB = msgB;
         int16_t bodyT = msgB - bodyH;
 
         // Print message
@@ -179,11 +184,16 @@ void InkHUD::ThreadedMessageApplet::onRender(bool full)
     resetCrop();
     const bool olderBeyond = channelMessages > scrollOffset + drawn;
     const bool cutOff = drawn > 0 && contentTop < dividerY + 2;
-    drawScrollHints((scrollOffset + 1 < channelMessages) && (olderBeyond || cutOff), scrollOffset > 0);
+    const bool insideAbove = qzssChat && scrollInside < maxScrollInside;
+    const bool insideBelow = qzssChat && scrollInside > 0;
+    drawScrollHints(insideAbove || ((scrollOffset + 1 < channelMessages) && (olderBeyond || cutOff)),
+                    insideBelow || scrollOffset > 0);
 }
 
 size_t InkHUD::ThreadedMessageApplet::countChannelMessages()
 {
+    if (graphics::isQzssDisplayChannel(channelIndex))
+        return graphics::displayedChannelMessages(channelIndex).size();
     size_t count = 0;
     for (const StoredMessage &m : messageStore.getLiveMessages()) {
         if (m.type == MessageType::BROADCAST && m.channelIndex == channelIndex)
@@ -194,6 +204,20 @@ size_t InkHUD::ThreadedMessageApplet::countChannelMessages()
 
 void InkHUD::ThreadedMessageApplet::scrollBy(int delta)
 {
+    const bool qzssChat = graphics::isQzssDisplayChannel(channelIndex);
+    if (qzssChat) {
+        const size_t step = fontSmall.lineHeight();
+        if (delta > 0 && scrollInside < maxScrollInside) {
+            scrollInside = std::min(maxScrollInside, scrollInside + step);
+            requestUpdate(Drivers::EInk::UpdateTypes::FAST);
+            return;
+        }
+        if (delta < 0 && scrollInside > 0) {
+            scrollInside -= std::min(scrollInside, step);
+            requestUpdate(Drivers::EInk::UpdateTypes::FAST);
+            return;
+        }
+    }
     const size_t count = countChannelMessages();
     const size_t limit = count ? count - 1 : 0;
     const int next = std::clamp<int>((int)scrollOffset + delta, 0, (int)limit);
@@ -201,6 +225,7 @@ void InkHUD::ThreadedMessageApplet::scrollBy(int delta)
         return;
 
     scrollOffset = (size_t)next;
+    scrollInside = qzssChat && delta < 0 ? SIZE_MAX : 0;
     requestUpdate(Drivers::EInk::UpdateTypes::FAST);
 }
 
@@ -254,6 +279,7 @@ ProcessMessage InkHUD::ThreadedMessageApplet::handleReceived(const meshtastic_Me
 
     // A new message should be seen, not hidden behind older ones the user scrolled back to
     scrollOffset = 0;
+    scrollInside = 0;
 
     // If this was an incoming message, suggest that our applet becomes foreground, if permitted
     if (getFrom(&mp) != nodeDB->getNodeNum())

@@ -11,6 +11,7 @@
 #include "UptimeClock.h"
 #include "gps/RTC.h"
 #include "graphics/EmoteRenderer.h"
+#include "graphics/QzssCompactDisplay.h"
 #include "graphics/Screen.h"
 #include "graphics/ScreenFonts.h"
 #include "graphics/SharedUIDisplay.h"
@@ -859,6 +860,13 @@ void drawTextMessageFrame(OLEDDisplay *display, OLEDDisplayUiState *state, int16
         }
 
         const char *msgText = MessageStore::getText(m);
+#if defined(HAS_QZSS_DCR)
+        std::string displayText;
+        if (QzssDcr::isCompactDisplayEnabled()) {
+            displayText = graphics::formatQzssDisplayMessage(msgText);
+            msgText = displayText.c_str();
+        }
+#endif
 
         const WrappedLinesCacheEntry &wrapped = getWrappedLines(display, msgText, textWidth);
         // Per-message wrap-line limit: even if wrapping produces many lines, cap them to prevent
