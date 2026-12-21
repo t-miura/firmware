@@ -37,6 +37,11 @@ bool setPostingMqttOk(bool ok);
 bool channelDefaultMigrated();
 bool markChannelDefaultMigrated();
 bool setForwardingEnabled(bool enabled);
+bool isWakeOnMessageEnabled();
+bool setWakeOnMessageEnabled(bool enabled);
+bool isCompactDisplayEnabled();
+bool setCompactDisplayEnabled(bool enabled);
+bool isDisplayChannel(uint8_t index);
 #if defined(TRACKER_T1000_E) || defined(L1S_AT6668)
 void setT1000ePosting(int channel, bool forwarding, bool dedupBypass);
 inline void setCmdPosting(int channel, bool forwarding, bool dedupBypass)
