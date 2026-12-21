@@ -104,15 +104,28 @@ class AmbientLightingThread : public concurrency::OSThread
 #endif
         }
 
+        void setGpsConnected(bool connected)
+        {
+            gpsConnected = connected;
+            restoreLighting();
+        }
+
+        void flashLighting(uint32_t durationMs, uint8_t red, uint8_t green, uint8_t blue)
+        {
+            temporaryLightingActive = true;
+            applyLighting(moduleConfig.ambient_lighting.current, red, green, blue);
+            setIntervalFromNow(durationMs);
+        }
+
       protected:
         int32_t runOnce() override
         {
+            temporaryLightingActive = false;
 #ifdef HAS_RGB_LED
 #if defined(HAS_NCP5623) || defined(HAS_LP5562)
             if ((_type == ScanI2C::NCP5623 || _type == ScanI2C::LP5562) && moduleConfig.ambient_lighting.led_state) {
 #endif
-                setLighting(moduleConfig.ambient_lighting.current, moduleConfig.ambient_lighting.red,
-                            moduleConfig.ambient_lighting.green, moduleConfig.ambient_lighting.blue);
+                restoreLighting();
                 return 30000; // 30 seconds to reset from any animations that may have been running from Ext. Notification
 #if defined(HAS_NCP5623) || defined(HAS_LP5562)
             }
@@ -127,6 +140,17 @@ class AmbientLightingThread : public concurrency::OSThread
 
       private:
         ScanI2C::DeviceType _type = ScanI2C::DeviceType::NONE;
+        bool temporaryLightingActive = false;
+        bool gpsConnected = false;
+
+        void restoreLighting()
+        {
+            if (gpsConnected)
+                setLighting(moduleConfig.ambient_lighting.current, 0, 255, 0);
+            else
+                setLighting(moduleConfig.ambient_lighting.current, moduleConfig.ambient_lighting.red,
+                            moduleConfig.ambient_lighting.green, moduleConfig.ambient_lighting.blue);
+        }
 
         // Turn RGB lighting off, is used in junction to shutdown()
         int setLightingOff(void *unused)
@@ -171,6 +195,15 @@ class AmbientLightingThread : public concurrency::OSThread
 
       protected:
         void setLighting(float current, uint8_t red, uint8_t green, uint8_t blue)
+        {
+            if (temporaryLightingActive)
+                return;
+
+            applyLighting(current, red, green, blue);
+        }
+
+      private:
+        void applyLighting(float current, uint8_t red, uint8_t green, uint8_t blue)
         {
 #ifdef HAS_NCP5623
             rgb.setCurrent(current);

@@ -6,6 +6,10 @@
 #if !MESHTASTIC_EXCLUDE_GPS
 #include "Default.h"
 #include "GPS.h"
+#if defined(M5STACK_UNITC6L) && defined(HAS_RGB_LED)
+#include "AmbientLightingThread.h"
+extern AmbientLightingThread *ambientLightingThread;
+#endif
 #include "GPSLog.h"
 #include "GpioLogic.h"
 #include "NodeDB.h"
@@ -2117,6 +2121,10 @@ void GPS::setConnected()
     if (!hasGPS) {
         hasGPS = true;
         shouldPublish = true;
+#if defined(M5STACK_UNITC6L) && defined(HAS_RGB_LED)
+        if (ambientLightingThread)
+            ambientLightingThread->setGpsConnected(true);
+#endif
     }
 }
 
