@@ -75,7 +75,7 @@ Allocator<meshtastic_QueueStatus> &queueStatusPool = staticQueueStatusPool;
 
 namespace
 {
-constexpr uint32_t PHONE_TEXT_PACKET_INTERVAL_MS = 1000;
+constexpr uint32_t PHONE_TEXT_PACKET_INTERVAL_MS = 2000;
 std::atomic<bool> phoneTextPacingEnabled{false};
 std::atomic<bool> phoneTextPacketPending{false};
 std::atomic<bool> phoneTextPacketPreviouslySent{false};
