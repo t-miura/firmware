@@ -28,6 +28,10 @@
 #include <pb_encode.h>
 #include <string.h>
 
+#if HAS_WIFI && !defined(ARCH_PORTDUINO)
+#include "mesh/wifi/WiFiAPClient.h"
+#endif
+
 #ifdef ARCH_PORTDUINO
 #include "platform/portduino/PortduinoGlue.h"
 #include "platform/portduino/SimRadio.h"
@@ -716,6 +720,9 @@ void initRegion()
     LOG_INFO("Wanted region %d, using %s", config.lora.region, r->name);
 #endif
     myRegion = r;
+#if HAS_WIFI && !defined(ARCH_PORTDUINO)
+    updateWifiRegulatory();
+#endif
 }
 
 const RegionInfo *getRegion(meshtastic_Config_LoRaConfig_RegionCode code)
