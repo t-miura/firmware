@@ -34,6 +34,9 @@
 #define USE_POWERSAVE
 #define SLEEP_TIME 120
 
+// Experimental: Lower the Wi-Fi TX power to 13 dBm for power saving
+#define WIFI_MAX_TX_POWER_DBM 13
+
 #define TB_PRESS 0
 #define BUTTON_ACTIVE_LOW true
 #define BUTTON_ACTIVE_PULLUP true

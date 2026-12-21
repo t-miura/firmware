@@ -32,6 +32,9 @@
 #define USE_POWERSAVE
 #define SLEEP_TIME 120
 
+// Experimental: Lower the Wi-Fi TX power to 13 dBm for power saving
+#define WIFI_MAX_TX_POWER_DBM 13
+
 // GNNS
 #define HAS_GPS 1
 #define GPS_BAUDRATE 38400
