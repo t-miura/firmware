@@ -18,6 +18,7 @@
 #include "concurrency/LockGuard.h"
 #include "concurrency/OSThread.h"
 #include "gps/RTC.h"
+#include "graphics/MuiScreen.h"
 #include "graphics/Screen.h"
 #include "mesh/Channels.h"
 #include "mesh/MeshService.h"
@@ -900,8 +901,10 @@ void deferForwarding(uint32_t now)
 
 void wakeScreenForAlert(uint8_t channel)
 {
-    if (shouldWakeOnReceivedMessage() &&
-        (channel >= channelFile.channels_count || !channels.getByIndex(channel).settings.module_settings.is_muted))
+    if (channel < channelFile.channels_count && channels.getByIndex(channel).settings.module_settings.is_muted)
+        return;
+    graphics::showMuiScreenForReceivedMessage();
+    if (shouldWakeOnReceivedMessage())
         powerFSM.trigger(EVENT_RECEIVED_MSG);
 }
 

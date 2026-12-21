@@ -7,10 +7,9 @@
 #include "comms/PacketClient.h"
 #include "comms/PacketServer.h"
 #include "graphics/DeviceScreen.h"
-#include "graphics/driver/DisplayDriverConfig.h"
-#if defined(T_LORA_PAGER)
+#include "graphics/MuiScreen.h"
 #include "graphics/driver/DisplayDriver.h"
-#endif
+#include "graphics/driver/DisplayDriverConfig.h"
 #if HAS_MUI_MIRROR
 #include "NodeDB.h"
 #include "graphics/DisplayMirror.h"
@@ -25,7 +24,9 @@
 #include "generated/ui_320x240/screens.h"
 #include "generated/ui_320x240/styles.h"
 #include "gps/QzssDcr.h"
+#include "mesh/NodeDB.h"
 #include "mesh/Throttle.h"
+#include <atomic>
 #include <vector>
 #if defined(T_DECK) || defined(T_LORA_PAGER)
 #include "gps/GPS.h"
@@ -735,7 +736,13 @@ void closeQzssOnCancel(lv_event_t *)
     closeQzssDialog();
 }
 
-void addQzssSwitch(lv_obj_t *panel, const char *text, int y, bool reception)
+bool setQzssReceptionEnabled(bool enabled)
+{
+    QzssDcr::setReceptionEnabled(enabled);
+    return QzssDcr::isEnabled() == enabled;
+}
+
+template <bool (*GetEnabled)(), bool (*SetEnabled)(bool)> void addQzssSwitch(lv_obj_t *panel, const char *text, int y)
 {
 #if defined(T_LORA_PAGER)
     (void)y;
@@ -765,7 +772,7 @@ void addQzssSwitch(lv_obj_t *panel, const char *text, int y, bool reception)
     lv_obj_set_style_border_color(toggle, lv_color_hex(0x606060), LV_PART_MAIN);
     lv_obj_set_style_bg_color(toggle, lv_color_white(), LV_PART_KNOB);
     lv_obj_set_style_bg_color(toggle, lv_color_hex(0x67ea94), LV_PART_INDICATOR | LV_STATE_CHECKED);
-    lv_obj_set_state(toggle, LV_STATE_CHECKED, reception ? QzssDcr::isEnabled() : QzssDcr::isForwardingEnabled());
+    lv_obj_set_state(toggle, LV_STATE_CHECKED, GetEnabled());
     lv_obj_remove_flag(toggle, LV_OBJ_FLAG_SCROLLABLE);
     lv_group_add_obj(qzssGroup, toggle);
     lv_obj_add_event_cb(toggle, closeQzssOnEscape, LV_EVENT_KEY, nullptr);
@@ -775,16 +782,11 @@ void addQzssSwitch(lv_obj_t *panel, const char *text, int y, bool reception)
         [](lv_event_t *event) {
             auto *target = lv_event_get_target_obj(event);
             const bool enabled = lv_obj_has_state(target, LV_STATE_CHECKED);
-            if (lv_event_get_user_data(event)) {
-                QzssDcr::setReceptionEnabled(enabled);
-                lv_obj_set_state(target, LV_STATE_CHECKED, QzssDcr::isEnabled());
-            } else {
-                QzssDcr::setForwardingEnabled(enabled);
-                lv_obj_set_state(target, LV_STATE_CHECKED, QzssDcr::isForwardingEnabled());
-            }
+            SetEnabled(enabled);
+            lv_obj_set_state(target, LV_STATE_CHECKED, GetEnabled());
             updateQzssSettingsLabel();
         },
-        LV_EVENT_VALUE_CHANGED, reception ? toggle : nullptr);
+        LV_EVENT_VALUE_CHANGED, nullptr);
 }
 
 void openQzssSettings(lv_event_t *event)
@@ -820,16 +822,18 @@ void openQzssSettings(lv_event_t *event)
     lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
 #elif defined(T_DECK)
     lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN);
-    lv_obj_set_size(panel, lv_obj_get_style_width(reference, LV_PART_MAIN), 156);
+    lv_obj_set_size(panel, lv_obj_get_style_width(reference, LV_PART_MAIN), 186);
 #else
     lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN);
-    lv_obj_set_size(panel, 228, 190);
+    lv_obj_set_size(panel, 228, 210);
 #endif
     lv_obj_set_scrollable(panel, false);
     lv_obj_center(panel);
     lv_label_set_text(lv_label_create(panel), "QZSS");
-    addQzssSwitch(panel, "L1S Reception", 25, true);
-    addQzssSwitch(panel, "LoRa Forwarding", 60, false);
+    addQzssSwitch<QzssDcr::isEnabled, setQzssReceptionEnabled>(panel, "L1S Reception", 25);
+    addQzssSwitch<QzssDcr::isForwardingEnabled, QzssDcr::setForwardingEnabled>(panel, "LoRa Forwarding", 55);
+    addQzssSwitch<QzssDcr::isWakeOnMessageEnabled, QzssDcr::setWakeOnMessageEnabled>(panel, "Wake on Message", 85);
+    addQzssSwitch<QzssDcr::isCompactDisplayEnabled, QzssDcr::setCompactDisplayEnabled>(panel, "Compact Display", 115);
 
     auto *buttonParent = panel;
 #if defined(T_DECK)
@@ -1055,12 +1059,81 @@ bool muiInjectInputEvent(uint32_t eventCode, uint32_t kbChar, uint32_t touchX, u
 } // namespace graphics
 #endif
 
+#if defined(HAS_QZSS_DCR)
+namespace graphics
+{
+namespace
+{
+constexpr uint32_t MUI_MESSAGE_SCREEN_TIMEOUT_MS = 5 * 1000;
+std::atomic<bool> muiMessageWakeRequested{false};
+bool muiMessageWakeActive = false;
+uint32_t muiMessageWakeStartedAt = 0;
+uint16_t muiMessagePreviousScreenTimeout = 0;
+
+void serviceMuiMessageScreenWake()
+{
+    if (!deviceScreen)
+        return;
+
+    auto *driver = deviceScreen->getDisplayDriver();
+    if (!driver)
+        return;
+
+    if (config.display.displaymode != meshtastic_Config_DisplayConfig_DisplayMode_COLOR) {
+        muiMessageWakeRequested.store(false, std::memory_order_release);
+        if (muiMessageWakeActive && driver->getScreenTimeout() == MUI_MESSAGE_SCREEN_TIMEOUT_MS / 1000)
+            driver->setScreenTimeout(muiMessagePreviousScreenTimeout);
+        muiMessageWakeActive = false;
+        return;
+    }
+
+    auto *display = driver->getDisplay();
+    if (muiMessageWakeRequested.exchange(false, std::memory_order_acq_rel)) {
+        const bool wasPowersaving = driver->isPowersaving();
+        // Preserve the normal idle timeout when a message arrives while the display is already on.
+        if (wasPowersaving) {
+            if (!muiMessageWakeActive || driver->getScreenTimeout() != MUI_MESSAGE_SCREEN_TIMEOUT_MS / 1000)
+                muiMessagePreviousScreenTimeout = driver->getScreenTimeout();
+            muiMessageWakeStartedAt = Time::getMillis();
+            muiMessageWakeActive = true;
+            driver->setScreenTimeout(MUI_MESSAGE_SCREEN_TIMEOUT_MS / 1000);
+        } else {
+            if (muiMessageWakeActive && driver->getScreenTimeout() == MUI_MESSAGE_SCREEN_TIMEOUT_MS / 1000)
+                driver->setScreenTimeout(muiMessagePreviousScreenTimeout);
+            muiMessageWakeActive = false;
+        }
+        if (display)
+            lv_display_trigger_activity(display);
+        if (wasPowersaving)
+            deviceScreen->forceWakeup();
+    }
+
+    const bool userActive = display && lv_display_get_inactive_time(display) < MUI_MESSAGE_SCREEN_TIMEOUT_MS;
+    // Restoring the longer timeout while asleep makes the driver wake itself again.
+    if (muiMessageWakeActive && Throttle::hasElapsed(muiMessageWakeStartedAt, MUI_MESSAGE_SCREEN_TIMEOUT_MS) && userActive &&
+        !driver->isPowersaving()) {
+        if (driver->getScreenTimeout() == MUI_MESSAGE_SCREEN_TIMEOUT_MS / 1000)
+            driver->setScreenTimeout(muiMessagePreviousScreenTimeout);
+        muiMessageWakeActive = false;
+    }
+}
+} // namespace
+
+void showMuiScreenForReceivedMessage()
+{
+    if (QzssDcr::isWakeOnMessageEnabled() && config.display.displaymode == meshtastic_Config_DisplayConfig_DisplayMode_COLOR)
+        muiMessageWakeRequested.store(true, std::memory_order_release);
+}
+} // namespace graphics
+#endif
+
 void tft_task_handler(void *param = nullptr)
 {
     while (true) {
         // No lock held here on purpose - device-ui guards its own SPI access.
         deviceScreen->task_handler();
 #if defined(HAS_QZSS_DCR)
+        graphics::serviceMuiMessageScreenWake();
         addQzssSettings();
 #if defined(T_DECK) || defined(T_LORA_PAGER)
         updateRescanStatus();
