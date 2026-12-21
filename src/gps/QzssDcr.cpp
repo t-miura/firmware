@@ -3525,7 +3525,7 @@ void publishIncoming(const IncomingReport &incoming)
     if (firstDisplay && displayed) {
         wakeScreenForAlert(incoming.channel);
         if (externalNotificationModule)
-            externalNotificationModule->startNotification();
+            externalNotificationModule->startNotification(false);
     }
     saveRecentCache(flushNow);
 }
@@ -3811,7 +3811,7 @@ void publishFrame(const uint8_t *payload)
     if (firstDisplay && displayed) {
         wakeScreenForAlert(displayChannel);
         if (externalNotificationModule)
-            externalNotificationModule->startNotification();
+            externalNotificationModule->startNotification(false);
     }
 
     const bool needsForwarding = shouldForward(report);
@@ -3954,7 +3954,7 @@ void handleMeshText(const meshtastic_MeshPacket &packet)
             if (report.displayedParts == 0) {
                 wakeScreenForAlert(packet.channel);
                 if (externalNotificationModule)
-                    externalNotificationModule->startNotification();
+                    externalNotificationModule->startNotification(false);
             }
             report.displayedParts |= 1;
             report.displayComplete = true;
