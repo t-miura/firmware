@@ -66,6 +66,9 @@ L76K GPS Module Information : https://www.seeedstudio.com/L76K-GNSS-Module-for-S
 // I2C R2C Example:PCF8563 on Seeed Expansion Board
 #define PCF8563_RTC 0x51
 
+// Cap Wi-Fi TX power to match XIAO ESP32-S3 TELEC certification (3 mW/MHz) and prevent power-rail drops during OTA.
+#define WIFI_MAX_TX_POWER_DBM 13
+
 // XIAO S3 LORA module
 #define USE_SX1262
 
