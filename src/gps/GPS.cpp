@@ -162,7 +162,7 @@ namespace
 {
 // Versioned on-disk record for persisted GPS probe results.
 constexpr uint32_t GPS_PROBE_CACHE_MAGIC = 0x47504348UL; // "GPCH"
-constexpr uint16_t GPS_PROBE_CACHE_VERSION = 1;
+constexpr uint16_t GPS_PROBE_CACHE_VERSION = 2;
 constexpr const char *GPS_PROBE_CACHE_FILE = "/prefs/gps_probe_cache.dat";
 constexpr char AT6668_HW_IDENTITY[] = "$GPTXT,01,01,02,HW=AT6668";
 constexpr int MIN_PLAUSIBLE_GPS_YEAR = 2020;
