@@ -27,6 +27,8 @@ struct SatelliteReceptionStatus {
 void ensureChannel();
 void begin();
 bool isEnabled();
+// Screen toggle or l1s-cmd reception (command devices with AT6668 / MAX-M10S).
+bool isReceptionEnabled();
 bool isForwardingEnabled();
 uint8_t postingHopLimit();
 bool postingMqttOk();

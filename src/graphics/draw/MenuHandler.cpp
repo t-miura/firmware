@@ -2231,7 +2231,7 @@ void menuHandler::qzssDcrToggleMenu()
         {"", OptionsAction::Select, false},
     };
 #ifdef L1S_AT6668
-    if (gps->isAt6668Detected()) {
+    if (true) { // AT6668 and MAX-M10S both follow the l1s-cmd settings word
         static char channelLabel[32];
         const uint8_t ch = At6668L1s::postingChannel();
         const bool validSecondary =
@@ -2273,7 +2273,7 @@ void menuHandler::qzssDcrToggleMenu()
             menuQueue = PositionBaseMenu;
         } else {
 #ifdef L1S_AT6668
-            if (gps->isAt6668Detected()) {
+            if (true) { // AT6668 and MAX-M10S both follow the l1s-cmd settings word
                 if (option.value) {
                     At6668L1s::setReceptionEnabled(!At6668L1s::receptionOn());
                 } else {

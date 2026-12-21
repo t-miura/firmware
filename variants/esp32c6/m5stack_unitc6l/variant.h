@@ -4,6 +4,8 @@ void c6l_init();
 #define GPS_RX_PIN 4
 #define GPS_TX_PIN 5
 #define GPS_BAUDRATE 115200
+// Grove UART accepts interchangeable AT6668 (115200) and MAX-M10S (9600/38400); allow baud sweep.
+#define GPS_BAUDRATE_FIXED 0
 
 #define I2C_SDA 10
 #define I2C_SCL 8

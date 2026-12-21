@@ -215,7 +215,7 @@ void L1sCommandModule::replyHelp(const meshtastic_MeshPacket &mp, bool local)
     if (langEnglish) {
         reply(mp, local,
 #ifdef L1S_AT6668
-              "[QZSS] L1S help (AT6668): post on the l1s-cmd channel\n"
+              "[QZSS] L1S help (AT6668/MAX-M10S): post on the l1s-cmd channel\n"
               "!l1s ? - status / !help - this help\n"
               "!l1s on|off - reception on/off (continuous)\n"
               "!l1s ch <0-7> - posting channel (0=none, local display on l1s-cmd only)\n"
@@ -250,7 +250,7 @@ void L1sCommandModule::replyHelp(const meshtastic_MeshPacket &mp, bool local)
     }
     reply(mp, local,
 #ifdef L1S_AT6668
-          "[QZSS] L1S ヘルプ (AT6668): l1s-cmd チャネルに投稿してください\n"
+          "[QZSS] L1S ヘルプ (AT6668/MAX-M10S): l1s-cmd チャネルに投稿してください\n"
           "!l1s ? - 現在の設定 / !help - このヘルプ\n"
           "!l1s on|off - 受信の有効/無効（常時受信）\n"
           "!l1s ch <0-7> - 投稿先チャネル（0=投稿なし、手元表示はl1s-cmdのみ）\n"
@@ -538,8 +538,10 @@ ProcessMessage L1sCommandModule::handleReceived(const meshtastic_MeshPacket &mp)
         config.position.gps_attempt_time = w;
 #ifdef L1S_AT6668
         At6668L1s::applySettings();
-        if (gps && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED)
+        if (gps && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
             gps->wakeThread();
+            gps->requestQzssConfigUpdate();
+        }
 #else
         l1sTick();
 #endif

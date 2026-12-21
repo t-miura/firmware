@@ -150,6 +150,8 @@ class GPS : private concurrency::OSThread
 
 #if defined(HAS_QZSS_DCR)
     void setQzssDcrEnabled(bool enabled);
+    // Re-apply the M10 QZSS receiver config after an l1s-cmd on/off change.
+    void requestQzssConfigUpdate();
     bool supportsL1sReception() const { return l1sReceptionSupported.load(); }
     bool isAt6668Detected() const { return at6668Detected.load(); }
 #endif
