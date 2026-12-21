@@ -21,6 +21,8 @@ bool initWifi();
 
 void deinitWifi();
 
+void updateWifiRegulatory();
+
 bool isWifiAvailable();
 
 uint8_t getWifiDisconnectReason();

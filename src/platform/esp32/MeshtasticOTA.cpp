@@ -3,6 +3,7 @@
 #include "configuration.h"
 
 #include "MeshtasticOTA.h"
+#include "mesh/regulatory/WifiRegulatory.h"
 #ifdef ESP_PLATFORM
 #include <Preferences.h>
 #include <esp_ota_ops.h>
@@ -50,7 +51,8 @@ void recoverConfig(meshtastic_Config_NetworkConfig *network)
     strncpy(network->wifi_psk, psk.c_str(), sizeof(network->wifi_psk));
 }
 
-void saveConfig(meshtastic_Config_NetworkConfig *network, meshtastic_OTAMode method, uint8_t *ota_hash)
+void saveConfig(meshtastic_Config_NetworkConfig *network, meshtastic_OTAMode method, uint8_t *ota_hash,
+                meshtastic_Config_LoRaConfig_RegionCode region)
 {
     LOG_INFO("Saving WiFi settings for upcoming OTA update");
 
@@ -60,6 +62,15 @@ void saveConfig(meshtastic_Config_NetworkConfig *network, meshtastic_OTAMode met
     prefs.putBytes("ota_hash", ota_hash, 32);
     prefs.putString("ssid", network->wifi_ssid);
     prefs.putString("psk", network->wifi_psk);
+#if HAS_WIFI
+    const auto regInfo = WifiRegulatory::getInfo(region);
+    const int8_t txPowerQdbm = WifiRegulatory::getEffectiveMaxTxPowerQuarterDbm(region);
+    prefs.putString("wifi_cc", regInfo.countryCode);
+    prefs.putChar("wifi_tx_pwr", txPowerQdbm);
+    LOG_INFO("Saved OTA WiFi regulatory: cc=%s, max_tx=%.2f dBm", regInfo.countryCode, txPowerQdbm * 0.25f);
+#else
+    (void)region;
+#endif
     prefs.putBool("updated", false);
     prefs.end();
 }

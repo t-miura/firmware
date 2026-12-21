@@ -8,6 +8,7 @@
 
 #include "main.h"
 #include "mesh/api/WiFiServerAPI.h"
+#include "mesh/regulatory/WifiRegulatory.h"
 #include "target_specific.h"
 #include <WiFi.h>
 
@@ -256,6 +257,78 @@ static void onNetworkConnected()
 #endif
 }
 
+#ifdef ARCH_ESP32
+static void logWifiRegulatoryState(int8_t reqPowerQdbm, const char *context)
+{
+    wifi_country_t actualCountry = {};
+    int8_t actualPowerQdbm = 0;
+    const bool gotCountry = (esp_wifi_get_country(&actualCountry) == ESP_OK);
+    const bool gotPower = (esp_wifi_get_max_tx_power(&actualPowerQdbm) == ESP_OK);
+    const char c0 = (gotCountry && actualCountry.cc[0]) ? actualCountry.cc[0] : '?';
+    const char c1 = (gotCountry && actualCountry.cc[1]) ? actualCountry.cc[1] : '?';
+    const uint8_t schan = gotCountry ? actualCountry.schan : 0;
+    const uint8_t echan = (gotCountry && actualCountry.nchan > 0) ? static_cast<uint8_t>(schan + actualCountry.nchan - 1) : 0;
+    const char *policy = (gotCountry && actualCountry.policy == WIFI_COUNTRY_POLICY_AUTO) ? "auto" : "manual";
+    LOG_INFO("WiFi regulatory (%s): cc=%c%c (ch %u-%u, 802.11d=%s), max_tx=%.2f dBm (req %.2f dBm)", context, c0, c1, schan,
+             echan, policy, gotPower ? actualPowerQdbm * 0.25f : -1.0f, reqPowerQdbm * 0.25f);
+}
+
+static void applyWifiTxPowerCap(const char *context)
+{
+    const auto region = myRegion ? myRegion->code : config.lora.region;
+    const int8_t reqPowerQdbm = WifiRegulatory::getEffectiveMaxTxPowerQuarterDbm(region);
+    esp_err_t pwrErr = esp_wifi_set_max_tx_power(reqPowerQdbm);
+    if (pwrErr != ESP_OK) {
+        LOG_WARN("WiFi set max TX power (%.2f dBm) failed (0x%x)", reqPowerQdbm * 0.25f, pwrErr);
+    }
+    logWifiRegulatoryState(reqPowerQdbm, context);
+}
+
+static void applyWifiRegulatory(const char *context)
+{
+    const auto region = myRegion ? myRegion->code : config.lora.region;
+    const auto regInfo = WifiRegulatory::getInfo(region);
+    const char *appliedCc = regInfo.countryCode;
+
+    // Enable 802.11d (auto) so STA adopts the connected AP's country IE and falls back to this code when disconnected.
+    esp_err_t ccErr = esp_wifi_set_country_code(appliedCc, true);
+    if (ccErr != ESP_OK) {
+        const char *fallbackCc = WifiRegulatory::getFallbackCountryCode(appliedCc);
+        LOG_WARN("WiFi country '%s' rejected (0x%x), falling back to '%s'", appliedCc, ccErr, fallbackCc);
+        appliedCc = fallbackCc;
+        ccErr = esp_wifi_set_country_code(appliedCc, true);
+        if (ccErr != ESP_OK) {
+            LOG_WARN("WiFi fallback country '%s' failed (0x%x)", appliedCc, ccErr);
+        }
+    }
+
+    applyWifiTxPowerCap(context);
+}
+#elif defined(ARCH_RP2040)
+static void applyWifiRegulatory(const char *context)
+{
+    const auto region = myRegion ? myRegion->code : config.lora.region;
+    const auto regInfo = WifiRegulatory::getInfo(region);
+    const int8_t reqPowerQdbm = WifiRegulatory::getEffectiveMaxTxPowerQuarterDbm(region);
+    // Keep CYW43 on its certified worldwide CLM until runtime CYW43 country/power hooks are hardware-verified.
+    LOG_INFO("WiFi regulatory (%s, RP2040/CYW43): target cc=%s, max_tx=%.2f dBm (using CYW43 worldwide CLM)", context,
+             regInfo.countryCode, reqPowerQdbm * 0.25f);
+}
+#endif
+
+void updateWifiRegulatory()
+{
+#ifdef ARCH_ESP32
+    if (WiFiGenericClass::getMode() != WIFI_MODE_NULL) {
+        applyWifiRegulatory("region-change");
+    }
+#elif defined(ARCH_RP2040)
+    if (config.network.wifi_enabled && config.network.wifi_ssid[0]) {
+        applyWifiRegulatory("region-change");
+    }
+#endif
+}
+
 static int32_t reconnectWiFi()
 {
     const char *wifiName = config.network.wifi_ssid;
@@ -292,6 +365,7 @@ static int32_t reconnectWiFi()
                 WiFi.mode(WIFI_MODE_NULL);
                 WiFi.useStaticBuffers(true);
                 WiFi.mode(WIFI_STA);
+                applyWifiRegulatory("reconnect");
 #endif
                 WiFi.begin(wifiName, wifiPsw);
             }
@@ -392,6 +466,9 @@ bool initWifi()
             snprintf(ourHost, sizeof(ourHost), "Meshtastic-%02x%02x", dmac[4], dmac[5]);
 
             WiFi.mode(WIFI_STA);
+#if defined(ARCH_ESP32) || defined(ARCH_RP2040)
+            applyWifiRegulatory("init");
+#endif
             WiFi.setHostname(ourHost);
 
             if (config.network.address_mode == meshtastic_Config_NetworkConfig_AddressMode_STATIC &&
@@ -490,6 +567,7 @@ static void WiFiEvent(WiFiEvent_t event)
         break;
     case ARDUINO_EVENT_WIFI_STA_CONNECTED:
         LOG_INFO("Connected to access point");
+        applyWifiTxPowerCap("connected");
         if (config.network.ipv6_enabled) {
 #if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
             if (!WiFi.enableIPv6()) {

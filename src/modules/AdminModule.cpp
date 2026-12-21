@@ -444,7 +444,8 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
                 powerFSM.trigger(EVENT_PRESS);
                 screen->startFirmwareUpdateScreen();
             }
-            MeshtasticOTA::saveConfig(&config.network, mode, r->ota_request.ota_hash.bytes);
+            const auto activeRegion = myRegion ? myRegion->code : config.lora.region;
+            MeshtasticOTA::saveConfig(&config.network, mode, r->ota_request.ota_hash.bytes, activeRegion);
             sendWarningAndLog(meshtastic_ClientNotification_NotificationType_OTA_REBOOTING, "Rebooting to %s OTA", mode_name);
         } else {
             sendWarningAndLog(meshtastic_ClientNotification_NotificationType_OTA_PARTITION_SWITCH_FAILED,
