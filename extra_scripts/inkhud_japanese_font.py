@@ -1,6 +1,10 @@
-Import("env")
+#!/usr/bin/env python3
+# trunk-ignore-all(ruff/F821)
+# trunk-ignore-all(flake8/F821): For SConstruct imports
 
 from pathlib import Path
+
+Import("env")
 
 font_source = env.GetProjectOption("custom_meshtastic_japanese_font", None)
 if not font_source:
