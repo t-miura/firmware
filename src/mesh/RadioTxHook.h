@@ -32,6 +32,9 @@ class RadioTxHook
     /// The driver is about to transmit p (NULL when the queue is empty): set up any state it needs.
     virtual PreTxAction beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) { return PRETX_SEND; }
 
+    /// Lightweight pre-stage hook at ISR_TX: defaults to beforeTransmit(); carrier-sense hooks skip LBT here.
+    virtual PreTxAction preStageTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) { return beforeTransmit(iface, p); }
+
     /// Remaining delay (ms) requested by this hook after PRETX_DEFER, or 0 for default CSMA.
     virtual uint32_t getDeferDelayMs(uint32_t now) const { return 0; }
 
@@ -53,6 +56,7 @@ class RadioTxHooks
   public:
     /// The first hook not returning PRETX_SEND decides, and the rest are not consulted.
     static RadioTxHook::PreTxAction beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p);
+    static RadioTxHook::PreTxAction preStageTransmit(RadioInterface *iface, meshtastic_MeshPacket *p);
     static uint32_t getDeferDelayMs(uint32_t now);
     static bool holdsRadio(const meshtastic_MeshPacket *p);
     static void postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p);

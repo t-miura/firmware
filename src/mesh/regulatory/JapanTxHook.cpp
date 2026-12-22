@@ -1,10 +1,11 @@
 #include "JapanTxHook.h"
+#include "GfskCarrierSenseBw.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
-#include "RadioLibInterface.h"
 #include "Throttle.h"
 #include "UptimeClock.h"
 #include <algorithm>
+#include <cstdint>
 
 JapanTxHook *japanTxHook = nullptr;
 
@@ -68,28 +69,85 @@ uint32_t JapanTxHook::computeBackoffMs(uint32_t count)
 
 bool JapanTxHook::performCarrierSense(RadioInterface *iface)
 {
-    if (!iface)
+    if (!iface || inCarrierSense)
         return false;
-    RadioLibInterface::RadioSequence seq((iface == RadioLibInterface::instance) ? RadioLibInterface::instance : nullptr);
-    bool hasValidSample = false;
-    const uint32_t start = Time::getMillis();
-    while (!Throttle::hasElapsed(start, CARRIER_SENSE_TIME_MS)) {
-        int16_t rssi = iface->getCurrentRSSI();
-        if (isValidRssi(rssi)) {
-            hasValidSample = true;
-            rssi -= RSSI_FEM_LNA_OFFSET;
-            if (rssi >= CARRIER_SENSE_THRESHOLD_DBM) {
-                LOG_INFO("JP LBT: carrier sensed during 5ms window (RSSI %d dBm >= %d dBm)", rssi, CARRIER_SENSE_THRESHOLD_DBM);
-                return false;
-            }
+
+    struct ReentryGuard {
+        bool &active;
+        explicit ReentryGuard(bool &flag) : active(flag) { active = true; }
+        ~ReentryGuard() { active = false; }
+    } reentryGuard(inCarrierSense);
+
+    struct CarrierSenseGuard {
+        RadioInterface *iface;
+        bool entered;
+        CarrierSenseGuard(RadioInterface *i, float targetBwKHz) : iface(i), entered(i && i->enterCarrierSense(targetBwKHz)) {}
+        ~CarrierSenseGuard()
+        {
+            if (entered && iface)
+                iface->exitCarrierSense();
         }
-        delayMicroseconds(250);
+    };
+
+    const float targetBwKHz = computeBondedCarrierSenseBwKHz(iface->getBandwidthKHz());
+    int16_t maxRssi = INT16_MIN;
+    uint32_t sampleCount = 0;
+    {
+        CarrierSenseGuard guard(iface, targetBwKHz);
+        if (!guard.entered) {
+            LOG_WARN("JP LBT: failed to enter carrier sense mode");
+            return false;
+        }
+
+        const uint32_t start = Time::getMillis();
+        while (!Throttle::hasElapsed(start, CARRIER_SENSE_TIME_MS)) {
+            const int16_t rssi = iface->getCurrentRSSI();
+            if (isValidRssi(rssi)) {
+                sampleCount++;
+                maxRssi = std::max(maxRssi, rssi);
+                if (rssi >= CARRIER_SENSE_THRESHOLD_DBM) {
+                    LOG_INFO("JP LBT: carrier sensed during 5ms window (RSSI %d dBm >= %d dBm)", rssi,
+                             CARRIER_SENSE_THRESHOLD_DBM);
+                    return false;
+                }
+            }
+            delayMicroseconds(250);
+        }
     }
-    if (!hasValidSample) {
+    if (sampleCount == 0) {
         LOG_WARN("JP LBT: no valid RSSI sample obtained during 5ms window");
         return false;
     }
+    LOG_DEBUG("JP LBT: G/FSK sense clear (bw=%dkHz, max=%ddBm < %ddBm, n=%u)", static_cast<int>(targetBwKHz), maxRssi,
+              CARRIER_SENSE_THRESHOLD_DBM, (unsigned)sampleCount);
     return true;
+}
+
+RadioTxHook::PreTxAction JapanTxHook::preStageTransmit(RadioInterface *iface, meshtastic_MeshPacket *p)
+{
+    (void)iface;
+    if (!isJapanRegion() || !p)
+        return PRETX_SEND;
+
+    const uint32_t now = Time::getMillis();
+    if (pauseArmed) {
+        const uint32_t pauseUntil = lastTxEndTime + getTxPauseDurationMs();
+        if (!Throttle::deadlinePassedAt(now, pauseUntil)) {
+            return PRETX_DEFER;
+        }
+        pauseArmed = false;
+    }
+
+    if (backoffArmed) {
+        if (!Throttle::deadlinePassedAt(now, backoffUntilMs)) {
+            return PRETX_DEFER;
+        }
+        backoffArmed = false;
+        backoffPacket = nullptr;
+    }
+
+    // Skip 5ms G/FSK LBT scan at ISR_TX; full carrier sense runs at TRANSMIT_DELAY_COMPLETED.
+    return PRETX_SEND;
 }
 
 RadioTxHook::PreTxAction JapanTxHook::beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p)
