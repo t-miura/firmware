@@ -18,8 +18,6 @@
 namespace
 {
 constexpr uint32_t QZQSM_STALE_MS = 60000UL;
-// CASIC CFG-MSG: periodic $QZQSM output (message ID 0x4E 0x19), verified on URANUS6 V6.3.8.0.
-constexpr uint8_t CFG_MSG_QZQSM_ON[] = {0xBA, 0xCE, 0x04, 0x00, 0x06, 0x01, 0x4E, 0x19, 0x01, 0x00, 0x52, 0x19, 0x07, 0x01};
 
 bool hasInitOrQzqsm = false;
 uint32_t lastQzqsmMs = 0;
@@ -99,13 +97,14 @@ void handleLine(char *text)
         feedFrame(satId, frame);
 }
 
-void persistSettingsWord(unsigned w)
+void persistSettingsWord(unsigned w, bool updateReceiver)
 {
     config.position.gps_attempt_time = w;
     At6668L1s::applySettings();
     if (gps && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
         gps->wakeThread();
-        gps->requestQzssConfigUpdate();
+        if (updateReceiver)
+            gps->requestQzssConfigUpdate();
     }
     if (nodeDB)
         nodeDB->saveToDisk(SEGMENT_CONFIG);
@@ -134,7 +133,7 @@ bool At6668L1s::setReceptionEnabled(bool enabled)
             lastMinutes = w & 0x7f;
         w &= ~0x7fu;
     }
-    persistSettingsWord(w);
+    persistSettingsWord(w, true);
     return true;
 }
 
@@ -145,7 +144,7 @@ bool At6668L1s::setPostingChannel(uint8_t channel)
     unsigned w = settingsWord();
     w = (w & ~(7u << 9)) | (static_cast<unsigned>(channel) << 9);
     QzssDcr::markChannelDefaultMigrated();
-    persistSettingsWord(w);
+    persistSettingsWord(w, false);
     return true;
 }
 
@@ -153,18 +152,16 @@ void At6668L1s::applySettings()
 {
     unsigned w = settingsWord();
     unsigned ch = (w >> 9) & 7;
-    QzssDcr::setCmdPosting(channelOk(ch) ? static_cast<int>(ch) : -1, receptionOn(), (w & 0x2000) != 0);
+    const bool on = receptionOn();
+    QzssDcr::setCmdPosting(channelOk(ch) ? static_cast<int>(ch) : -1, on, (w & 0x2000) != 0);
+    if (gps && gps->supportsL1sReception() && QzssDcr::isEnabled() != on)
+        QzssDcr::setEnabled(on);
 }
 
-void At6668L1s::sendInit(Stream &serial)
+void At6668L1s::markInitSent()
 {
-    // Re-sent on every boot and silence timeout; none of these drop QZSS L1S tracking.
-    serial.print("$PCAS04,FF*29\r\n");
-    serial.write(CFG_MSG_QZQSM_ON, sizeof(CFG_MSG_QZQSM_ON));
-    serial.print("$PCAS06,0*1B\r\n");
     hasInitOrQzqsm = true;
     lastQzqsmMs = Time::getMillis();
-    LOG_INFO("AT6668 L1S init sent (PCAS04,FF + CFG-MSG $QZQSM + PCAS06,0)");
 }
 
 bool At6668L1s::initStale()

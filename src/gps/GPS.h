@@ -333,7 +333,8 @@ class GPS : private concurrency::OSThread
 #if defined(HAS_QZSS_DCR)
     bool detectAt6668L1s();
 #ifdef L1S_AT6668
-    void logAt6668SignalMask();
+    bool logAt6668SignalMask();
+    bool configureAt6668Qzss(bool enable);
 #endif
     std::atomic<bool> l1sReceptionSupported{false};
     std::atomic<bool> at6668Detected{false};

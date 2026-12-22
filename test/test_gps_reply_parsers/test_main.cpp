@@ -18,6 +18,7 @@ class GpsTestShim : public GPS
   public:
     static void setSerial(HardwareSerial *serial) { _serial_gps = serial; }
     GPS_RESPONSE ack(uint8_t cls, uint8_t id, uint32_t waitMs) { return getACK(cls, id, waitMs); }
+    GPS_RESPONSE ackText(const char *msg, uint32_t waitMs) { return getACK(msg, waitMs); }
     GPS_RESPONSE ackCas(uint8_t cls, uint8_t id, uint32_t waitMs) { return getACKCas(cls, id, waitMs); }
     int ackPayload(uint8_t *buf, uint16_t size, uint8_t cls, uint8_t id, uint32_t waitMs)
     {
@@ -134,6 +135,35 @@ void test_buffer_ack_wrong_class_times_out(void)
     TEST_ASSERT_EQUAL(0, gpsShim->ackPayload(out, sizeof(out), 0x01, 0x03, 1));
 }
 
+void test_text_ack_skips_nul_and_resyncs_on_dollar(void)
+{
+    // Binary CASIC ACK frames (which embed 0x00 bytes) and baud-switch framing glitches precede
+    // $GPTXT replies on AT6668/L76K receivers; getACK(const char*) must not truncate at '\0'.
+    std::vector<uint8_t> stream = casAck(0x06, 0x01, true);
+    const char *reply = "$GPTXT,01,01,02,SW=URANUS6,V6.3.8.0*15\r\n";
+    stream.insert(stream.end(), reply, reply + strlen(reply));
+    serial.feed(stream);
+    TEST_ASSERT_EQUAL(GNSS_RESPONSE_OK, gpsShim->ackText("$GPTXT,01,01,02,SW=", 20));
+
+    std::vector<uint8_t> prefixed = {'x', 0x00, 'y'};
+    const char *mtkReply = "$PMTK705,AXN_5.1.6*00\r\n";
+    prefixed.insert(prefixed.end(), mtkReply, mtkReply + strlen(mtkReply));
+    serial.feed(prefixed);
+    TEST_ASSERT_EQUAL(GNSS_RESPONSE_OK, gpsShim->ackText("$PMTK705", 20));
+}
+
+void test_cas_ack_resyncs_after_nmea_noise(void)
+{
+    // On AT6668 (URANUS6), NMEA sentences and empty $QZQSM heartbeats arrive before the 1-Hz binary CASIC ACK.
+    const char *nmea = "$GNRMC,000000.00,V,,,,,,,221226,,,N*74\r\n$QZQSM,,*44\r\n";
+    std::vector<uint8_t> stream(nmea, nmea + strlen(nmea));
+    auto ack = casAck(0x06, 0x01, true);
+    stream.insert(stream.end(), ack.begin(), ack.end());
+    serial.feed(stream);
+    TEST_ASSERT_EQUAL(GNSS_RESPONSE_OK, gpsShim->ackCas(0x06, 0x01, 20));
+    TEST_ASSERT_EQUAL(0, serial.available());
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -145,6 +175,8 @@ void setup()
     RUN_TEST(test_cas_wrong_class_id_is_not_an_ack);
     RUN_TEST(test_buffer_ack_returns_payload_length);
     RUN_TEST(test_buffer_ack_wrong_class_times_out);
+    RUN_TEST(test_text_ack_skips_nul_and_resyncs_on_dollar);
+    RUN_TEST(test_cas_ack_resyncs_after_nmea_noise);
     exit(UNITY_END());
 }
 

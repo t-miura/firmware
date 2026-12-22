@@ -1839,6 +1839,7 @@ bool resetDedupCache()
 {
     if (!chatBuffers)
         return false;
+    recentCacheLoaded.store(true);
     clearRecentCache();
     return saveRecentCache(true);
 }

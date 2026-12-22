@@ -13,7 +13,7 @@ class At6668L1s
     static bool setReceptionEnabled(bool enabled);
     static bool setPostingChannel(uint8_t channel);
 
-    static void sendInit(Stream &serial);
+    static void markInitSent();
     static bool initStale();
     static void feedByte(uint8_t byte);
     static bool uranus6Detected();

@@ -353,6 +353,9 @@ ProcessMessage L1sCommandModule::handleReceived(const meshtastic_MeshPacket &mp)
     const char *arg = i + 1 < ntok ? tok[i + 1] : nullptr;
     unsigned w = settingsWord();
     bool changed = false;
+#ifdef L1S_AT6668
+    bool receiverConfigChanged = false;
+#endif
 
     loadRemote();
     auto usage = [&]() {
@@ -422,11 +425,17 @@ ProcessMessage L1sCommandModule::handleReceived(const meshtastic_MeshPacket &mp)
         if ((w & 0x7f) == 0)
             w = (w & ~0x7fu) | (lastMinutes & 0x7f);
         changed = true;
+#ifdef L1S_AT6668
+        receiverConfigChanged = true;
+#endif
     } else if (!strcasecmp(cmd, "off")) {
         if (w & 0x7f)
             lastMinutes = w & 0x7f;
         w &= ~0x7fu;
         changed = true;
+#ifdef L1S_AT6668
+        receiverConfigChanged = true;
+#endif
     }
 #ifdef L1S_AT6668
     else if (!strcasecmp(cmd, "min") || !strcasecmp(cmd, "per") || !strcasecmp(cmd, "usb") || !strcasecmp(cmd, "act")) {
@@ -540,7 +549,8 @@ ProcessMessage L1sCommandModule::handleReceived(const meshtastic_MeshPacket &mp)
         At6668L1s::applySettings();
         if (gps && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED) {
             gps->wakeThread();
-            gps->requestQzssConfigUpdate();
+            if (receiverConfigChanged)
+                gps->requestQzssConfigUpdate();
         }
 #else
         l1sTick();
