@@ -27,6 +27,7 @@
 
 static SemaphoreHandle_t pi4ioWireMutex = nullptr;
 static uint8_t pi4ioOutSetShadow = 0b11100000;
+static bool pi4ioInitialized = false;
 
 static SemaphoreHandle_t ensurePi4ioMutex()
 {
@@ -36,7 +37,7 @@ static SemaphoreHandle_t ensurePi4ioMutex()
     return pi4ioWireMutex;
 }
 
-void i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value)
+static bool pi4ioReadByte(uint8_t addr, uint8_t reg, uint8_t *value)
 {
     SemaphoreHandle_t mtx = ensurePi4ioMutex();
     if (mtx) {
@@ -44,19 +45,27 @@ void i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value)
     }
     Wire.beginTransmission(addr);
     Wire.write(reg);
-    Wire.endTransmission();
-    if (Wire.requestFrom(addr, (uint8_t)1) == 1 && Wire.available()) {
+    const uint8_t txErr = Wire.endTransmission();
+    bool ok = false;
+    if (txErr == 0 && Wire.requestFrom(addr, (uint8_t)1) == 1 && Wire.available()) {
         *value = Wire.read();
+        ok = true;
     } else {
         *value = 0;
     }
     if (mtx) {
         xSemaphoreGive(mtx);
     }
+    return ok;
+}
+
+void i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value)
+{
+    (void)pi4ioReadByte(addr, reg, value);
 }
 
 /*******************************************************************/
-void i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value)
+static bool pi4ioWriteByte(uint8_t addr, uint8_t reg, uint8_t value)
 {
     SemaphoreHandle_t mtx = ensurePi4ioMutex();
     if (mtx) {
@@ -65,10 +74,16 @@ void i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value)
     Wire.beginTransmission(addr);
     Wire.write(reg);
     Wire.write(value);
-    Wire.endTransmission();
+    const uint8_t err = Wire.endTransmission();
     if (mtx) {
         xSemaphoreGive(mtx);
     }
+    return err == 0;
+}
+
+void i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value)
+{
+    (void)pi4ioWriteByte(addr, reg, value);
 }
 
 bool c6l_set_lna_en(bool enable)
@@ -82,6 +97,12 @@ bool c6l_set_lna_en(bool enable)
         setbit(nextOut, 5);
     } else {
         clrbit(nextOut, 5);
+    }
+    if (pi4ioInitialized && nextOut == pi4ioOutSetShadow) {
+        if (mtx) {
+            xSemaphoreGive(mtx);
+        }
+        return true;
     }
     Wire.beginTransmission(PI4IO_M_ADDR);
     Wire.write(PI4IO_REG_OUT_SET);
@@ -108,13 +129,14 @@ void c6l_init()
     // P6 RF Switch
     // P5 LNA Enable
 
+    pi4ioInitialized = false;
     printf("pi4io_init\n");
-    uint8_t in_data;
+    uint8_t in_data = 0;
     i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_CHIP_RESET, 0xFF);
     vTaskDelay(10 / portTICK_PERIOD_MS);
     i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_CHIP_RESET, &in_data);
     vTaskDelay(10 / portTICK_PERIOD_MS);
-    i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_IO_DIR, 0b11100000); // P5,P6,P7 as outputs
+    bool ok = pi4ioWriteByte(PI4IO_M_ADDR, PI4IO_REG_IO_DIR, 0b11100000); // P5,P6,P7 as outputs
     vTaskDelay(10 / portTICK_PERIOD_MS);
     i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_OUT_H_IM, 0b00011100); // High-Impedance
     vTaskDelay(10 / portTICK_PERIOD_MS);
@@ -127,14 +149,21 @@ void c6l_init()
     vTaskDelay(10 / portTICK_PERIOD_MS);
     i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_INT_MASK, 0b11111100); // P0 P1 interrupts enabled (0 = enable, 1 = disable)
     vTaskDelay(10 / portTICK_PERIOD_MS);
-    i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, 0b10000000); // default output is 0
+    ok = pi4ioWriteByte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, 0b10000000) && ok; // default output is 0
     vTaskDelay(10 / portTICK_PERIOD_MS);
     i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_IRQ_STA, &in_data); // read IRQ_STA to clear the flag
     vTaskDelay(10 / portTICK_PERIOD_MS);
 
-    i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, &in_data);
-    setbit(in_data, 6); // enable SX_ANT_SW
-    setbit(in_data, 5); // enable SX_LNA_EN
-    i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, in_data);
-    pi4ioOutSetShadow = in_data;
+    ok = pi4ioReadByte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, &in_data) && ok;
+    if (ok) {
+        setbit(in_data, 6); // enable SX_ANT_SW
+        setbit(in_data, 5); // enable SX_LNA_EN
+        ok = pi4ioWriteByte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, in_data);
+    }
+    if (ok) {
+        pi4ioOutSetShadow = in_data;
+        pi4ioInitialized = true;
+    } else {
+        LOG_WARN("C6L PI4IO init I2C failed; shadow uninitialized");
+    }
 }
