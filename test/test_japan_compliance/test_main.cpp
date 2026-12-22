@@ -1,13 +1,42 @@
+// ARIB STD-T108 Japan regulatory compliance tests: bonded unit-channel G/FSK carrier-sense
+// bandwidth selection, discrete per-chip RX BW selectors, carrier-sense LBT decision logic,
+// inter-transmission 50 ms pause, exponential backoff, preStageTransmit ISR_TX LBT skip, and
+// non-JP region isolation (including full SimRadio TX isolation).
+//
+// Why: Japan's 920 MHz ARIB STD-T108 rules require 5 ms RSSI carrier sensing at -80 dBm over the
+// full bonded unit-channel width (200 kHz * n) in G/FSK mode (with external FEM LNA and modem Rx
+// boost disabled, so raw RSSI is compared directly against -80 dBm with zero offset), a 50 ms
+// quiet pause after every TX, and exponential backoff on busy channels, while leaving non-JP
+// regions completely untouched.
+//
+// Regressions guarded:
+//   - RadioLib's midpoint findRxBw() rounding 200 -> 187.2 kHz or 400 -> 373.6 kHz (narrower than
+//     the bonded unit channel), or failing to clamp to chip hardware maximums.
+//   - Re-introducing a fixed LNA RSSI offset (e.g. -16 dB) that would shift the -80 dBm gate.
+//   - Unbalanced enterCarrierSense() / exitCarrierSense() calls on busy/no-sample paths, or
+//     calling exitCarrierSense() when enterCarrierSense() failed.
+//   - Running the 5 ms G/FSK carrier-sense scan inside ISR_TX (preStageTransmit()) instead of
+//     enforcing only pause/backoff there and deferring LBT to TRANSMIT_DELAY_COMPLETED.
+//   - Non-JP regions (US, EU_868, ANZ) entering G/FSK carrier sense or incurring TX pause/defer.
+
 #include "Arduino.h"
 #include "NodeDB.h"
+#include "Router.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
+#include "airtime.h"
 #include "configuration.h"
 #include "mesh/MeshRadio.h"
+#include "mesh/MeshService.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/RadioTxHook.h"
 #include "mesh/Throttle.h"
+#include "mesh/regulatory/GfskCarrierSenseBw.h"
 #include "mesh/regulatory/JapanTxHook.h"
+#if ARCH_PORTDUINO
+#include "platform/portduino/SimRadio.h"
+#endif
+#include "support/MockMeshService.h"
 #include <unity.h>
 #include <vector>
 
@@ -22,9 +51,49 @@ class MockRadioInterface : public RadioInterface
     size_t sequenceIndex = 0;
     uint32_t sampleCount = 0;
 
+    bool enterCarrierSenseReturn = true;
+    bool inCarrierSenseMode = false;
+    uint32_t enterCarrierSenseCount = 0;
+    uint32_t exitCarrierSenseCount = 0;
+    float lastTargetDscBwKHz = 0.0f;
+    uint32_t samplesInCarrierSense = 0;
+    uint32_t samplesOutsideCarrierSense = 0;
+    JapanTxHook *reentrantHook = nullptr;
+    bool reentrantCalled = false;
+    bool reentrantResult = true;
+
+    void setBwForTest(float b) { bw = b; }
+
+    bool enterCarrierSense(float targetDscBwKHz) override
+    {
+        enterCarrierSenseCount++;
+        lastTargetDscBwKHz = targetDscBwKHz;
+        if (!enterCarrierSenseReturn) {
+            inCarrierSenseMode = false;
+            return false;
+        }
+        inCarrierSenseMode = true;
+        return true;
+    }
+
+    void exitCarrierSense() override
+    {
+        exitCarrierSenseCount++;
+        inCarrierSenseMode = false;
+    }
+
     int16_t getCurrentRSSI() override
     {
         sampleCount++;
+        if (reentrantHook && !reentrantCalled) {
+            reentrantCalled = true;
+            reentrantResult = reentrantHook->performCarrierSense(this);
+        }
+        if (inCarrierSenseMode) {
+            samplesInCarrierSense++;
+        } else {
+            samplesOutsideCarrierSense++;
+        }
         if (sampleCount % 4 == 0) {
             Time::advanceTestMillis(1);
         }
@@ -63,6 +132,85 @@ void setRegion(meshtastic_Config_LoRaConfig_RegionCode code)
     initRegion();
 }
 
+#if ARCH_PORTDUINO
+class TestSimRadio : public SimRadio
+{
+  public:
+    uint32_t enterCount = 0;
+    uint32_t exitCount = 0;
+    float lastTargetBwKHz = 0.0f;
+
+    bool enterCarrierSense(float targetDscBwKHz) override
+    {
+        enterCount++;
+        lastTargetBwKHz = targetDscBwKHz;
+        return SimRadio::enterCarrierSense(targetDscBwKHz);
+    }
+
+    void exitCarrierSense() override
+    {
+        exitCount++;
+        SimRadio::exitCarrierSense();
+    }
+
+    int32_t stepOnce() { return runOnce(); }
+};
+
+MockMeshService *simTestService = nullptr;
+Router *simTestRouter = nullptr;
+AirTime *simTestAirTime = nullptr;
+TestSimRadio *simTestRadio = nullptr;
+MeshService *savedServicePtr = nullptr;
+Router *savedRouterPtr = nullptr;
+AirTime *savedAirTimePtr = nullptr;
+bool simFixtureActive = false;
+
+void drainSimQueues()
+{
+    if (!simTestService)
+        return;
+    while (meshtastic_MeshPacket *p = simTestService->getForPhone()) {
+        simTestService->releaseToPool(p);
+    }
+    while (meshtastic_QueueStatus *qs = simTestService->getQueueStatusForPhone()) {
+        simTestService->releaseQueueStatusToPool(qs);
+    }
+}
+
+void teardownSimFixture()
+{
+    if (!simFixtureActive)
+        return;
+    drainSimQueues();
+    delete simTestRadio;
+    simTestRadio = nullptr;
+    router = savedRouterPtr;
+    delete simTestRouter;
+    simTestRouter = nullptr;
+    service = savedServicePtr;
+    delete simTestService;
+    simTestService = nullptr;
+    airTime = savedAirTimePtr;
+    delete simTestAirTime;
+    simTestAirTime = nullptr;
+    simFixtureActive = false;
+}
+
+void setupSimFixture()
+{
+    teardownSimFixture();
+    channels.initDefaults();
+    savedServicePtr = service;
+    savedRouterPtr = router;
+    savedAirTimePtr = airTime;
+    service = simTestService = new MockMeshService();
+    router = simTestRouter = new Router();
+    airTime = simTestAirTime = new AirTime();
+    simTestRadio = new TestSimRadio();
+    simFixtureActive = true;
+}
+#endif
+
 } // namespace
 
 void setUp(void)
@@ -75,6 +223,9 @@ void setUp(void)
 
 void tearDown(void)
 {
+#if ARCH_PORTDUINO
+    teardownSimFixture();
+#endif
     Time::useRealClock();
     setRegion(meshtastic_Config_LoRaConfig_RegionCode_UNSET);
     initJapanTxHook();
@@ -872,6 +1023,321 @@ void test_apply_modem_config_jp_clamps_custom_over_4s(void)
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, radio.getFreq());
 }
 
+// Bonded unit-channel G/FSK bandwidth calculation across all Meshtastic LoRa bandwidths.
+void test_bonded_carrier_sense_bw_all_meshtastic_bws(void)
+{
+    struct Case {
+        float loraBwKHz;
+        float expectedBondedKHz;
+    };
+    const Case cases[] = {
+        {-125.0f, 200.0f},  {0.0f, 200.0f},     {31.25f, 200.0f},   {41.7f, 200.0f},    {62.5f, 200.0f},    {101.56f, 200.0f},
+        {125.0f, 200.0f},   {199.999f, 200.0f}, {200.0f, 200.0f},   {200.001f, 400.0f}, {203.125f, 400.0f}, {250.0f, 400.0f},
+        {400.0f, 400.0f},   {400.001f, 600.0f}, {406.25f, 600.0f},  {500.0f, 600.0f},   {800.0f, 800.0f},   {812.5f, 1000.0f},
+        {1600.0f, 1600.0f}, {1625.0f, 1800.0f}, {5000.0f, 5000.0f},
+    };
+    for (const auto &c : cases) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "loraBw=%.3f kHz", c.loraBwKHz);
+        TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, c.expectedBondedKHz, computeBondedCarrierSenseBwKHz(c.loraBwKHz), msg);
+    }
+}
+
+// Discrete hardware G/FSK RX BW selection for all 5 chip families:
+// - When !clamped, effectiveDscKHz >= target (never narrower than 200 kHz * n).
+// - When exceeded, clamps to chip hardware max and sets clamped == true.
+void test_discrete_gfsk_rx_bw_selectors_all_chips(void)
+{
+    struct Expected {
+        float targetDscKHz;
+        float selectedKHz;
+        float effectiveDscKHz;
+        uint8_t regValue;
+        bool clamped;
+    };
+
+    auto checkSelector = [](const char *chipName, GfskRxBwSelection (*fn)(float), const Expected *cases, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto &c = cases[i];
+            const GfskRxBwSelection got = fn(c.targetDscKHz);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "%s target=%.2f", chipName, c.targetDscKHz);
+            TEST_ASSERT_EQUAL_MESSAGE(c.clamped, got.clamped, msg);
+            if (!got.clamped) {
+                TEST_ASSERT_TRUE_MESSAGE(got.effectiveDscKHz + 1e-3f >= c.targetDscKHz, msg);
+            }
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.05f, c.selectedKHz, got.selectedKHz, msg);
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.05f, c.effectiveDscKHz, got.effectiveDscKHz, msg);
+            TEST_ASSERT_EQUAL_HEX8_MESSAGE(c.regValue, got.regValue, msg);
+        }
+    };
+
+    // SX126x & LR11x0 share identical DSB RX BW encodings (max 467.0 kHz).
+    const Expected sx126xLr11x0Cases[] = {
+        {187.2f, 187.2f, 187.2f, 0x12, false}, {187.3f, 234.3f, 234.3f, 0x0A, false}, {200.0f, 234.3f, 234.3f, 0x0A, false},
+        {373.6f, 373.6f, 373.6f, 0x11, false}, {373.7f, 467.0f, 467.0f, 0x09, false}, {400.0f, 467.0f, 467.0f, 0x09, false},
+        {467.0f, 467.0f, 467.0f, 0x09, false}, {467.1f, 467.0f, 467.0f, 0x09, true},  {600.0f, 467.0f, 467.0f, 0x09, true},
+        {800.0f, 467.0f, 467.0f, 0x09, true},  {1000.0f, 467.0f, 467.0f, 0x09, true}, {1600.0f, 467.0f, 467.0f, 0x09, true},
+        {1800.0f, 467.0f, 467.0f, 0x09, true},
+    };
+    checkSelector("SX126x", selectSx126xGfskRxBw, sx126xLr11x0Cases, sizeof(sx126xLr11x0Cases) / sizeof(sx126xLr11x0Cases[0]));
+    checkSelector("LR11x0", selectLr11x0GfskRxBw, sx126xLr11x0Cases, sizeof(sx126xLr11x0Cases) / sizeof(sx126xLr11x0Cases[0]));
+
+    // LR2021 DSB RX BW encodings (max 3076.0 kHz).
+    const Expected lr2021Cases[] = {
+        {200.0f, 238.1f, 238.1f, 82, false},     {400.0f, 476.2f, 476.2f, 81, false},     {600.0f, 666.7f, 666.7f, 152, false},
+        {800.0f, 1111.0f, 1111.0f, 200, false},  {1000.0f, 1111.0f, 1111.0f, 200, false}, {1600.0f, 2222.0f, 2222.0f, 192, false},
+        {1800.0f, 2222.0f, 2222.0f, 192, false}, {3076.0f, 3076.0f, 3076.0f, 0, false},   {3077.0f, 3076.0f, 3076.0f, 0, true},
+    };
+    checkSelector("LR2021", selectLr2021GfskRxBw, lr2021Cases, sizeof(lr2021Cases) / sizeof(lr2021Cases[0]));
+
+    // SX127x RegRxBw is SSB (effective DSB = 2 * selectedKHz, max 250.0 SSB / 500.0 DSB).
+    const Expected sx127xCases[] = {
+        {200.0f, 100.0f, 200.0f, 0x0A, false}, {400.0f, 200.0f, 400.0f, 0x09, false}, {500.0f, 250.0f, 500.0f, 0x01, false},
+        {600.0f, 250.0f, 500.0f, 0x01, true},  {800.0f, 250.0f, 500.0f, 0x01, true},  {1800.0f, 250.0f, 500.0f, 0x01, true},
+    };
+    checkSelector("SX127x", selectSx127xFskRxBwSsb, sx127xCases, sizeof(sx127xCases) / sizeof(sx127xCases[0]));
+
+    // SX128x coupled bit-rate / DSB RX BW (max 2400.0 kHz).
+    const Expected sx128xCases[] = {
+        {200.0f, 300.0f, 300.0f, 0xEF, false},    {400.0f, 600.0f, 600.0f, 0xCE, false},
+        {600.0f, 600.0f, 600.0f, 0xCE, false},    {800.0f, 1200.0f, 1200.0f, 0xB1, false},
+        {1000.0f, 1200.0f, 1200.0f, 0xB1, false}, {1600.0f, 2400.0f, 2400.0f, 0x70, false},
+        {1800.0f, 2400.0f, 2400.0f, 0x70, false}, {2400.0f, 2400.0f, 2400.0f, 0x70, false},
+        {2401.0f, 2400.0f, 2400.0f, 0x70, true},
+    };
+    checkSelector("SX128x", selectSx128xGfskBrBw, sx128xCases, sizeof(sx128xCases) / sizeof(sx128xCases[0]));
+}
+
+// CarrierSenseGuard must always balance enterCarrierSense(bondedBw)/exitCarrierSense() on clear, busy,
+// and no-sample paths, and must never call exitCarrierSense() when enterCarrierSense() returns false.
+void test_carrier_sense_guard_balance_and_target_bw(void)
+{
+    JapanTxHook hook;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0x9001;
+
+    // 1. Clear channel (125 kHz -> 200 kHz bonded): 1 enter, 1 exit, all samples inside carrier sense
+    {
+        MockRadioInterface radio;
+        radio.setBwForTest(125.0f);
+        radio.rssiToReturn = -85;
+        Time::setTestMillis(1000);
+        TEST_ASSERT_TRUE(hook.performCarrierSense(&radio));
+        TEST_ASSERT_EQUAL_UINT32(1, radio.enterCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(1, radio.exitCarrierSenseCount);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 200.0f, radio.lastTargetDscBwKHz);
+        TEST_ASSERT_FALSE(radio.inCarrierSenseMode);
+        TEST_ASSERT_GREATER_THAN_UINT32(0, radio.samplesInCarrierSense);
+        TEST_ASSERT_EQUAL_UINT32(0, radio.samplesOutsideCarrierSense);
+    }
+
+    // 2. Busy channel (250 kHz -> 400 kHz bonded): 1 enter, 1 exit, returns false
+    {
+        MockRadioInterface radio;
+        radio.setBwForTest(250.0f);
+        radio.rssiToReturn = -75;
+        Time::setTestMillis(2000);
+        TEST_ASSERT_FALSE(hook.performCarrierSense(&radio));
+        TEST_ASSERT_EQUAL_UINT32(1, radio.enterCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(1, radio.exitCarrierSenseCount);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 400.0f, radio.lastTargetDscBwKHz);
+        TEST_ASSERT_FALSE(radio.inCarrierSenseMode);
+        TEST_ASSERT_EQUAL_UINT32(0, radio.samplesOutsideCarrierSense);
+    }
+
+    // 3. No valid RSSI sample (500 kHz -> 600 kHz bonded): 1 enter, 1 exit, returns false
+    {
+        MockRadioInterface radio;
+        radio.setBwForTest(500.0f);
+        radio.rssiToReturn = -706; // RADIOLIB_ERR_INVALID_RSSI / driver error
+        Time::setTestMillis(3000);
+        TEST_ASSERT_FALSE(hook.performCarrierSense(&radio));
+        TEST_ASSERT_EQUAL_UINT32(1, radio.enterCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(1, radio.exitCarrierSenseCount);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 600.0f, radio.lastTargetDscBwKHz);
+        TEST_ASSERT_FALSE(radio.inCarrierSenseMode);
+    }
+
+    // 4. enterCarrierSense() failure: exitCarrierSense() MUST NOT be called, no RSSI samples, PRETX_DEFER
+    {
+        setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+        MockRadioInterface radio;
+        radio.setBwForTest(125.0f);
+        radio.enterCarrierSenseReturn = false;
+        radio.rssiToReturn = -100;
+        Time::setTestMillis(4000);
+        TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.beforeTransmit(&radio, &pkt));
+        TEST_ASSERT_EQUAL_UINT32(1, radio.enterCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(0, radio.exitCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(0, radio.sampleCount);
+        TEST_ASSERT_EQUAL_UINT32(1, hook.getBusyCount());
+        TEST_ASSERT_FALSE(radio.inCarrierSenseMode);
+    }
+}
+
+// Verify zero LNA offset on -80 dBm ARIB STD-T108 threshold (no hidden -16 dB offset).
+void test_zero_lna_offset_threshold_no_hidden_offset(void)
+{
+    setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    JapanTxHook hook;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0x9002;
+
+    // -81 dBm must clear; -80, -79, -65, -64 dBm must all defer (no -16 dB shift to -96..-80)
+    const int16_t busyLevels[] = {-80, -79, -65, -64};
+    for (int16_t lvl : busyLevels) {
+        hook.reset();
+        MockRadioInterface radio;
+        radio.rssiToReturn = lvl;
+        Time::setTestMillis(5000);
+        TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.beforeTransmit(&radio, &pkt));
+        TEST_ASSERT_EQUAL_UINT32(1, hook.getBusyCount());
+    }
+
+    hook.reset();
+    MockRadioInterface radio;
+    radio.rssiToReturn = -81;
+    Time::setTestMillis(6000);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, hook.beforeTransmit(&radio, &pkt));
+    TEST_ASSERT_EQUAL_UINT32(0, hook.getBusyCount());
+}
+
+// preStageTransmit() (ISR_TX) must enforce pauseArmed and backoffArmed while skipping the 5 ms G/FSK LBT scan.
+void test_pre_stage_transmit_enforces_pause_and_backoff_without_lbt_scan(void)
+{
+    setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    JapanTxHook hook;
+    MockRadioInterface radio;
+
+    meshtastic_MeshPacket pkt1 = meshtastic_MeshPacket_init_zero;
+    pkt1.id = 0x9003;
+    meshtastic_MeshPacket pkt2 = meshtastic_MeshPacket_init_zero;
+    pkt2.id = 0x9004;
+
+    // 1. pauseArmed enforced at ISR_TX; once elapsed, returns PRETX_SEND without scanning RSSI
+    Time::setTestMillis(1000);
+    hook.postTransmit(&radio, &pkt1);
+
+    radio.rssiToReturn = -50; // Busy channel if scanned
+    Time::setTestMillis(1020);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, RadioTxHooks::preStageTransmit(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_UINT32(0, radio.enterCarrierSenseCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio.sampleCount);
+    TEST_ASSERT_EQUAL_UINT32(0, hook.getBusyCount());
+
+    Time::setTestMillis(1050);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, RadioTxHooks::preStageTransmit(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_UINT32(0, radio.enterCarrierSenseCount);
+    TEST_ASSERT_EQUAL_UINT32(0, radio.sampleCount);
+    TEST_ASSERT_EQUAL_UINT32(0, hook.getBusyCount());
+
+    // 2. backoffArmed enforced at ISR_TX; once elapsed, returns PRETX_SEND without touching busyCount or scanning
+    Time::setTestMillis(5000);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.beforeTransmit(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_UINT32(1, hook.getBusyCount());
+    const uint32_t enterBeforePreStage = radio.enterCarrierSenseCount;
+    const uint32_t samplesBeforePreStage = radio.sampleCount;
+    const uint32_t backoffDelay = hook.getDeferDelayMs(Time::getMillis());
+    TEST_ASSERT_TRUE(backoffDelay >= 250 && backoffDelay <= 500);
+
+    Time::advanceTestMillis(10);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, RadioTxHooks::preStageTransmit(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_UINT32(enterBeforePreStage, radio.enterCarrierSenseCount);
+    TEST_ASSERT_EQUAL_UINT32(samplesBeforePreStage, radio.sampleCount);
+    TEST_ASSERT_EQUAL_UINT32(1, hook.getBusyCount());
+
+    Time::advanceTestMillis(backoffDelay);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, RadioTxHooks::preStageTransmit(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_UINT32(enterBeforePreStage, radio.enterCarrierSenseCount);
+    TEST_ASSERT_EQUAL_UINT32(samplesBeforePreStage, radio.sampleCount);
+    TEST_ASSERT_EQUAL_UINT32(1, hook.getBusyCount());
+}
+
+// Re-entering JapanTxHook::performCarrierSense() while inCarrierSense is active must return false
+// without recursively calling enterCarrierSense(), and RAII cleanup must clear the guard on return.
+void test_japan_tx_hook_in_carrier_sense_reentrancy_guard(void)
+{
+    setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    JapanTxHook hook;
+    MockRadioInterface radio;
+    radio.rssiToReturn = -100;
+    radio.reentrantHook = &hook;
+
+    Time::setTestMillis(1000);
+    TEST_ASSERT_TRUE(hook.performCarrierSense(&radio));
+    TEST_ASSERT_TRUE(radio.reentrantCalled);
+    TEST_ASSERT_FALSE(radio.reentrantResult);
+    TEST_ASSERT_EQUAL_UINT32(1, radio.enterCarrierSenseCount);
+    TEST_ASSERT_EQUAL_UINT32(1, radio.exitCarrierSenseCount);
+
+    // Re-entrancy guard must have reset on exit so a subsequent non-recursive scan succeeds.
+    radio.reentrantHook = nullptr;
+    TEST_ASSERT_TRUE(hook.performCarrierSense(&radio));
+    TEST_ASSERT_EQUAL_UINT32(2, radio.enterCarrierSenseCount);
+    TEST_ASSERT_EQUAL_UINT32(2, radio.exitCarrierSenseCount);
+}
+
+#if ARCH_PORTDUINO
+// SimRadio non-JP region isolation: US, EU_868, ANZ must never enter G/FSK carrier sense or incur pause/defer.
+void test_simradio_non_jp_isolation(void)
+{
+    const meshtastic_Config_LoRaConfig_RegionCode nonJpRegions[] = {
+        meshtastic_Config_LoRaConfig_RegionCode_US,
+        meshtastic_Config_LoRaConfig_RegionCode_EU_868,
+        meshtastic_Config_LoRaConfig_RegionCode_ANZ,
+    };
+
+    for (auto region : nonJpRegions) {
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = region;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+        config.lora.tx_enabled = true;
+        initRegion();
+        initJapanTxHook();
+        TEST_ASSERT_NULL(japanTxHook);
+
+        // Even with a JapanTxHook registered on RadioTxHooks, non-JP must completely bypass LBT and pause.
+        JapanTxHook registeredHook;
+        setupSimFixture();
+        simTestRadio->reconfigure();
+
+        auto sendAndDrive = [](uint32_t id, uint32_t txMillis) {
+            meshtastic_MeshPacket *p = packetPool.allocZeroed();
+            TEST_ASSERT_NOT_NULL(p);
+            p->from = 0x11111111;
+            p->to = NODENUM_BROADCAST;
+            p->id = id;
+            p->channel = 0x42;
+            p->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+            p->encrypted.size = 16;
+            for (pb_size_t i = 0; i < p->encrypted.size; ++i)
+                p->encrypted.bytes[i] = static_cast<uint8_t>(0xA0 + i);
+
+            Time::setTestMillis(txMillis);
+            TEST_ASSERT_EQUAL(ERRNO_OK, simTestRadio->send(p));
+            simTestRadio->stepOnce(); // TRANSMIT_DELAY_COMPLETED -> beforeTransmit -> startSend
+            simTestRadio->stepOnce(); // ISR_TX -> postTransmit -> completeSending
+            drainSimQueues();
+        };
+
+        sendAndDrive(0xA001, 1000);
+        // Send immediately 1 ms later (< 50 ms JP pause) to verify zero inter-TX pause in non-JP
+        sendAndDrive(0xA002, 1001);
+
+        TEST_ASSERT_EQUAL_UINT32(2, simTestRadio->txGood);
+        TEST_ASSERT_EQUAL_UINT32(0, simTestRadio->enterCount);
+        TEST_ASSERT_EQUAL_UINT32(0, simTestRadio->exitCount);
+        TEST_ASSERT_EQUAL_UINT32(0, registeredHook.getBusyCount());
+        TEST_ASSERT_EQUAL_UINT32(0, registeredHook.getLastTxEndTime());
+        TEST_ASSERT_EQUAL_UINT32(0, RadioTxHooks::getDeferDelayMs(1001));
+
+        teardownSimFixture();
+    }
+}
+#endif
+
 void setup()
 {
     initializeTestEnvironment();
@@ -902,8 +1368,18 @@ void setup()
     RUN_TEST(test_dispatcher_packet_released_resets_busy_count);
     RUN_TEST(test_exponential_backoff_computation);
 
+    RUN_TEST(test_bonded_carrier_sense_bw_all_meshtastic_bws);
+    RUN_TEST(test_discrete_gfsk_rx_bw_selectors_all_chips);
+    RUN_TEST(test_carrier_sense_guard_balance_and_target_bw);
+    RUN_TEST(test_zero_lna_offset_threshold_no_hidden_offset);
+    RUN_TEST(test_pre_stage_transmit_enforces_pause_and_backoff_without_lbt_scan);
+    RUN_TEST(test_japan_tx_hook_in_carrier_sense_reentrancy_guard);
+
     RUN_TEST(test_non_jp_bypasses_carrier_sense);
     RUN_TEST(test_non_jp_bypasses_pause_enforcement);
+#if ARCH_PORTDUINO
+    RUN_TEST(test_simradio_non_jp_isolation);
+#endif
 
     RUN_TEST(test_max_tx_duration_getter);
     RUN_TEST(test_calculate_lora_airtime_ms);
