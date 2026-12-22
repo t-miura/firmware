@@ -626,6 +626,8 @@ template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float targe
 template <typename T> void LR20x0Interface<T>::endGfskCarrierSense()
 {
     (void)standbyForCarrierSense();
+    // Flush any G/FSK demodulator bytes before returning to LoRa; the RX FIFO appends across frames.
+    discardUnreadRxFrame();
     int16_t err = lora.clearIrqFlags(RADIOLIB_LR2021_IRQ_ALL);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setIrqFlags(0UL);
