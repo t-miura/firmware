@@ -93,6 +93,9 @@ class SX126xInterface : public RadioLibInterface
     virtual void addReceiveMetadata(meshtastic_MeshPacket *mp) override;
 
     virtual void setStandby() override;
+    int16_t standbyForCarrierSense() override;
+    bool beginGfskCarrierSense(float targetDscBwKHz) override;
+    void endGfskCarrierSense() override;
 
     uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
 
