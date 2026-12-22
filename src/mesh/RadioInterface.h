@@ -299,8 +299,8 @@ class RadioInterface
         return true;
     }
 
-    /** Restore LoRa configuration, gain, LNA, RX arm, and locks acquired by enterCarrierSense(). */
-    virtual void exitCarrierSense() {}
+    /** Restore LoRa configuration, gain, LNA, RX arm (when rearmRx), and locks acquired by enterCarrierSense(). */
+    virtual void exitCarrierSense(bool rearmRx = true) { (void)rearmRx; }
 
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }

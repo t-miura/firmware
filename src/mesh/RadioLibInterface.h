@@ -375,7 +375,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     int16_t getCurrentRSSI() override = 0;
 
     bool enterCarrierSense(float targetDscBwKHz) override;
-    void exitCarrierSense() override;
+    void exitCarrierSense(bool rearmRx = true) override;
 
     /** are we actively receiving a packet (only called during receiving state)
      *  This method is only public to facilitate debugging.  Do not call.
@@ -472,6 +472,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     static void timerCallback(void *p1, uint32_t p2);
 
+    meshtastic_QueueStatus getQueueStatus();
+
+  protected:
     virtual void onNotify(uint32_t notification) override;
 
     /** start an immediate transmit
@@ -480,9 +483,6 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     virtual bool startSend(meshtastic_MeshPacket *txp);
 
-    meshtastic_QueueStatus getQueueStatus();
-
-  protected:
     uint32_t activeReceiveStart = 0;
     // Time::getMillis() when a look cleared PREAMBLE_DETECTED and began holding TX, or 0 if no hold.
     uint32_t preambleHoldStart = 0;
@@ -566,6 +566,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     bool carrierSenseSeqHeld = false;
 #if HAS_LORA_FEM
     bool savedFemLnaEnabled = true;
+    bool femLnaBypassedForCs = false;
 #endif
 
     /** The LoRa header's raw coding rate and CRC flag for the frame the chip holds now; false where it cannot report

@@ -1,11 +1,22 @@
 #include "RadioTxHook.h"
 
 RadioTxHook *RadioTxHook::hookList = nullptr;
+uint8_t RadioTxHook::carrierSenseHookCount = 0;
 
-RadioTxHook::RadioTxHook()
+RadioTxHook::RadioTxHook(HookOrder order, bool isCarrierSense) : carrierSenseHook(isCarrierSense)
 {
-    nextHook = hookList;
-    hookList = this;
+    if (order == HookOrder::Head) {
+        nextHook = hookList;
+        hookList = this;
+    } else {
+        RadioTxHook **tail = &hookList;
+        while (*tail)
+            tail = &(*tail)->nextHook;
+        nextHook = nullptr;
+        *tail = this;
+    }
+    if (carrierSenseHook)
+        ++carrierSenseHookCount;
 }
 
 RadioTxHook::~RadioTxHook()
@@ -16,6 +27,9 @@ RadioTxHook::~RadioTxHook()
             break;
         }
     }
+    nextHook = nullptr;
+    if (carrierSenseHook && carrierSenseHookCount > 0)
+        --carrierSenseHookCount;
 }
 
 RadioTxHook::PreTxAction RadioTxHooks::beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p)
@@ -32,6 +46,16 @@ RadioTxHook::PreTxAction RadioTxHooks::preStageTransmit(RadioInterface *iface, m
 {
     for (RadioTxHook *h = RadioTxHook::hookList; h; h = h->nextHook) {
         const RadioTxHook::PreTxAction action = h->preStageTransmit(iface, p);
+        if (action != RadioTxHook::PRETX_SEND)
+            return action;
+    }
+    return RadioTxHook::PRETX_SEND;
+}
+
+RadioTxHook::PreTxAction RadioTxHooks::runCarrierSenseHooks(RadioInterface *iface, meshtastic_MeshPacket *p)
+{
+    for (RadioTxHook *h = RadioTxHook::hookList; h; h = h->nextHook) {
+        const RadioTxHook::PreTxAction action = h->checkCarrierSense(iface, p);
         if (action != RadioTxHook::PRETX_SEND)
             return action;
     }

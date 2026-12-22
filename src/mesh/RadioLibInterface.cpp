@@ -719,12 +719,31 @@ void RadioLibInterface::onNotify(uint32_t notification)
                             if (peek)
                                 LOG_DEBUG_RADIO("Preamble hold released, CAD clear %ums after the sighting",
                                                 Time::getMillis() - peekHoldStart);
-                            // Send any outgoing packets we have ready as fast as possible to keep the time between channel scan
-                            // and actual transmission as short as possible
-                            txp = txQueue.dequeue();
-                            assert(txp);
-                            startSend(txp);
-                            LOG_TRACE("%d packets in TX queue", txQueue.getMaxLen() - txQueue.getFree());
+                            const RadioTxHook::PreTxAction csAction = RadioTxHooks::checkCarrierSense(this, txp);
+                            if (csAction == RadioTxHook::PRETX_DROP) {
+                                meshtastic_MeshPacket *bad = txQueue.dequeue();
+                                LOG_DEBUG("Drop Tx packet 0x%08x, refused at carrier sense", bad->id);
+                                RadioTxHooks::packetReleased(this, bad);
+                                packetPool.release(bad);
+                                rearmReceive();
+                                setTransmitDelay();
+                            } else if (csAction == RadioTxHook::PRETX_DEFER) {
+                                if (!isReceiving && !rxOffline)
+                                    rearmReceive();
+                                const uint32_t deferMs = RadioTxHooks::getDeferDelayMs(Time::getMillis());
+                                if (deferMs > 0) {
+                                    notifyLater(deferMs, TRANSMIT_DELAY_COMPLETED, txTimerOverwrite);
+                                } else {
+                                    setTransmitDelay();
+                                }
+                            } else {
+                                // Send any outgoing packets we have ready as fast as possible to keep the time between channel
+                                // scan and actual transmission as short as possible
+                                txp = txQueue.dequeue();
+                                assert(txp);
+                                startSend(txp);
+                                LOG_TRACE("%d packets in TX queue", txQueue.getMaxLen() - txQueue.getFree());
+                            }
                         }
                     }
                 }
@@ -1085,6 +1104,14 @@ void RadioLibInterface::startReceive()
 #ifdef MESHTASTIC_RX_READOUT_TASK
     if (!rxReadoutTaskTried)
         startRxReadoutTask();
+#endif
+#if HAS_LORA_FEM
+    if (femLnaBypassedForCs) {
+        femLnaBypassedForCs = false;
+        if (loraFEMInterface.isLnaCanControl()) {
+            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+        }
+    }
 #endif
     isReceiving = true;
     // Drivers only reach here once the chip actually accepted the RX start, so the radio is alive again.
@@ -1658,6 +1685,7 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
         if (loraFEMInterface.isLnaCanControl()) {
             loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
         }
+        femLnaBypassedForCs = false;
 #endif
         startReceive();
         inCarrierSense = false;
@@ -1673,6 +1701,7 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
     if (loraFEMInterface.isLnaCanControl()) {
         // Bypass FEM LNA after beginGfskCarrierSense() because setTransmitEnable(false) re-enables LNA via setRxModeEnable().
         loraFEMInterface.setRxLnaPath(false);
+        femLnaBypassedForCs = true;
         lnaSettleUs = loraFEMInterface.getLnaSettleUs();
     }
 #endif
@@ -1682,27 +1711,31 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
     return true;
 }
 
-void RadioLibInterface::exitCarrierSense()
+void RadioLibInterface::exitCarrierSense(bool rearmRx)
 {
     if (!inCarrierSense)
         return;
 
     endGfskCarrierSense();
-#if HAS_LORA_FEM
-    if (loraFEMInterface.isLnaCanControl()) {
-        loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
-    }
-#endif
-    startReceive();
     inCarrierSense = false;
+    if (rearmRx) {
+#if HAS_LORA_FEM
+        if (loraFEMInterface.isLnaCanControl()) {
+            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+        }
+        femLnaBypassedForCs = false;
+#endif
+        startReceive();
+    }
     if (carrierSenseSeqHeld) {
         carrierSenseSeqHeld = false;
         unlockRadioSequence();
     }
 #if HAS_LORA_FEM
-    LOG_DEBUG("Carrier sense done: G/FSK restored LoRa RX (femLna=%d, rxBoost=%d)", savedFemLnaEnabled,
-              config.lora.sx126x_rx_boosted_gain);
+    LOG_DEBUG_RADIO("Carrier sense done: G/FSK restored LoRa %s (femLna=%d, rxBoost=%d)", rearmRx ? "RX" : "Standby",
+                    savedFemLnaEnabled, config.lora.sx126x_rx_boosted_gain);
 #else
-    LOG_DEBUG("Carrier sense done: G/FSK restored LoRa RX (rxBoost=%d)", config.lora.sx126x_rx_boosted_gain);
+    LOG_DEBUG_RADIO("Carrier sense done: G/FSK restored LoRa %s (rxBoost=%d)", rearmRx ? "RX" : "Standby",
+                    config.lora.sx126x_rx_boosted_gain);
 #endif
 }
