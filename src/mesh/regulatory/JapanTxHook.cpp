@@ -8,6 +8,9 @@
 #include <cstdint>
 
 JapanTxHook *japanTxHook = nullptr;
+// Persist mandatory 50ms post-TX pause across dynamic hook recreations (e.g. MeshBeacon region switches).
+static uint32_t lastTxEndTime = 0;
+static bool pauseArmed = false;
 
 void initJapanTxHook()
 {
@@ -20,12 +23,38 @@ void initJapanTxHook()
     }
 }
 
-JapanTxHook::JapanTxHook() : RadioTxHook() {}
+JapanTxHook::JapanTxHook() : RadioTxHook(HookOrder::Tail, /*isCarrierSense=*/true) {}
 
 JapanTxHook::~JapanTxHook()
 {
     if (japanTxHook == this)
         japanTxHook = nullptr;
+}
+
+void JapanTxHook::resetPauseState()
+{
+    lastTxEndTime = 0;
+    pauseArmed = false;
+}
+
+uint32_t JapanTxHook::getLastTxEndTime() const
+{
+    return lastTxEndTime;
+}
+
+void JapanTxHook::setLastTxEndTime(uint32_t t)
+{
+    lastTxEndTime = t;
+    pauseArmed = (t != 0);
+}
+
+void JapanTxHook::reset()
+{
+    resetPauseState();
+    backoffUntilMs = 0;
+    backoffArmed = false;
+    busyCount = 0;
+    backoffPacket = nullptr;
 }
 
 bool JapanTxHook::isJapanRegion()
@@ -67,7 +96,7 @@ uint32_t JapanTxHook::computeBackoffMs(uint32_t count)
     return (uint32_t)random(minBackoff, maxBackoff + 1);
 }
 
-bool JapanTxHook::performCarrierSense(RadioInterface *iface)
+bool JapanTxHook::performCarrierSense(RadioInterface *iface, bool rearmRxOnClear)
 {
     if (!iface || inCarrierSense)
         return false;
@@ -81,11 +110,12 @@ bool JapanTxHook::performCarrierSense(RadioInterface *iface)
     struct CarrierSenseGuard {
         RadioInterface *iface;
         bool entered;
+        bool rearmOnExit = true;
         CarrierSenseGuard(RadioInterface *i, float targetBwKHz) : iface(i), entered(i && i->enterCarrierSense(targetBwKHz)) {}
         ~CarrierSenseGuard()
         {
             if (entered && iface)
-                iface->exitCarrierSense();
+                iface->exitCarrierSense(rearmOnExit);
         }
     };
 
@@ -113,13 +143,16 @@ bool JapanTxHook::performCarrierSense(RadioInterface *iface)
             }
             delayMicroseconds(250);
         }
+
+        // Check inside guard scope so 0 valid samples keeps rearmOnExit == true and restores RX/LNA.
+        if (sampleCount == 0) {
+            LOG_WARN("JP LBT: no valid RSSI sample obtained during 5ms window");
+            return false;
+        }
+        guard.rearmOnExit = rearmRxOnClear;
     }
-    if (sampleCount == 0) {
-        LOG_WARN("JP LBT: no valid RSSI sample obtained during 5ms window");
-        return false;
-    }
-    LOG_DEBUG("JP LBT: G/FSK sense clear (bw=%dkHz, max=%ddBm < %ddBm, n=%u)", static_cast<int>(targetBwKHz), maxRssi,
-              CARRIER_SENSE_THRESHOLD_DBM, (unsigned)sampleCount);
+    LOG_DEBUG_RADIO("JP LBT: G/FSK sense clear (bw=%dkHz, max=%ddBm < %ddBm, n=%u)", static_cast<int>(targetBwKHz), maxRssi,
+                    CARRIER_SENSE_THRESHOLD_DBM, (unsigned)sampleCount);
     return true;
 }
 
@@ -146,12 +179,13 @@ RadioTxHook::PreTxAction JapanTxHook::preStageTransmit(RadioInterface *iface, me
         backoffPacket = nullptr;
     }
 
-    // Skip 5ms G/FSK LBT scan at ISR_TX; full carrier sense runs at TRANSMIT_DELAY_COMPLETED.
+    // Skip 5ms G/FSK LBT scan at ISR_TX; full carrier sense runs after CAD at TRANSMIT_DELAY_COMPLETED.
     return PRETX_SEND;
 }
 
 RadioTxHook::PreTxAction JapanTxHook::beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p)
 {
+    (void)iface;
     if (!isJapanRegion() || !p)
         return PRETX_SEND;
 
@@ -174,7 +208,15 @@ RadioTxHook::PreTxAction JapanTxHook::beforeTransmit(RadioInterface *iface, mesh
         backoffPacket = nullptr;
     }
 
-    if (!performCarrierSense(iface)) {
+    return PRETX_SEND;
+}
+
+RadioTxHook::PreTxAction JapanTxHook::checkCarrierSense(RadioInterface *iface, meshtastic_MeshPacket *p)
+{
+    if (!isJapanRegion() || !p)
+        return PRETX_SEND;
+
+    if (!performCarrierSense(iface, /*rearmRxOnClear=*/false)) {
         busyCount++;
         const uint32_t backoffMs = computeBackoffMs(busyCount);
         backoffUntilMs = Time::getMillis() + backoffMs;
@@ -205,6 +247,18 @@ uint32_t JapanTxHook::getDeferDelayMs(uint32_t now) const
     if (backoffArmed && !Throttle::deadlinePassedAt(now, backoffUntilMs))
         remaining = std::max(remaining, backoffUntilMs - now);
     return remaining;
+}
+
+void JapanTxHook::onTransmit(const meshtastic_MeshPacket *p, bool completed)
+{
+    (void)p;
+    if (!completed || !isJapanRegion())
+        return;
+    busyCount = 0;
+    backoffArmed = false;
+    backoffPacket = nullptr;
+    lastTxEndTime = Time::getMillis();
+    pauseArmed = true;
 }
 
 void JapanTxHook::postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p)

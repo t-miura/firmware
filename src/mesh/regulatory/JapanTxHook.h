@@ -27,8 +27,10 @@ class JapanTxHook : public RadioTxHook
 
     PreTxAction beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) override;
     PreTxAction preStageTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) override;
+    PreTxAction checkCarrierSense(RadioInterface *iface, meshtastic_MeshPacket *p) override;
     uint32_t getDeferDelayMs(uint32_t now) const override;
     void postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
+    void onTransmit(const meshtastic_MeshPacket *p, bool completed) override;
     void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
 
     static uint32_t getTxPauseDurationMs();
@@ -37,33 +39,20 @@ class JapanTxHook : public RadioTxHook
     static uint32_t getMaxTxDurationMs(meshtastic_Config_LoRaConfig_RegionCode region);
     static bool isJapanRegion();
     static uint32_t computeBackoffMs(uint32_t count);
+    static void resetPauseState();
 
     // Valid RSSI must be strictly negative (< 0 rejects 0 fallback and positive saturation) and >= -192 dBm.
     static bool isValidRssi(int16_t rssi) { return rssi < RSSI_UNAVAILABLE && rssi >= RSSI_VALID_MIN; }
 
-    bool performCarrierSense(RadioInterface *iface);
+    bool performCarrierSense(RadioInterface *iface, bool rearmRxOnClear = true);
 
-    uint32_t getLastTxEndTime() const { return lastTxEndTime; }
-    void setLastTxEndTime(uint32_t t)
-    {
-        lastTxEndTime = t;
-        pauseArmed = (t != 0);
-    }
+    uint32_t getLastTxEndTime() const;
+    void setLastTxEndTime(uint32_t t);
     uint32_t getBusyCount() const { return busyCount; }
     void resetBusyCount() { busyCount = 0; }
-    void reset()
-    {
-        lastTxEndTime = 0;
-        pauseArmed = false;
-        backoffUntilMs = 0;
-        backoffArmed = false;
-        busyCount = 0;
-        backoffPacket = nullptr;
-    }
+    void reset();
 
   private:
-    uint32_t lastTxEndTime = 0;
-    bool pauseArmed = false;
     uint32_t backoffUntilMs = 0;
     bool backoffArmed = false;
     uint32_t busyCount = 0;

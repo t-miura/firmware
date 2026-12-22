@@ -38,6 +38,8 @@ ErrorCode SimRadio::send(meshtastic_MeshPacket *p)
 void SimRadio::setTransmitDelay()
 {
     meshtastic_MeshPacket *p = txQueue.getFront();
+    if (!p)
+        return;
     // We want all sending/receiving to be done by our daemon thread.
     // We use a delay here because this packet might have been sent in response to a packet we just received.
     // So we want to make sure the other side has had a chance to reconfigure its radio.
@@ -216,15 +218,30 @@ void SimRadio::onNotify(uint32_t notification)
                     // LOG_DEBUG("Channel is active: set random delay");
                     setTransmitDelay(); // reset random delay
                 } else {
-                    // Send any outgoing packets we have ready
-                    txp = txQueue.dequeue();
-                    assert(txp);
-                    startSend(txp);
-                    // Packet has been sent, count it toward our TX airtime utilization.
-                    uint32_t xmitMsec = RadioInterface::getPacketTime(txp);
-                    airTime->logAirtime(TX_LOG, xmitMsec);
+                    const RadioTxHook::PreTxAction csAction = RadioTxHooks::checkCarrierSense(this, txp);
+                    if (csAction == RadioTxHook::PRETX_DROP) {
+                        meshtastic_MeshPacket *bad = txQueue.dequeue();
+                        RadioTxHooks::packetReleased(this, bad);
+                        packetPool.release(bad);
+                        setTransmitDelay();
+                    } else if (csAction == RadioTxHook::PRETX_DEFER) {
+                        const uint32_t deferMs = RadioTxHooks::getDeferDelayMs(Time::getMillis());
+                        if (deferMs > 0) {
+                            notifyLater(deferMs, TRANSMIT_DELAY_COMPLETED, true);
+                        } else {
+                            setTransmitDelay();
+                        }
+                    } else {
+                        // Send any outgoing packets we have ready
+                        txp = txQueue.dequeue();
+                        assert(txp);
+                        startSend(txp);
+                        // Packet has been sent, count it toward our TX airtime utilization.
+                        uint32_t xmitMsec = RadioInterface::getPacketTime(txp);
+                        airTime->logAirtime(TX_LOG, xmitMsec);
 
-                    notifyLater(xmitMsec, ISR_TX, false); // Model the time it is busy sending
+                        notifyLater(xmitMsec, ISR_TX, false); // Model the time it is busy sending
+                    }
                 }
             }
         } else {

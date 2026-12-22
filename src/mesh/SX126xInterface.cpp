@@ -1232,6 +1232,7 @@ bool SX126xInterface::resetAGC()
 void SX126xInterface::setTransmitEnable(bool txon)
 {
 #if HAS_LORA_FEM
+    femLnaBypassedForCs = false;
     if (txon) {
         loraFEMInterface.setTxModeEnable();
     } else {
