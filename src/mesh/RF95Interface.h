@@ -75,6 +75,10 @@ class RF95Interface : public RadioLibInterface
 
     virtual void setStandby() override;
 
+    int16_t standbyForCarrierSense() override;
+    bool beginGfskCarrierSense(float targetDscBwKHz) override;
+    void endGfskCarrierSense() override;
+
     /**
      *  We override to turn on transmitter power as needed.
      */
@@ -102,5 +106,7 @@ class RF95Interface : public RadioLibInterface
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+
+    uint8_t savedRegLna = 0;
 };
 #endif
