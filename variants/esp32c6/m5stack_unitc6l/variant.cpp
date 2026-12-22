@@ -1,6 +1,9 @@
+#include "configuration.h"
 #include "driver/gpio.h"
 #include <Arduino.h>
 #include <Wire.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 // I2C device addr
 #define PI4IO_M_ADDR 0x43
 
@@ -22,26 +25,85 @@
 #define reversebit(x, y) x ^= (0x01 << y)
 #define getbit(x, y) ((x) >> (y) & 0x01)
 
+static SemaphoreHandle_t pi4ioWireMutex = nullptr;
+static uint8_t pi4ioOutSetShadow = 0b11100000;
+
+static SemaphoreHandle_t ensurePi4ioMutex()
+{
+    if (!pi4ioWireMutex) {
+        pi4ioWireMutex = xSemaphoreCreateMutex();
+    }
+    return pi4ioWireMutex;
+}
+
 void i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value)
 {
+    SemaphoreHandle_t mtx = ensurePi4ioMutex();
+    if (mtx) {
+        xSemaphoreTake(mtx, portMAX_DELAY);
+    }
     Wire.beginTransmission(addr);
     Wire.write(reg);
     Wire.endTransmission();
-    Wire.requestFrom(addr, 1);
-    *value = Wire.read();
+    if (Wire.requestFrom(addr, (uint8_t)1) == 1 && Wire.available()) {
+        *value = Wire.read();
+    } else {
+        *value = 0;
+    }
+    if (mtx) {
+        xSemaphoreGive(mtx);
+    }
 }
 
 /*******************************************************************/
 void i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value)
 {
+    SemaphoreHandle_t mtx = ensurePi4ioMutex();
+    if (mtx) {
+        xSemaphoreTake(mtx, portMAX_DELAY);
+    }
     Wire.beginTransmission(addr);
     Wire.write(reg);
     Wire.write(value);
     Wire.endTransmission();
+    if (mtx) {
+        xSemaphoreGive(mtx);
+    }
 }
+
+bool c6l_set_lna_en(bool enable)
+{
+    SemaphoreHandle_t mtx = ensurePi4ioMutex();
+    if (mtx) {
+        xSemaphoreTake(mtx, portMAX_DELAY);
+    }
+    uint8_t nextOut = pi4ioOutSetShadow;
+    if (enable) {
+        setbit(nextOut, 5);
+    } else {
+        clrbit(nextOut, 5);
+    }
+    Wire.beginTransmission(PI4IO_M_ADDR);
+    Wire.write(PI4IO_REG_OUT_SET);
+    Wire.write(nextOut);
+    const uint8_t err = Wire.endTransmission();
+    if (err == 0) {
+        pi4ioOutSetShadow = nextOut;
+    }
+    if (mtx) {
+        xSemaphoreGive(mtx);
+    }
+    if (err != 0) {
+        LOG_WARN("C6L PI4IO LNA_EN=%d write failed (err=%u)", enable ? 1 : 0, err);
+        return false;
+    }
+    return true;
+}
+
 /*******************************************************************/
 void c6l_init()
 {
+    ensurePi4ioMutex();
     // P7 LoRa Reset
     // P6 RF Switch
     // P5 LNA Enable
@@ -74,4 +136,5 @@ void c6l_init()
     setbit(in_data, 6); // enable SX_ANT_SW
     setbit(in_data, 5); // enable SX_LNA_EN
     i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_OUT_SET, in_data);
+    pi4ioOutSetShadow = in_data;
 }
