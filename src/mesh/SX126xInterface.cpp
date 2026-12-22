@@ -13,6 +13,35 @@
 
 #include "Throttle.h"
 #include "UptimeClock.h"
+#include "regulatory/GfskCarrierSenseBw.h"
+
+namespace
+{
+// RadioLib marks SX126x packet/modulation/IRQ helpers protected; call them directly without a chip reset.
+template <class R> struct Sx126xCmds : R {
+    static int16_t callSetDioIrqParams(R &r, uint16_t irqMask, uint16_t dio1Mask, uint16_t dio2Mask = RADIOLIB_SX126X_IRQ_NONE,
+                                       uint16_t dio3Mask = RADIOLIB_SX126X_IRQ_NONE)
+    {
+        return (r.*&Sx126xCmds::setDioIrqParams)(irqMask, dio1Mask, dio2Mask, dio3Mask);
+    }
+    static int16_t callClearIrqStatus(R &r, uint16_t clearIrqParams = RADIOLIB_SX126X_IRQ_ALL)
+    {
+        return (r.*&Sx126xCmds::clearIrqStatus)(clearIrqParams);
+    }
+    static int16_t callSetModulationParamsFSK(R &r, uint32_t br, uint8_t sh, uint8_t rxBw, uint32_t freqDev)
+    {
+        return (r.*&Sx126xCmds::setModulationParamsFSK)(br, sh, rxBw, freqDev);
+    }
+    static int16_t callSetPacketParamsFSK(R &r, uint16_t preambleLen, uint8_t preambleDetectorLen, uint8_t crcType,
+                                          uint8_t syncWordLen, uint8_t addrCmp, uint8_t whiten, uint8_t packType,
+                                          uint8_t payloadLen)
+    {
+        return (r.*&Sx126xCmds::setPacketParamsFSK)(preambleLen, preambleDetectorLen, crcType, syncWordLen, addrCmp, whiten,
+                                                    packType, payloadLen);
+    }
+    static int16_t callSetRx(R &r, uint32_t timeout) { return (r.*&Sx126xCmds::setRx)(timeout); }
+};
+} // namespace
 
 // Particular boards might define a different max power based on what their hardware can do, default to max power output if not
 // specified (may be dangerous if using external PA and SX126x power config forgotten)
@@ -479,6 +508,111 @@ void SX126xInterface::setStandby()
 #else
     assert(err == RADIOLIB_ERR_NONE);
 #endif
+}
+
+int16_t SX126xInterface::standbyForCarrierSense()
+{
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    // Void any TX_DONE re-arm from the readout task before entering or leaving carrier sense.
+    rearmState = REARM_NONE;
+    rxArmedBeforeTxDone = false;
+#endif
+    int16_t err = lora.standby();
+    if (err == RADIOLIB_ERR_SPI_CMD_TIMEOUT) {
+        err = lora.standby();
+        LOG_DEBUG("SX126x carrier-sense standby reported a stale command timeout, retry %s%d", radioLibErr, err);
+    }
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_DEBUG_RADIO("SX126x carrier-sense standby %s%d", radioLibErr, err);
+#ifdef ARCH_PORTDUINO
+    if (err != RADIOLIB_ERR_NONE)
+        portduino_status.LoRa_in_error = true;
+#endif
+    isReceiving = false;
+    activeReceiveStart = 0;
+    rxArmedContinuous = false;
+    disableInterrupt();
+    completeSending();
+    RadioLibInterface::setStandby();
+    return err;
+}
+
+bool SX126xInterface::beginGfskCarrierSense(float targetDscBwKHz)
+{
+    const GfskRxBwSelection bwSel = selectSx126xGfskRxBw(targetDscBwKHz);
+    if (bwSel.clamped) {
+        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to SX126x max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    }
+
+    int16_t err = Sx126xCmds<SX126x>::callSetDioIrqParams(lora, RADIOLIB_SX126X_IRQ_NONE, RADIOLIB_SX126X_IRQ_NONE);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx126xCmds<SX126x>::callClearIrqStatus(lora, RADIOLIB_SX126X_IRQ_ALL);
+
+    uint8_t type = RADIOLIB_SX126X_PACKET_TYPE_GFSK;
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_TYPE, &type, 1);
+
+    // 50 kbps (20480), no Gaussian shaping, nearest DSB RX BW >= target, 25 kHz deviation (26214).
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            Sx126xCmds<SX126x>::callSetModulationParamsFSK(lora, 20480, RADIOLIB_SX126X_GFSK_FILTER_NONE, bwSel.regValue, 26214);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx126xCmds<SX126x>::callSetPacketParamsFSK(lora, 8, RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_OFF,
+                                                         RADIOLIB_SX126X_GFSK_CRC_OFF, 0, RADIOLIB_SX126X_GFSK_ADDRESS_FILT_OFF,
+                                                         RADIOLIB_SX126X_GFSK_WHITENING_OFF, RADIOLIB_SX126X_GFSK_PACKET_VARIABLE,
+                                                         RADIOLIB_SX126X_MAX_PACKET_LENGTH);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setFrequency(getFreq());
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setRxBoostedGainMode(false, false);
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("JP LBT: SX126x GFSK setup failed %s%d", radioLibErr, err);
+        return false;
+    }
+
+    setTransmitEnable(false);
+    module.setRfSwitchState(Module::MODE_RX);
+    err = Sx126xCmds<SX126x>::callSetRx(lora, RADIOLIB_SX126X_RX_TIMEOUT_INF);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("JP LBT: SX126x GFSK RX start failed %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
+
+void SX126xInterface::endGfskCarrierSense()
+{
+    (void)standbyForCarrierSense();
+
+    int16_t err = Sx126xCmds<SX126x>::callClearIrqStatus(lora, RADIOLIB_SX126X_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx126xCmds<SX126x>::callSetDioIrqParams(lora, RADIOLIB_SX126X_IRQ_NONE, RADIOLIB_SX126X_IRQ_NONE);
+
+    uint8_t type = RADIOLIB_SX126X_PACKET_TYPE_LORA;
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_TYPE, &type, 1);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.invertIQ(false);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(0x8B5, 0x01, 0, 0);
+
+    cadParamsValid = false;
+#ifdef ARCH_PORTDUINO
+    txStagedByRadioLib = false;
+    prestagedLen = 0;
+    earlyStagedLen = 0;
+#endif
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("JP LBT: SX126x LoRa restore failed %s%d, recovering chip", radioLibErr, err);
+        recoverChipStateLoss();
+    }
 }
 
 /**
