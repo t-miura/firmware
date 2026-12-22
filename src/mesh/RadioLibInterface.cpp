@@ -13,6 +13,7 @@
 #include "error.h"
 #include "main.h"
 #include "mesh-pb-constants.h"
+#include <algorithm>
 #include <pb_decode.h>
 #include <pb_encode.h>
 
@@ -598,13 +599,11 @@ void RadioLibInterface::onNotify(uint32_t notification)
             // too: inside it the readout task cannot be partway through the re-arm it is taking over.
             RadioSequence seq(this);
             sent = handleTransmitInterrupt(); // radio already back on the home config
-            // Stamp carrier-off before pre-stage beforeTransmit() so queued packets see the 50ms pause instead of standby RSSI.
+            // Stamp carrier-off before pre-stage preStageTransmit() so queued packets see the 50ms pause instead of standby RSSI.
             if (sent)
                 RadioTxHooks::postTransmit(this, sent);
-            // Let the hooks pre-stage the radio for the NEXT queued packet. Not required for correctness -
-            // TRANSMIT_DELAY_COMPLETED asks again before the scan, which is where the answer is acted on -
-            // but it keeps the post-TX listen window on the channel we are about to transmit on.
-            (void)RadioTxHooks::beforeTransmit(this, txQueue.getFront());
+            // Pre-stage next queued packet without blocking ISR_TX on a 5ms G/FSK carrier-sense scan.
+            (void)RadioTxHooks::preStageTransmit(this, txQueue.getFront());
             if (!adoptReceiveArmedFromIsr())
                 startReceive();
         }
@@ -1608,4 +1607,102 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
 
         return res == RADIOLIB_ERR_NONE;
     }
+}
+
+bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
+{
+    if (inCarrierSense || sendingPacket != nullptr)
+        return false;
+
+    carrierSenseSeqHeld = lockRadioSequence();
+
+    // Preserve #11933 bare-preamble peek: skip isActivelyReceiving()/isIRQPending() when peekable, checking only frame IRQs.
+    const bool peek = preambleHoldPeekable();
+    if (isReceiving) {
+        bool rxBusy = false;
+        if (!peek) {
+            rxBusy = isActivelyReceiving() || isIRQPending() || (iface && iface->checkIrq(RADIOLIB_IRQ_RX_DONE) == 1);
+        } else {
+            rxBusy = preambleHoldHeaderSeen ||
+                     (iface && (iface->checkIrq(RADIOLIB_IRQ_RX_DONE) == 1 || iface->checkIrq(RADIOLIB_IRQ_HEADER_VALID) == 1 ||
+                                iface->checkIrq(RADIOLIB_IRQ_CRC_ERR) == 1 || iface->checkIrq(RADIOLIB_IRQ_HEADER_ERR) == 1));
+        }
+        if (rxBusy) {
+            if (carrierSenseSeqHeld) {
+                unlockRadioSequence();
+                carrierSenseSeqHeld = false;
+            }
+            return false;
+        }
+    }
+
+#if HAS_LORA_FEM
+    if (loraFEMInterface.isLnaCanControl()) {
+        savedFemLnaEnabled = loraFEMInterface.isLnaEnabled();
+    }
+#endif
+
+    if (standbyForCarrierSense() != RADIOLIB_ERR_NONE) {
+        startReceive();
+        if (carrierSenseSeqHeld) {
+            unlockRadioSequence();
+            carrierSenseSeqHeld = false;
+        }
+        return false;
+    }
+
+    inCarrierSense = true;
+    if (!beginGfskCarrierSense(targetDscBwKHz)) {
+        endGfskCarrierSense();
+#if HAS_LORA_FEM
+        if (loraFEMInterface.isLnaCanControl()) {
+            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+        }
+#endif
+        startReceive();
+        inCarrierSense = false;
+        if (carrierSenseSeqHeld) {
+            unlockRadioSequence();
+            carrierSenseSeqHeld = false;
+        }
+        return false;
+    }
+
+    uint32_t lnaSettleUs = 0;
+#if HAS_LORA_FEM
+    if (loraFEMInterface.isLnaCanControl()) {
+        // Bypass FEM LNA after beginGfskCarrierSense() because setTransmitEnable(false) re-enables LNA via setRxModeEnable().
+        loraFEMInterface.setRxLnaPath(false);
+        lnaSettleUs = loraFEMInterface.getLnaSettleUs();
+    }
+#endif
+
+    const uint32_t settleUs = std::max<uint32_t>(lnaSettleUs, 250U);
+    delayMicroseconds(settleUs);
+    return true;
+}
+
+void RadioLibInterface::exitCarrierSense()
+{
+    if (!inCarrierSense)
+        return;
+
+    endGfskCarrierSense();
+#if HAS_LORA_FEM
+    if (loraFEMInterface.isLnaCanControl()) {
+        loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+    }
+#endif
+    startReceive();
+    inCarrierSense = false;
+    if (carrierSenseSeqHeld) {
+        carrierSenseSeqHeld = false;
+        unlockRadioSequence();
+    }
+#if HAS_LORA_FEM
+    LOG_DEBUG("Carrier sense done: G/FSK restored LoRa RX (femLna=%d, rxBoost=%d)", savedFemLnaEnabled,
+              config.lora.sx126x_rx_boosted_gain);
+#else
+    LOG_DEBUG("Carrier sense done: G/FSK restored LoRa RX (rxBoost=%d)", config.lora.sx126x_rx_boosted_gain);
+#endif
 }

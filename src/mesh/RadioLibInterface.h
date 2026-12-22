@@ -374,6 +374,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Pure virtual hook for derived radio interfaces to provide instantaneous RSSI in dBm */
     int16_t getCurrentRSSI() override = 0;
 
+    bool enterCarrierSense(float targetDscBwKHz) override;
+    void exitCarrierSense() override;
+
     /** are we actively receiving a packet (only called during receiving state)
      *  This method is only public to facilitate debugging.  Do not call.
      */
@@ -549,6 +552,21 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * Subclasses must override, implement and then call into this base class implementation
      */
     virtual void setStandby();
+
+    /// Standby without re-entrant onNotify() dispatch, used when entering/exiting carrier sense.
+    virtual int16_t standbyForCarrierSense() { return RADIOLIB_ERR_UNSUPPORTED; }
+    virtual bool beginGfskCarrierSense(float targetDscBwKHz)
+    {
+        (void)targetDscBwKHz;
+        return false;
+    }
+    virtual void endGfskCarrierSense() {}
+
+    bool inCarrierSense = false;
+    bool carrierSenseSeqHeld = false;
+#if HAS_LORA_FEM
+    bool savedFemLnaEnabled = true;
+#endif
 
     /** The LoRa header's raw coding rate and CRC flag for the frame the chip holds now; false where it cannot report
      *  them. Read with the frame, not later: on a chip left listening the status describes whatever it is receiving. */

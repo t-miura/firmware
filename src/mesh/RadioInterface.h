@@ -287,6 +287,21 @@ class RadioInterface
      */
     [[nodiscard]] virtual float getFreq();
 
+    float getBandwidthKHz() const { return bw; }
+
+    /**
+     * Prepare radio for broadband carrier-sense RSSI sampling over targetDscBwKHz (DSB kHz).
+     * Non-RadioLib interfaces default to a no-op returning true; false means state and locks are already restored.
+     */
+    virtual bool enterCarrierSense(float targetDscBwKHz)
+    {
+        (void)targetDscBwKHz;
+        return true;
+    }
+
+    /** Restore LoRa configuration, gain, LNA, RX arm, and locks acquired by enterCarrierSense(). */
+    virtual void exitCarrierSense() {}
+
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }
 

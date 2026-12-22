@@ -28,6 +28,16 @@ RadioTxHook::PreTxAction RadioTxHooks::beforeTransmit(RadioInterface *iface, mes
     return RadioTxHook::PRETX_SEND;
 }
 
+RadioTxHook::PreTxAction RadioTxHooks::preStageTransmit(RadioInterface *iface, meshtastic_MeshPacket *p)
+{
+    for (RadioTxHook *h = RadioTxHook::hookList; h; h = h->nextHook) {
+        const RadioTxHook::PreTxAction action = h->preStageTransmit(iface, p);
+        if (action != RadioTxHook::PRETX_SEND)
+            return action;
+    }
+    return RadioTxHook::PRETX_SEND;
+}
+
 uint32_t RadioTxHooks::getDeferDelayMs(uint32_t now)
 {
     uint32_t maxDelay = 0;
