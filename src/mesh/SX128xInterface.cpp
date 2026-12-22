@@ -5,10 +5,49 @@
 #include "error.h"
 #include "main.h"
 #include "mesh/NodeDB.h"
+#include "regulatory/GfskCarrierSenseBw.h"
 
 #if ARCH_PORTDUINO
 #include "PortduinoGlue.h"
 #endif
+
+namespace
+{
+// RadioLib keeps SX128x low-level commands protected; reach them without RADIOLIB_LOW_LEVEL.
+template <class R> struct Sx128xCmds : R {
+    static int16_t cmdReadRegister(R &r, uint16_t addr, uint8_t *data, uint8_t numBytes)
+    {
+        return (r.*&Sx128xCmds::readRegister)(addr, data, numBytes);
+    }
+    static int16_t cmdWriteRegister(R &r, uint16_t addr, const uint8_t *data, uint8_t numBytes)
+    {
+        return (r.*&Sx128xCmds::writeRegister)(addr, data, numBytes);
+    }
+    static int16_t cmdSetDioIrqParams(R &r, uint16_t irqMask, uint16_t dio1Mask, uint16_t dio2Mask = RADIOLIB_SX128X_IRQ_NONE,
+                                      uint16_t dio3Mask = RADIOLIB_SX128X_IRQ_NONE)
+    {
+        return (r.*&Sx128xCmds::setDioIrqParams)(irqMask, dio1Mask, dio2Mask, dio3Mask);
+    }
+    static int16_t cmdClearIrqStatus(R &r, uint16_t clearIrqParams = RADIOLIB_SX128X_IRQ_ALL)
+    {
+        return (r.*&Sx128xCmds::clearIrqStatus)(clearIrqParams);
+    }
+    static int16_t cmdSetPacketType(R &r, uint8_t type) { return (r.*&Sx128xCmds::setPacketType)(type); }
+    static int16_t cmdSetModulationParams(R &r, uint8_t modParam1, uint8_t modParam2, uint8_t modParam3)
+    {
+        return (r.*&Sx128xCmds::setModulationParams)(modParam1, modParam2, modParam3);
+    }
+    static int16_t cmdSetPacketParamsGFSK(R &r, uint8_t preambleLen, uint8_t syncLen, uint8_t syncMatch, uint8_t crcLen,
+                                          uint8_t whiten, uint8_t hdrType, uint8_t payLen = 0xFF)
+    {
+        return (r.*&Sx128xCmds::setPacketParamsGFSK)(preambleLen, syncLen, syncMatch, crcLen, whiten, hdrType, payLen);
+    }
+    static int16_t cmdSetRx(R &r, uint16_t periodBaseCount, uint8_t periodBase = RADIOLIB_SX128X_PERIOD_BASE_4_MS)
+    {
+        return (r.*&Sx128xCmds::setRx)(periodBaseCount, periodBase);
+    }
+};
+} // namespace
 
 // Peak-to-noise decision threshold for the CAD, the only CAD sensitivity control on this part.
 // Reset value 0x32, well above every threshold AN1200.77 recommends.
@@ -266,6 +305,25 @@ template <typename T> bool SX128xInterface<T>::wideLora()
     return true;
 }
 
+template <typename T> void SX128xInterface<T>::setRxTxPins(bool rxEnable)
+{
+#if ARCH_PORTDUINO
+    if (portduino_config.lora_rxen_pin.pin != RADIOLIB_NC) {
+        digitalWrite(portduino_config.lora_rxen_pin.pin, rxEnable ? HIGH : LOW);
+    }
+    if (portduino_config.lora_txen_pin.pin != RADIOLIB_NC) {
+        digitalWrite(portduino_config.lora_txen_pin.pin, LOW);
+    }
+#else
+#if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC)
+    digitalWrite(SX128X_RXEN, rxEnable ? HIGH : LOW);
+#endif
+#if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
+    digitalWrite(SX128X_TXEN, LOW);
+#endif
+#endif
+}
+
 template <typename T> int16_t SX128xInterface<T>::trySetStandby()
 {
     // Handle any pending interrupts before we force standby, but not a TX whose backoff timer is pending: it would start
@@ -276,21 +334,7 @@ template <typename T> int16_t SX128xInterface<T>::trySetStandby()
 
     if (err != RADIOLIB_ERR_NONE)
         LOG_ERROR("SX128x standby %s%d", radioLibErr, err);
-#if ARCH_PORTDUINO
-    if (portduino_config.lora_rxen_pin.pin != RADIOLIB_NC) {
-        digitalWrite(portduino_config.lora_rxen_pin.pin, LOW);
-    }
-    if (portduino_config.lora_txen_pin.pin != RADIOLIB_NC) {
-        digitalWrite(portduino_config.lora_txen_pin.pin, LOW);
-    }
-#else
-#if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn off RX and TX power
-    digitalWrite(SX128X_RXEN, LOW);
-#endif
-#if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_TXEN, LOW);
-#endif
-#endif
+    setRxTxPins(false);
     isReceiving = false; // If we were receiving, not any more
     activeReceiveStart = 0;
     disableInterrupt();
@@ -303,6 +347,96 @@ template <typename T> void SX128xInterface<T>::setStandby()
 {
     int16_t err = trySetStandby();
     assert(err == RADIOLIB_ERR_NONE);
+}
+
+template <typename T> int16_t SX128xInterface<T>::standbyForCarrierSense()
+{
+    int16_t err = lora.standby();
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_ERROR("SX128x standby %s%d", radioLibErr, err);
+
+    setRxTxPins(false);
+    isReceiving = false;
+    activeReceiveStart = 0;
+    disableInterrupt();
+    completeSending();
+    RadioLibInterface::setStandby();
+    return err;
+}
+
+template <typename T> bool SX128xInterface<T>::beginGfskCarrierSense(float targetDscBwKHz)
+{
+    const GfskRxBwSelection bwSel = selectSx128xGfskBrBw(targetDscBwKHz);
+    if (bwSel.clamped) {
+        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to SX128x max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    }
+
+    gainModeSaved = false;
+    int16_t err = Sx128xCmds<T>::cmdReadRegister(lora, RADIOLIB_SX128X_REG_GAIN_MODE, &savedGainMode, 1);
+    if (err == RADIOLIB_ERR_NONE) {
+        gainModeSaved = true;
+        err = lora.setHighSensitivityMode(false);
+    }
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx128xCmds<T>::cmdSetDioIrqParams(lora, RADIOLIB_SX128X_IRQ_NONE, RADIOLIB_SX128X_IRQ_NONE);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx128xCmds<T>::cmdClearIrqStatus(lora, RADIOLIB_SX128X_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx128xCmds<T>::cmdSetPacketType(lora, RADIOLIB_SX128X_PACKET_TYPE_GFSK);
+    if (err == RADIOLIB_ERR_NONE) {
+        err = Sx128xCmds<T>::cmdSetModulationParams(lora, bwSel.regValue, RADIOLIB_SX128X_BLE_GFSK_MOD_IND_1_00,
+                                                    RADIOLIB_SX128X_BLE_GFSK_BT_OFF);
+    }
+    if (err == RADIOLIB_ERR_NONE) {
+        err = Sx128xCmds<T>::cmdSetPacketParamsGFSK(lora, 0x10, 0x00, RADIOLIB_SX128X_GFSK_FLRC_SYNC_WORD_OFF,
+                                                    RADIOLIB_SX128X_GFSK_FLRC_CRC_OFF, RADIOLIB_SX128X_GFSK_BLE_WHITENING_OFF,
+                                                    RADIOLIB_SX128X_GFSK_FLRC_PACKET_VARIABLE);
+    }
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setFrequency(getFreq());
+    if (err == RADIOLIB_ERR_NONE) {
+        setRxTxPins(true);
+        module.setRfSwitchState(Module::MODE_RX);
+        err = Sx128xCmds<T>::cmdSetRx(lora, RADIOLIB_SX128X_RX_TIMEOUT_INF, RADIOLIB_SX128X_PERIOD_BASE_4_MS);
+    }
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("SX128x beginGfskCarrierSense %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
+
+template <typename T> void SX128xInterface<T>::endGfskCarrierSense()
+{
+    (void)standbyForCarrierSense();
+
+    int16_t err = Sx128xCmds<T>::cmdClearIrqStatus(lora, RADIOLIB_SX128X_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx128xCmds<T>::cmdSetDioIrqParams(lora, RADIOLIB_SX128X_IRQ_NONE, RADIOLIB_SX128X_IRQ_NONE);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx128xCmds<T>::cmdSetPacketType(lora, RADIOLIB_SX128X_PACKET_TYPE_LORA);
+    if (err == RADIOLIB_ERR_NONE && gainModeSaved)
+        err = Sx128xCmds<T>::cmdWriteRegister(lora, RADIOLIB_SX128X_REG_GAIN_MODE, &savedGainMode, 1);
+    gainModeSaved = false;
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setCRC(2);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.invertIQ(false);
+    if (err == RADIOLIB_ERR_NONE)
+        applyCadDetPeak();
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("SX128x endGfskCarrierSense %s%d, re-init", radioLibErr, err);
+        if (!reinitChip(false) || (err = programModemParams()) != RADIOLIB_ERR_NONE) {
+            LOG_ERROR("SX128x carrier-sense recovery failed %s%d", radioLibErr, err);
+        } else {
+            applyCadDetPeak();
+        }
+    }
 }
 
 /**
@@ -350,22 +484,7 @@ template <typename T> void SX128xInterface<T>::startReceive()
     sleep();
 #else
 
-#if ARCH_PORTDUINO
-    if (portduino_config.lora_rxen_pin.pin != RADIOLIB_NC) {
-        digitalWrite(portduino_config.lora_rxen_pin.pin, HIGH);
-    }
-    if (portduino_config.lora_txen_pin.pin != RADIOLIB_NC) {
-        digitalWrite(portduino_config.lora_txen_pin.pin, LOW);
-    }
-
-#else
-#if defined(SX128X_RXEN) && (SX128X_RXEN != RADIOLIB_NC) // we have RXEN/TXEN control - turn on RX power / off TX power
-    digitalWrite(SX128X_RXEN, HIGH);
-#endif
-#if defined(SX128X_TXEN) && (SX128X_TXEN != RADIOLIB_NC)
-    digitalWrite(SX128X_TXEN, LOW);
-#endif
-#endif
+    setRxTxPins(true);
 
     int16_t err = trySetStandby();
     if (err == RADIOLIB_ERR_NONE)
