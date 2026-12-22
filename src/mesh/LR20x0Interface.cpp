@@ -5,6 +5,7 @@
 #include "LR20x0Interface.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include "regulatory/GfskCarrierSenseBw.h"
 
 // Keep LR20x0 naming while RadioLib exposes LR2021 symbols.
 #ifndef LR20x0
@@ -297,74 +298,16 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
     }
 
     // Same-band reconfigure (previous incremental path)
-    bool standbySuccess = true;
-    int16_t standbyErr = trySetStandby();
-    if (standbyErr != RADIOLIB_ERR_NONE)
-        standbySuccess = false;
+    int16_t err = trySetStandby();
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams(freq);
 
-    if (standbyErr == RADIOLIB_ERR_NONE) {
-        int err = lora.setFrequency(freq);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setFrequency %.3f MHz %s%d", freq, radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        err = lora.setSpreadingFactor(sf);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setSpreadingFactor(%u) %s%d", sf, radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        err = lora.setBandwidth(bw);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        err = lora.setCodingRate(cr, cr != 7);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setCodingRate(%u) %s%d", cr, radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        err = lora.setSyncWord(syncWord);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setSyncWord %s%d", radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        err = lora.setPreambleLength(preambleLength);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setPreambleLength(%u) %s%d", preambleLength, radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        selectLfPaTable(freq);
-        err = lora.setOutputPower(power);
-        if (err != RADIOLIB_ERR_NONE) {
-            LOG_ERROR("LR20x0 setOutputPower %d dBm @ %.3f MHz %s%d", power, freq, radioLibErr, err);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            standbySuccess = false;
-        }
-
-        // Warn-only, as in LR11x0: a rejected gain mode is cosmetic and not a lost-state signature, so
-        // it must not drag reconfigure() into a full chip reset.
-        err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
-        if (err != RADIOLIB_ERR_NONE)
-            LOG_WARN("LR20x0 setRxBoostedGainMode %s%d", radioLibErr, err);
-    }
-
-    if (!standbySuccess) {
+    if (err != RADIOLIB_ERR_NONE) {
         // A chip that fails standby or rejects parameter programming (typically WRONG_MODEM, -20) has
         // lost its runtime configuration to a chip-internal reset or brownout. Recover in place with the
         // same full begin() the band-hop path uses - it hardware-resets the chip. Crashing here instead
         // would reboot before MeshService persists the config change that triggered us.
+        RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
         LOG_ERROR("LR20x0 rejected modem params, chip state lost? Full re-init");
         if (!fullBegin(freq)) {
             LOG_ERROR("LR20x0 unrecoverable, radio down until reboot");
@@ -376,6 +319,60 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
     startReceive();
     lr20x0LastFreqMHz = freq;
     return reconfigureSuccess;
+}
+
+template <typename T> int16_t LR20x0Interface<T>::programModemParams(float freq)
+{
+    int16_t err = lora.setFrequency(freq);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setFrequency %.3f MHz %s%d", freq, radioLibErr, err);
+        return err;
+    }
+
+    err = lora.setSpreadingFactor(sf);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setSpreadingFactor(%u) %s%d", sf, radioLibErr, err);
+        return err;
+    }
+
+    err = lora.setBandwidth(bw);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setBandwidth(%.1f) %s%d", bw, radioLibErr, err);
+        return err;
+    }
+
+    err = lora.setCodingRate(cr, cr != 7);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setCodingRate(%u) %s%d", cr, radioLibErr, err);
+        return err;
+    }
+
+    err = lora.setSyncWord(syncWord);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setSyncWord %s%d", radioLibErr, err);
+        return err;
+    }
+
+    err = lora.setPreambleLength(preambleLength);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setPreambleLength(%u) %s%d", preambleLength, radioLibErr, err);
+        return err;
+    }
+
+    selectLfPaTable(freq);
+    err = lora.setOutputPower(power);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 setOutputPower %d dBm @ %.3f MHz %s%d", power, freq, radioLibErr, err);
+        return err;
+    }
+
+    // Warn-only, as in LR11x0: a rejected gain mode is cosmetic and not a lost-state signature, so
+    // it must not drag reconfigure() into a full chip reset.
+    err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_WARN("LR20x0 setRxBoostedGainMode %s%d", radioLibErr, err);
+
+    return RADIOLIB_ERR_NONE;
 }
 
 // The chip-side re-init the band-hop and recovery paths share: front-end switch GPIOs for the target
@@ -551,6 +548,105 @@ template <typename T> void LR20x0Interface<T>::setStandby()
 {
     int16_t err = trySetStandby();
     assert(err == RADIOLIB_ERR_NONE);
+}
+
+template <typename T> int16_t LR20x0Interface<T>::standbyForCarrierSense()
+{
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    // Match reconfigure(): entering standby voids any pending/armed readout-task RX re-arm.
+    rearmState = REARM_NONE;
+    rxArmedBeforeTxDone = false;
+#endif
+    int16_t err = lora.standby();
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_DEBUG_RADIO("LR20x0 standby failed, err %d", err);
+    }
+    isReceiving = false;
+    activeReceiveStart = 0;
+    rxArmedContinuous = false;
+    disableInterrupt();
+    completeSending();
+    RadioLibInterface::setStandby();
+    return err;
+}
+
+template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float targetDscBwKHz)
+{
+    const GfskRxBwSelection bwSel = selectLr2021GfskRxBw(targetDscBwKHz);
+    if (bwSel.clamped) {
+        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to LR2021 max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    }
+
+    int16_t err = lora.setIrqFlags(0UL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.clearIrqFlags(RADIOLIB_LR2021_IRQ_ALL);
+
+    uint8_t pktType = RADIOLIB_LR2021_PACKET_TYPE_GFSK;
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_PACKET_TYPE, &pktType, 1, true, true);
+
+    const uint8_t modParams[9] = {
+        0x00, 0x00, 0xC3, 0x50, (uint8_t)RADIOLIB_LR2021_GFSK_BPSK_FLRC_OOK_SHAPING_NONE, bwSel.regValue, 0x00, 0x61, 0xA8,
+    };
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_GFSK_MODULATION_PARAMS, modParams, sizeof(modParams), true,
+                                    true);
+
+    const uint8_t pktParams[7] = {
+        0x00,
+        0x08,
+        0x00,
+        (uint8_t)((RADIOLIB_LR2021_GFSK_OOK_ADDR_FILT_DISABLED << 2) |
+                  (RADIOLIB_LR2021_GFSK_OOK_PACKET_FORMAT_VARIABLE_8BIT & 0x03)),
+        0x00,
+        RADIOLIB_LR2021_MAX_PACKET_LENGTH,
+        (uint8_t)(RADIOLIB_LR2021_GFSK_OOK_CRC_OFF << 4),
+    };
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_GFSK_PACKET_PARAMS, pktParams, sizeof(pktParams), true, true);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setFrequency(getFreq(), true);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setRxBoostedGainMode(0);
+    if (err == RADIOLIB_ERR_NONE) {
+        module.setRfSwitchState(isLr20x0HighBand(getFreq()) ? LR20x0::MODE_RX_HF : LR20x0::MODE_RX);
+        const uint8_t rxTimeout[3] = {0xFF, 0xFF, 0xFF};
+        err = module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_RX, rxTimeout, sizeof(rxTimeout), true, true);
+    }
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("LR20x0 beginGfskCarrierSense failed %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
+
+template <typename T> void LR20x0Interface<T>::endGfskCarrierSense()
+{
+    (void)standbyForCarrierSense();
+    int16_t err = lora.clearIrqFlags(RADIOLIB_LR2021_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setIrqFlags(0UL);
+
+    uint8_t pktType = RADIOLIB_LR2021_PACKET_TYPE_LORA;
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_PACKET_TYPE, &pktType, 1, true, true);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams(getFreq());
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setCRC(2);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.invertIQ(false);
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR20x0 failed to restore LoRa after carrier sense %s%d, recovering", radioLibErr, err);
+        if (!fullBegin(getFreq())) {
+            LOG_ERROR("LR20x0 carrier-sense recovery failed");
+        }
+    }
 }
 
 /**
