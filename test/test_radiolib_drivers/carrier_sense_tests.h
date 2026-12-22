@@ -1,13 +1,17 @@
 #pragma once
 
 // SPI byte-level verification of G/FSK carrier-sense enter/exit, standbyForCarrierSense(),
-// preambleHoldPeekable() bypass, and getCurrentRSSI() skipReceive across all 5 radio families:
-// SX126x, LR11x0, LR2021, RF95 (SX127x), and SX128x.
+// preambleHoldPeekable() bypass, getCurrentRSSI() skipReceive across all 5 radio families
+// (SX126x, LR11x0, LR2021, RF95/SX127x, SX128x), exitCarrierSense(bool rearmRx) standby-to-TX
+// handoff (zero throwaway SET_RX before SET_TX), RadioLibInterface::onNotify(TRANSMIT_DELAY_COMPLETED)
+// pipeline ordering (beforeTransmit -> isChannelActive -> checkCarrierSense -> startSend) and
+// abort recovery, plus LR20x0Interface::endGfskCarrierSense() RX FIFO flush.
 
 #include "RecordingHal.h"
 #include "RecordingLockingHal.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
+#include "airtime.h"
 #include "lr11x0_tests.h"
 #include "lr20x0_interface_tests.h"
 #include "mesh/LR1121Interface.h"
@@ -15,11 +19,13 @@
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
 #include "mesh/RF95Interface.h"
+#include "mesh/RadioTxHook.h"
 #include "mesh/SX1262Interface.h"
 #include "mesh/SX1280Interface.h"
 #include "support/MockMeshService.h"
 #include "sx126x_tests.h"
 #include "sx128x_tests.h"
+#include <string>
 
 namespace carrier_sense_test
 {
@@ -36,6 +42,31 @@ inline bool hasTxPrefix(const RecordingHal &hal, const std::vector<uint8_t> &pre
     return hal.first(prefix) != nullptr;
 }
 
+inline void ensureAirTime()
+{
+    if (!airTime) {
+        static AirTime *testAirTime = new AirTime();
+        airTime = testAirTime;
+    }
+}
+
+inline meshtastic_MeshPacket *allocTestTxPacket(uint32_t id)
+{
+    meshtastic_MeshPacket *p = packetPool.allocZeroed();
+    TEST_ASSERT_NOT_NULL(p);
+    p->from = 0x11223344;
+    p->to = NODENUM_BROADCAST;
+    p->id = id;
+    p->channel = 0;
+    p->hop_limit = 3;
+    p->hop_start = 3;
+    p->which_payload_variant = meshtastic_MeshPacket_encrypted_tag;
+    p->encrypted.size = 16;
+    for (pb_size_t i = 0; i < p->encrypted.size; ++i)
+        p->encrypted.bytes[i] = static_cast<uint8_t>(0xA0 + i);
+    return p;
+}
+
 // ---------------------------------------------------------------------------
 // 1. SX126x (SX1262Interface)
 // ---------------------------------------------------------------------------
@@ -45,8 +76,11 @@ class TestSx1262Interface : public SX1262Interface
   public:
     explicit TestSx1262Interface(RecordingLockingHal *hal) : SX1262Interface(hal, 1, 7, RADIOLIB_NC, 2) { sx126xFraming(module); }
 
+    using RadioLibInterface::detachSentPacket;
     using RadioLibInterface::enterCarrierSense;
     using RadioLibInterface::exitCarrierSense;
+    using RadioLibInterface::finishSentPacket;
+    using RadioLibInterface::startSend;
     using SX126xInterface::getCurrentRSSI;
     using SX126xInterface::standbyForCarrierSense;
 
@@ -59,17 +93,35 @@ class TestSx1262Interface : public SX1262Interface
         cr = 5;
         power = 10;
         preambleLength = 16;
+        disabled = false;
+        rxOffline = false;
         isReceiving = true;
         inCarrierSense = false;
-        sendingPacket = nullptr;
+        carrierSenseSeqHeld = false;
+#if HAS_LORA_FEM
+        femLnaBypassedForCs = false;
+#endif
+        if (sendingPacket) {
+            ensureAirTime();
+            finishSentPacket(detachSentPacket(false));
+        }
         preambleHoldStart = 0;
         preambleHoldHeaderSeen = false;
         (void)chip.setFrequency(922.8f, true);
         hal.transactions.clear();
     }
 
+    void cleanupSentPacket()
+    {
+        if (sendingPacket) {
+            ensureAirTime();
+            finishSentPacket(detachSentPacket(false));
+        }
+    }
+
     bool getIsReceiving() const { return isReceiving; }
     bool getInCarrierSense() const { return inCarrierSense; }
+    meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
     void schedulePendingNotify() { notify(TRANSMIT_DELAY_COMPLETED, true); }
     void clearPendingNotify() { checkNotification(); }
     uint32_t onNotifyCount = 0;
@@ -236,6 +288,88 @@ inline void test_sx126x_standbyForCarrierSense_avoids_reentrant_notify()
     TEST_ASSERT_FALSE(iface.getIsReceiving());
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, hal.count({RADIOLIB_SX126X_CMD_SET_STANDBY}));
     iface.clearPendingNotify();
+}
+
+inline void test_sx126x_exitCarrierSense_rearmRx_false_vs_true()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = sx126xInterface(hal);
+    config.lora.sx126x_rx_boosted_gain = true;
+
+    // 1. exitCarrierSense(false): restores LoRa mode, params, Rx boost, and 0x8B5 WITHOUT emitting SET_RX
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    hal.transactions.clear();
+    iface.exitCarrierSense(false);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_FALSE(iface.getIsReceiving());
+
+    const auto *loraPktType = hal.first({RADIOLIB_SX126X_CMD_SET_PACKET_TYPE});
+    TEST_ASSERT_NOT_NULL(loraPktType);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX126X_PACKET_TYPE_LORA, (*loraPktType)[1]);
+
+    const auto *rxGainOn = findWriteReg16(hal, RADIOLIB_SX126X_CMD_WRITE_REGISTER, RADIOLIB_SX126X_REG_RX_GAIN);
+    TEST_ASSERT_NOT_NULL(rxGainOn);
+    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX126X_RX_GAIN_BOOSTED, (*rxGainOn)[3]);
+
+    const auto *reg8B5 = findWriteReg16(hal, RADIOLIB_SX126X_CMD_WRITE_REGISTER, 0x08B5);
+    TEST_ASSERT_NOT_NULL(reg8B5);
+    TEST_ASSERT_EQUAL_HEX8(0x01, (*reg8B5)[3] & 0x01);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count({RADIOLIB_SX126X_CMD_SET_RX}),
+                                     "exitCarrierSense(false) must not emit throwaway SET_RX");
+
+    // 2. exitCarrierSense(true): emits SET_RX and sets isReceiving == true
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    hal.transactions.clear();
+    iface.exitCarrierSense(true);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    TEST_ASSERT_TRUE(hasTxPrefix(hal, {RADIOLIB_SX126X_CMD_SET_RX, 0xFF, 0xFF, 0xFF}));
+}
+
+inline void test_sx126x_exitCarrierSense_no_setRx_before_startSend_spi()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = sx126xInterface(hal);
+    ensureAirTime();
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.tx_enabled = true;
+    config.lora.sx126x_rx_boosted_gain = true;
+    initRegion();
+
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    hal.transactions.clear();
+
+    iface.exitCarrierSense(false);
+    meshtastic_MeshPacket *pkt = allocTestTxPacket(0x5201);
+    TEST_ASSERT_TRUE(iface.startSend(pkt));
+    TEST_ASSERT_EQUAL_PTR(pkt, iface.getSendingPacket());
+
+    // Locate SET_PACKET_TYPE(LORA) and SET_TX; assert zero SET_RX between them
+    size_t pktTypeLoraIdx = hal.transactions.size();
+    size_t setTxIdx = hal.transactions.size();
+    for (size_t i = 0; i < hal.transactions.size(); ++i) {
+        const auto &t = hal.transactions[i];
+        if (pktTypeLoraIdx == hal.transactions.size() && t.size() >= 2 && t[0] == RADIOLIB_SX126X_CMD_SET_PACKET_TYPE &&
+            t[1] == RADIOLIB_SX126X_PACKET_TYPE_LORA) {
+            pktTypeLoraIdx = i;
+        }
+        if (pktTypeLoraIdx < hal.transactions.size() && !t.empty() && t[0] == RADIOLIB_SX126X_CMD_SET_TX) {
+            setTxIdx = i;
+            break;
+        }
+    }
+
+    TEST_ASSERT_LESS_THAN_UINT32(hal.transactions.size(), pktTypeLoraIdx);
+    TEST_ASSERT_LESS_THAN_UINT32(hal.transactions.size(), setTxIdx);
+    TEST_ASSERT_LESS_THAN_UINT32(setTxIdx, pktTypeLoraIdx);
+
+    for (size_t i = pktTypeLoraIdx; i <= setTxIdx; ++i) {
+        TEST_ASSERT_TRUE_MESSAGE(hal.transactions[i].empty() || hal.transactions[i][0] != RADIOLIB_SX126X_CMD_SET_RX,
+                                 "SET_RX must not appear between SET_PACKET_TYPE(LORA) and SET_TX");
+    }
+
+    iface.cleanupSentPacket();
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +572,38 @@ inline void test_lr20x0_carrier_sense_enter_exit_and_rssi_skip_receive()
     TEST_ASSERT_NOT_NULL(rxPathOn);
     TEST_ASSERT_EQUAL_UINT8(7, (*rxPathOn)[3]);
 
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, hal.count(op16(RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO)),
+                                     "endGfskCarrierSense must clear G/FSK RX FIFO");
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, hal.count(op16(RADIOLIB_LR2021_CMD_SET_RX)));
+}
+
+inline void test_lr20x0_exitCarrierSense_clears_rx_fifo_and_respects_rearmRx()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = lr20x0Interface(hal);
+    hal.reply({0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 0x00, {0x04, 0x04});
+    iface.setModemForCarrierSense(922.8f, 125.0f, 9, 5);
+    config.lora.sx126x_rx_boosted_gain = false;
+
+    // 1. exitCarrierSense(false): clears RX FIFO and restores LoRa without SET_RX
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    hal.transactions.clear();
+    iface.exitCarrierSense(false);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_FALSE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT32(1, hal.count(op16(RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO)));
+    const auto *loraPktType = hal.first(op16(RADIOLIB_LR2021_CMD_SET_PACKET_TYPE));
+    TEST_ASSERT_NOT_NULL(loraPktType);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_LR2021_PACKET_TYPE_LORA, (*loraPktType)[2]);
+    TEST_ASSERT_EQUAL_UINT32(0, hal.count(op16(RADIOLIB_LR2021_CMD_SET_RX)));
+
+    // 2. exitCarrierSense(true): clears RX FIFO, restores LoRa, and re-arms SET_RX
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    hal.transactions.clear();
+    iface.exitCarrierSense(true);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT32(1, hal.count(op16(RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO)));
     TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, hal.count(op16(RADIOLIB_LR2021_CMD_SET_RX)));
 }
 
@@ -756,15 +922,28 @@ class FakeCarrierSenseInterface : public RadioLibInterface
         preambleLength = 16;
     }
 
+    using RadioLibInterface::detachSentPacket;
+    using RadioLibInterface::finishSentPacket;
+    using RadioLibInterface::onNotify;
+    using RadioLibInterface::startSend;
+
     bool activeRx = false;
     bool irqPending = false;
     int16_t standbyReturn = RADIOLIB_ERR_NONE;
     bool beginGfskReturn = true;
+    bool channelActiveReturn = false;
+    int16_t launchTransmitReturn = RADIOLIB_ERR_NONE;
 
     uint32_t standbyCalls = 0;
     uint32_t beginGfskCalls = 0;
     uint32_t endGfskCalls = 0;
     uint32_t startReceiveCalls = 0;
+    uint32_t isChannelActiveCalls = 0;
+    uint32_t startSendCalls = 0;
+    uint32_t launchTransmitCalls = 0;
+    uint32_t exitCarrierSenseCalls = 0;
+    bool lastExitRearmRx = true;
+    std::vector<std::string> *eventLog = nullptr;
 
     void resetState()
     {
@@ -772,45 +951,115 @@ class FakeCarrierSenseInterface : public RadioLibInterface
         irqPending = false;
         standbyReturn = RADIOLIB_ERR_NONE;
         beginGfskReturn = true;
+        channelActiveReturn = false;
+        launchTransmitReturn = RADIOLIB_ERR_NONE;
         standbyCalls = 0;
         beginGfskCalls = 0;
         endGfskCalls = 0;
         startReceiveCalls = 0;
+        isChannelActiveCalls = 0;
+        startSendCalls = 0;
+        launchTransmitCalls = 0;
+        exitCarrierSenseCalls = 0;
+        lastExitRearmRx = true;
+        eventLog = nullptr;
+        disabled = false;
+        rxOffline = false;
         isReceiving = true;
         inCarrierSense = false;
+        carrierSenseSeqHeld = false;
+#if HAS_LORA_FEM
+        femLnaBypassedForCs = false;
+#endif
         sendingPacket = nullptr;
         preambleHoldStart = 0;
         preambleHoldHeaderSeen = false;
     }
 
     void setSendingPacket(meshtastic_MeshPacket *p) { sendingPacket = p; }
+    meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
+    void cleanupSentPacket()
+    {
+        if (sendingPacket) {
+            ensureAirTime();
+            finishSentPacket(detachSentPacket(false));
+        }
+    }
     void setPreambleHold(uint32_t startMs, bool headerSeen)
     {
         preambleHoldStart = startMs;
         preambleHoldHeaderSeen = headerSeen;
     }
     bool getInCarrierSense() const { return inCarrierSense; }
+    bool getIsReceiving() const { return isReceiving; }
+#if HAS_LORA_FEM
+    bool getFemLnaBypassedForCs() const { return femLnaBypassedForCs; }
+    void setFemLnaBypassedForCsForTest(bool val) { femLnaBypassedForCs = val; }
+#endif
     bool isPeekable() { return preambleHoldPeekable(); }
+    int32_t stepOnce() { return runOnce(); }
+    bool isNotifyScheduled() const { return enabled; }
+    unsigned long getScheduledIntervalMs() const { return interval; }
 
     bool isIRQPending() override { return irqPending; }
     bool isActivelyReceiving() override { return activeRx; }
-    bool isChannelActive() override { return false; }
+    bool isChannelActive() override
+    {
+        isChannelActiveCalls++;
+        if (eventLog)
+            eventLog->push_back("isChannelActive");
+        return channelActiveReturn;
+    }
     int16_t getCurrentRSSI() override { return -100; }
     uint32_t getPacketTime(uint32_t, bool) override { return 159; }
     void addReceiveMetadata(meshtastic_MeshPacket *) override {}
     void setRadioIsr(void (*)()) override {}
     void clearRadioIsr() override {}
 
+    bool enterCarrierSense(float targetDscBwKHz) override
+    {
+        if (eventLog)
+            eventLog->push_back("enterCarrierSense");
+        return RadioLibInterface::enterCarrierSense(targetDscBwKHz);
+    }
+
+    void exitCarrierSense(bool rearmRx = true) override
+    {
+        exitCarrierSenseCalls++;
+        lastExitRearmRx = rearmRx;
+        if (eventLog)
+            eventLog->push_back(rearmRx ? "exitCarrierSense(true)" : "exitCarrierSense(false)");
+        RadioLibInterface::exitCarrierSense(rearmRx);
+    }
+
     void startReceive() override
     {
         startReceiveCalls++;
+        if (eventLog)
+            eventLog->push_back("startReceive");
         RadioLibInterface::startReceive();
     }
 
   protected:
+    bool startSend(meshtastic_MeshPacket *txp) override
+    {
+        startSendCalls++;
+        if (eventLog)
+            eventLog->push_back("startSend");
+        return RadioLibInterface::startSend(txp);
+    }
+    int16_t launchTransmit(size_t) override
+    {
+        launchTransmitCalls++;
+        if (eventLog)
+            eventLog->push_back("launchTransmit");
+        return launchTransmitReturn;
+    }
     int16_t standbyForCarrierSense() override
     {
         standbyCalls++;
+        if (standbyReturn == RADIOLIB_ERR_NONE)
+            isReceiving = false;
         return standbyReturn;
     }
     bool beginGfskCarrierSense(float) override
@@ -968,6 +1217,279 @@ inline void test_radiolib_enterCarrierSense_reentrancy_and_exit_noop()
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    iface.setSendingPacket(nullptr);
+}
+
+inline void test_radiolib_exitCarrierSense_rearmRx_false_vs_true()
+{
+    auto &iface = fakeCsInterface();
+
+    // exitCarrierSense(false): restores LoRa (endGfskCalls=1) without calling startReceive()
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.getInCarrierSense());
+    TEST_ASSERT_FALSE(iface.getIsReceiving());
+    iface.exitCarrierSense(false);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_FALSE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT32(1, iface.endGfskCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, iface.startReceiveCalls);
+
+    // exitCarrierSense(true): restores LoRa and re-arms RX (startReceiveCalls=1, isReceiving=true)
+    iface.resetState();
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    iface.exitCarrierSense(true);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT32(1, iface.endGfskCalls);
+    TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
+}
+
+// Helper RadioTxHook for RadioLibInterface::onNotify(TRANSMIT_DELAY_COMPLETED) pipeline tests.
+class PipelineOrderTestHook : public RadioTxHook
+{
+  public:
+    PreTxAction csAction = PRETX_SEND;
+    uint32_t deferDelayMs = 0;
+    bool enterAndExitCs = false;
+    bool exitRearmRx = false;
+    uint32_t beforeCalls = 0;
+    uint32_t checkCsCalls = 0;
+    uint32_t packetReleasedCalls = 0;
+    const meshtastic_MeshPacket *lastReleasedPacket = nullptr;
+    std::vector<std::string> *log = nullptr;
+
+    PipelineOrderTestHook() : RadioTxHook(HookOrder::Tail, /*isCarrierSense=*/true) {}
+
+    PreTxAction beforeTransmit(RadioInterface *, meshtastic_MeshPacket *) override
+    {
+        beforeCalls++;
+        if (log)
+            log->push_back("beforeTransmit");
+        return PRETX_SEND;
+    }
+
+    PreTxAction checkCarrierSense(RadioInterface *iface, meshtastic_MeshPacket *) override
+    {
+        checkCsCalls++;
+        if (log)
+            log->push_back("checkCarrierSense");
+        if (enterAndExitCs && iface) {
+            if (!iface->enterCarrierSense(200.0f))
+                return PRETX_DEFER;
+            iface->exitCarrierSense(exitRearmRx);
+        }
+        return csAction;
+    }
+
+    uint32_t getDeferDelayMs(uint32_t) const override { return deferDelayMs; }
+
+    void packetReleased(RadioInterface *, const meshtastic_MeshPacket *p) override
+    {
+        packetReleasedCalls++;
+        lastReleasedPacket = p;
+        if (log)
+            log->push_back("packetReleased");
+    }
+};
+
+inline void test_radiolib_onNotify_transmit_delay_pipeline_order()
+{
+    ensureAirTime();
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.tx_enabled = true;
+    initRegion();
+
+    // 1. CAD busy -> checkCarrierSense() skipped, rearmReceive() runs, packet stays queued
+    {
+        auto &iface = fakeCsInterface();
+        std::vector<std::string> events;
+        iface.eventLog = &events;
+        iface.channelActiveReturn = true;
+
+        PipelineOrderTestHook hook;
+        hook.log = &events;
+
+        meshtastic_MeshPacket *pkt = allocTestTxPacket(0x6101);
+        Time::setTestMillis(1000);
+        TEST_ASSERT_EQUAL(ERRNO_OK, iface.send(pkt));
+        iface.stepOnce();
+
+        TEST_ASSERT_EQUAL_UINT32(1, hook.beforeCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.isChannelActiveCalls);
+        TEST_ASSERT_EQUAL_UINT32(0, hook.checkCsCalls);
+        TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
+        TEST_ASSERT_EQUAL_UINT32(0, iface.startSendCalls);
+        TEST_ASSERT_TRUE(iface.getIsReceiving());
+        TEST_ASSERT_TRUE(iface.findInTxQueue(pkt->from, pkt->id));
+        TEST_ASSERT_TRUE(iface.cancelSending(pkt->from, pkt->id));
+    }
+
+    // 2. CAD free + LBT busy (PRETX_DEFER) -> startSend() skipped, exitCarrierSense(true) re-arms RX, defer scheduled
+    {
+        auto &iface = fakeCsInterface();
+        std::vector<std::string> events;
+        iface.eventLog = &events;
+        iface.channelActiveReturn = false;
+
+        PipelineOrderTestHook hook;
+        hook.log = &events;
+        hook.enterAndExitCs = true;
+        hook.exitRearmRx = true;
+        hook.csAction = RadioTxHook::PRETX_DEFER;
+        hook.deferDelayMs = 300;
+
+        meshtastic_MeshPacket *pkt = allocTestTxPacket(0x6102);
+        Time::setTestMillis(2000);
+        TEST_ASSERT_EQUAL(ERRNO_OK, iface.send(pkt));
+        iface.stepOnce();
+
+        TEST_ASSERT_EQUAL_UINT32(6, events.size());
+        TEST_ASSERT_EQUAL_STRING("beforeTransmit", events[0].c_str());
+        TEST_ASSERT_EQUAL_STRING("isChannelActive", events[1].c_str());
+        TEST_ASSERT_EQUAL_STRING("checkCarrierSense", events[2].c_str());
+        TEST_ASSERT_EQUAL_STRING("enterCarrierSense", events[3].c_str());
+        TEST_ASSERT_EQUAL_STRING("exitCarrierSense(true)", events[4].c_str());
+        TEST_ASSERT_EQUAL_STRING("startReceive", events[5].c_str());
+        TEST_ASSERT_EQUAL_UINT32(0, iface.startSendCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls); // exitCarrierSense(true) armed RX; no duplicate rearmReceive()
+        TEST_ASSERT_TRUE(iface.getIsReceiving());
+        TEST_ASSERT_TRUE(iface.isNotifyScheduled());
+        TEST_ASSERT_EQUAL_UINT32(300, iface.getScheduledIntervalMs());
+        TEST_ASSERT_TRUE(iface.findInTxQueue(pkt->from, pkt->id));
+        TEST_ASSERT_TRUE(iface.cancelSending(pkt->from, pkt->id));
+    }
+
+    // 3. CAD free + LBT clear (PRETX_SEND) -> exitCarrierSense(false) skips startReceive(), startSend() runs immediately
+    {
+        auto &iface = fakeCsInterface();
+        std::vector<std::string> events;
+        iface.eventLog = &events;
+        iface.channelActiveReturn = false;
+
+        PipelineOrderTestHook hook;
+        hook.log = &events;
+        hook.enterAndExitCs = true;
+        hook.exitRearmRx = false;
+        hook.csAction = RadioTxHook::PRETX_SEND;
+
+        meshtastic_MeshPacket *pkt = allocTestTxPacket(0x6103);
+        Time::setTestMillis(3000);
+        TEST_ASSERT_EQUAL(ERRNO_OK, iface.send(pkt));
+        iface.stepOnce();
+
+        TEST_ASSERT_EQUAL_UINT32(7, events.size());
+        TEST_ASSERT_EQUAL_STRING("beforeTransmit", events[0].c_str());
+        TEST_ASSERT_EQUAL_STRING("isChannelActive", events[1].c_str());
+        TEST_ASSERT_EQUAL_STRING("checkCarrierSense", events[2].c_str());
+        TEST_ASSERT_EQUAL_STRING("enterCarrierSense", events[3].c_str());
+        TEST_ASSERT_EQUAL_STRING("exitCarrierSense(false)", events[4].c_str());
+        TEST_ASSERT_EQUAL_STRING("startSend", events[5].c_str());
+        TEST_ASSERT_EQUAL_STRING("launchTransmit", events[6].c_str());
+        TEST_ASSERT_EQUAL_UINT32(0, iface.startReceiveCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startSendCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.launchTransmitCalls);
+        TEST_ASSERT_FALSE(iface.lastExitRearmRx);
+        TEST_ASSERT_FALSE(iface.getIsReceiving());
+        TEST_ASSERT_EQUAL_PTR(pkt, iface.getSendingPacket());
+        TEST_ASSERT_FALSE(iface.findInTxQueue(pkt->from, pkt->id));
+        iface.cleanupSentPacket();
+    }
+
+    // 4. checkCarrierSense() returns PRETX_DROP -> packet dequeued/released, rearmReceive() runs, startSend() skipped
+    {
+        auto &iface = fakeCsInterface();
+        std::vector<std::string> events;
+        iface.eventLog = &events;
+        iface.channelActiveReturn = false;
+
+        PipelineOrderTestHook hook;
+        hook.log = &events;
+        hook.csAction = RadioTxHook::PRETX_DROP;
+
+        meshtastic_MeshPacket *pkt = allocTestTxPacket(0x6104);
+        const NodeNum dropFrom = pkt->from;
+        const PacketId dropId = pkt->id;
+        Time::setTestMillis(4000);
+        TEST_ASSERT_EQUAL(ERRNO_OK, iface.send(pkt));
+        iface.stepOnce();
+
+        TEST_ASSERT_EQUAL_UINT32(1, hook.packetReleasedCalls);
+        TEST_ASSERT_EQUAL_PTR(pkt, hook.lastReleasedPacket);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
+        TEST_ASSERT_EQUAL_UINT32(0, iface.startSendCalls);
+        TEST_ASSERT_TRUE(iface.getIsReceiving());
+        TEST_ASSERT_FALSE(iface.findInTxQueue(dropFrom, dropId));
+        TEST_ASSERT_NULL(iface.getSendingPacket());
+    }
+
+    // 5a. startSend() abort (!config.lora.tx_enabled) after exitCarrierSense(false) -> restores RX unconditionally
+    {
+        auto &iface = fakeCsInterface();
+        std::vector<std::string> events;
+        iface.eventLog = &events;
+
+        PipelineOrderTestHook hook;
+        hook.log = &events;
+        hook.enterAndExitCs = true;
+        hook.exitRearmRx = false;
+        hook.csAction = RadioTxHook::PRETX_SEND;
+
+        config.lora.tx_enabled = true;
+        meshtastic_MeshPacket *pkt = allocTestTxPacket(0x6105);
+        Time::setTestMillis(5000);
+        TEST_ASSERT_EQUAL(ERRNO_OK, iface.send(pkt));
+        config.lora.tx_enabled = false;
+#if HAS_LORA_FEM
+        iface.setFemLnaBypassedForCsForTest(true);
+#endif
+        iface.stepOnce();
+
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startSendCalls);
+        TEST_ASSERT_EQUAL_UINT32(0, iface.launchTransmitCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, hook.packetReleasedCalls);
+        TEST_ASSERT_TRUE(iface.getIsReceiving());
+        TEST_ASSERT_NULL(iface.getSendingPacket());
+#if HAS_LORA_FEM
+        TEST_ASSERT_FALSE(iface.getFemLnaBypassedForCs());
+#endif
+        config.lora.tx_enabled = true;
+    }
+
+    // 5b. startSend() abort (SPI error in launchTransmit) after exitCarrierSense(false) -> restores RX unconditionally
+    {
+        auto &iface = fakeCsInterface();
+        std::vector<std::string> events;
+        iface.eventLog = &events;
+        iface.launchTransmitReturn = RADIOLIB_ERR_SPI_CMD_FAILED;
+
+        PipelineOrderTestHook hook;
+        hook.log = &events;
+        hook.enterAndExitCs = true;
+        hook.exitRearmRx = false;
+        hook.csAction = RadioTxHook::PRETX_SEND;
+
+        meshtastic_MeshPacket *pkt = allocTestTxPacket(0x6106);
+        Time::setTestMillis(6000);
+        TEST_ASSERT_EQUAL(ERRNO_OK, iface.send(pkt));
+#if HAS_LORA_FEM
+        iface.setFemLnaBypassedForCsForTest(true);
+#endif
+        iface.stepOnce();
+
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startSendCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.launchTransmitCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
+        TEST_ASSERT_EQUAL_UINT32(1, hook.packetReleasedCalls);
+        TEST_ASSERT_TRUE(iface.getIsReceiving());
+        TEST_ASSERT_NULL(iface.getSendingPacket());
+#if HAS_LORA_FEM
+        TEST_ASSERT_FALSE(iface.getFemLnaBypassedForCs());
+#endif
+    }
+
+    Time::useRealClock();
 }
 
 } // namespace carrier_sense_test
@@ -980,6 +1502,8 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_sx126x_carrier_sense_clamped_rxbw);
     RUN_TEST(test_sx126x_beginGfsk_halfway_failure_rolls_back_to_lora_rx);
     RUN_TEST(test_sx126x_standbyForCarrierSense_avoids_reentrant_notify);
+    RUN_TEST(test_sx126x_exitCarrierSense_rearmRx_false_vs_true);
+    RUN_TEST(test_sx126x_exitCarrierSense_no_setRx_before_startSend_spi);
 
     RUN_TEST(test_lr11x0_carrier_sense_enter_exit_and_rssi_skip_receive);
     RUN_TEST(test_lr11x0_carrier_sense_400khz_rxbw);
@@ -998,6 +1522,8 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_radiolib_enterCarrierSense_non_peekable_active_rx_bails_out);
     RUN_TEST(test_radiolib_enterCarrierSense_preambleHoldPeekable_bypass);
     RUN_TEST(test_radiolib_enterCarrierSense_reentrancy_and_exit_noop);
+    RUN_TEST(test_radiolib_exitCarrierSense_rearmRx_false_vs_true);
+    RUN_TEST(test_radiolib_onNotify_transmit_delay_pipeline_order);
 }
 
 static void runLr20x0CarrierSenseDriverTests()
@@ -1006,4 +1532,5 @@ static void runLr20x0CarrierSenseDriverTests()
     RUN_TEST(test_lr20x0_carrier_sense_enter_exit_and_rssi_skip_receive);
     RUN_TEST(test_lr20x0_carrier_sense_400khz_rxbw);
     RUN_TEST(test_lr20x0_carrier_sense_clamped_rxbw);
+    RUN_TEST(test_lr20x0_exitCarrierSense_clears_rx_fifo_and_respects_rearmRx);
 }
