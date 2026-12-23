@@ -43,6 +43,13 @@ void c6l_init();
 #define SX126X_DIO2_AS_RF_SWITCH
 #define SX126X_DIO3_TCXO_VOLTAGE 3.0
 
+// JP Giteki limits (MIC 211-250603, ATC Report 2504U29565E-RF-07C: 922.0-923.4 MHz, 125/500 kHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 921.9f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.5f
+#define JP_GITEKI_ALLOWED_BW_MASK 0x0Au // 125 kHz (bit 1) | 500 kHz (bit 3)
+#define JP_GITEKI_MAX_BONDED_UNITS 3u
+#define JP_GITEKI_ALLOWED_UNIT_MASK 0x05u // 1 unit (bit 0) | 3 units (bit 2)
+
 #define USE_SPISSD1306
 #define DISPLAY_FORCE_SMALL_FONTS
 #define SSD1306_NSS 6 // CS
