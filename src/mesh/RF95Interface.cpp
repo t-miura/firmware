@@ -4,6 +4,7 @@
 #include "RadioLibRF95.h"
 #include "configuration.h"
 #include "error.h"
+#include "regulatory/GfskCarrierSenseBw.h"
 
 #if ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -357,6 +358,116 @@ void RF95Interface::setStandby()
     assert(err == RADIOLIB_ERR_NONE);
 }
 
+int16_t RF95Interface::standbyForCarrierSense()
+{
+    if (!lora)
+        return RADIOLIB_ERR_CHIP_NOT_FOUND;
+
+    int16_t err = lora->standby();
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_ERROR("RF95 standby %s%d", radioLibErr, err);
+
+    isReceiving = false;
+    disableInterrupt();
+    completeSending();
+    RadioLibInterface::setStandby();
+    return err;
+}
+
+bool RF95Interface::beginGfskCarrierSense(float targetDscBwKHz)
+{
+    if (!lora)
+        return false;
+
+    const GfskRxBwSelection bwSel = selectSx127xFskRxBwSsb(targetDscBwKHz);
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
+        LOG_WARN("JP LBT: requested %.1f kHz FSK RX BW clamped to SX127x max %.1f kHz DSB", targetDscBwKHz,
+                 bwSel.effectiveDscKHz);
+    }
+
+    savedRegLna = module.SPIreadRegister(RADIOLIB_SX127X_REG_LNA);
+
+    // Switch modem via RegOpMode sleep->FSK->standby (checkMask 0xF7 because LowFrequencyModeOn resets on switch).
+    int16_t err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_SLEEP, 2, 0);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_FSK_OOK, 7, 7, 5, 0xF7);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_STANDBY, 2, 0);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_LNA, RADIOLIB_SX127X_LNA_BOOST_OFF, 1, 0);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_RX_CONFIG, RADIOLIB_SX127X_AGC_AUTO_ON, 3, 3);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_PREAMBLE_DETECT, RADIOLIB_SX127X_PREAMBLE_DETECTOR_OFF, 7, 7);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->clearIrqFlags(RADIOLIB_SX127X_FLAGS_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setAFC(false);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setAFCAGCTrigger(RADIOLIB_SX127X_RX_TRIGGER_RSSI_INTERRUPT);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setFrequency(getFreq());
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setBitRate(50.0f);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setFrequencyDeviation(25.0f);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_RX_BW, bwSel.regValue, 4, 0);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setRSSIConfig(2, 0);
+
+    if (err == RADIOLIB_ERR_NONE) {
+        setTransmitEnable(false);
+        module.setRfSwitchState(Module::MODE_RX);
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_RX, 2, 0, 5, 0xFE);
+    }
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("RF95 beginGfskCarrierSense %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
+
+bool RF95Interface::endGfskCarrierSense()
+{
+    if (!lora)
+        return false;
+
+    (void)standbyForCarrierSense();
+    lora->clearIrqFlags(RADIOLIB_SX127X_FLAGS_ALL);
+
+    int16_t err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_SLEEP, 2, 0);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_LORA, 7, 7, 5, 0xF7);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_STANDBY, 2, 0);
+
+    // Registers 0x0D..0x13 are shared between FSK and LoRa, so clear LoRa RegIrqFlags after switching back.
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->clearIrqFlags(RADIOLIB_SX127X_FLAGS_ALL);
+
+    module.SPIwriteRegister(RADIOLIB_SX127X_REG_LNA, savedRegLna);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->setCRC(true);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora->invertIQ(false);
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("RF95 endGfskCarrierSense %s%d, re-init", radioLibErr, err);
+        if (!recoverChipStateLoss()) {
+            LOG_ERROR("RF95 carrier-sense recovery failed %s%d", radioLibErr, err);
+            return false;
+        }
+    }
+    return true;
+}
+
 /** We override to turn on transmitter power as needed.
  */
 void RF95Interface::configHardwareForSend()
@@ -444,7 +555,7 @@ bool RF95Interface::sleep()
 
 int16_t RF95Interface::getCurrentRSSI()
 {
-    float rssi = lora->getRSSI(false);
+    float rssi = lora->getRSSI(false, inCarrierSense);
     return (int16_t)round(rssi);
 }
 #endif
