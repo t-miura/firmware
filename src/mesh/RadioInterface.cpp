@@ -50,6 +50,14 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_EU_868[] = {
     PRESET(LONG_FAST),  PRESET(LONG_SLOW),  PRESET(MEDIUM_SLOW),   PRESET(MEDIUM_FAST),
     PRESET(SHORT_SLOW), PRESET(SHORT_FAST), PRESET(LONG_MODERATE), MODEM_PRESET_END};
 
+static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP[] = {
+    PRESET(LONG_FAST),   PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST),  PRESET(SHORT_SLOW), PRESET(SHORT_FAST),
+    PRESET(SHORT_TURBO), PRESET(LONG_TURBO),  PRESET(MEDIUM_TURBO), MODEM_PRESET_END};
+
+// Presets retired from JP by ARIB STD-T108 (4 s max airtime): migrated to defaultPreset at INFO.
+static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP_RETIRED[] = {PRESET(LONG_SLOW), PRESET(LONG_MODERATE),
+                                                                              MODEM_PRESET_END};
+
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_UNDEF[] = {PRESET(LONG_FAST), MODEM_PRESET_END};
 
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_LITE[] = {PRESET(LITE_FAST), PRESET(LITE_SLOW), MODEM_PRESET_END};
@@ -88,18 +96,18 @@ static bool isSwappableEuRegion(meshtastic_Config_LoRaConfig_RegionCode code)
 }
 
 // Region profiles: bundle preset list + regulatory parameters shared across regions
-// presets, spacing, padding, unitChannelMHz, audio, licensed, text throttle, position throttle, telemetry throttle
-const RegionProfile PROFILE_STD = {PRESETS_STD, 0, 0, 0, true, false, 0, 1, 1};
-// ARIB STD-T108: 200 kHz unit-channel raster (preset list narrowed in #11566)
-const RegionProfile PROFILE_JP = {PRESETS_STD, 0, 0, 0.2f, true, false, 0, 1, 1};
-const RegionProfile PROFILE_EU868 = {PRESETS_EU_868, 0, 0, 0, false, false, 0, 1, 1};
-const RegionProfile PROFILE_UNDEF = {PRESETS_UNDEF, 0, 0, 0, true, false, 0, 1, 1};
-const RegionProfile PROFILE_LITE = {PRESETS_LITE, 0.4, 0.0375f, 0, false, false, 0, 10, 10};
-const RegionProfile PROFILE_NARROW = {PRESETS_NARROW, 0, 0.0104f, 0, true, false, 0, 1, 1};
+// presets, retiredPresets, spacing, padding, unitChannelMHz, audio, licensed, text throttle, position throttle, telemetry throttle
+const RegionProfile PROFILE_STD = {PRESETS_STD, nullptr, 0, 0, 0, true, false, 0, 1, 1};
+// ARIB STD-T108: 200 kHz unit-channel raster and JP-compliant preset list
+const RegionProfile PROFILE_JP = {PRESETS_JP, PRESETS_JP_RETIRED, 0, 0, 0.2f, true, false, 0, 1, 1};
+const RegionProfile PROFILE_EU868 = {PRESETS_EU_868, nullptr, 0, 0, 0, false, false, 0, 1, 1};
+const RegionProfile PROFILE_UNDEF = {PRESETS_UNDEF, nullptr, 0, 0, 0, true, false, 0, 1, 1};
+const RegionProfile PROFILE_LITE = {PRESETS_LITE, nullptr, 0.4, 0.0375f, 0, false, false, 0, 10, 10};
+const RegionProfile PROFILE_NARROW = {PRESETS_NARROW, nullptr, 0, 0.0104f, 0, true, false, 0, 1, 1};
 // Ham '20kHz' profile. 15.6kHz bandwidth coerced to 20kHz via padding.
-const RegionProfile PROFILE_HAM_20KHZ = {PRESETS_TINY, 0, 0.0022f, 0, false, true, 0, 2, 2};
+const RegionProfile PROFILE_HAM_20KHZ = {PRESETS_TINY, nullptr, 0, 0.0022f, 0, false, true, 0, 2, 2};
 // Ham '100kHz' profile. 62.5kHz bandwidth coerced to 100kHz via padding.
-const RegionProfile PROFILE_HAM_100KHZ = {PRESETS_NARROW, 0, 0.01875f, 0, false, true, 0, 1, 1};
+const RegionProfile PROFILE_HAM_100KHZ = {PRESETS_NARROW, nullptr, 0, 0.01875f, 0, false, true, 0, 1, 1};
 
 Observable<uint32_t> RadioInterface::loraRxPacketObservable;
 
@@ -1361,20 +1369,38 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
         }
         if (!preset_valid) {
             const char *defaultName = DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true);
+            // A preset retired from this region's profile is an expected upgrade migration, not a fault.
+            const bool retired = newRegion->retiresPreset(loraConfig.modem_preset);
             if (clamp) {
+                // Capture the outgoing preset's slot count (including pre-ARIB grid) so slots repair at INFO.
+                if (retired) {
+                    const uint32_t currentSlots = frequencySlotCount(loraConfig);
+                    const uint32_t unrastered = newRegion->unrasteredSlotCount(check_bw);
+                    preMigrationSlots = currentSlots > unrastered ? currentSlots : unrastered;
+                }
                 snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s, using %s", presetName, newRegion->name,
                          defaultName);
-            } else {
-                snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s", presetName, newRegion->name);
-            }
-            LOG_ERROR("%s", err_string);
-            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
-            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
-
-            if (clamp) {
+                if (retired) {
+                    LOG_INFO("%s", err_string);
+                    sendErrorNotification(err_string,
+                                          meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
+                                          meshtastic_LogRecord_Level_INFO);
+                } else {
+                    LOG_ERROR("%s", err_string);
+                    RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+                    sendErrorNotification(err_string,
+                                          meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
+                }
                 loraConfig.modem_preset = newRegion->getDefaultPreset();
                 check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
+            } else if (retired) {
+                LOG_INFO("Preset %s invalid for %s, defer to clamp", presetName, newRegion->name);
+                return false;
             } else {
+                snprintf(err_string, sizeof(err_string), "Preset %s invalid for %s", presetName, newRegion->name);
+                LOG_ERROR("%s", err_string);
+                RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
                 return false;
             }
         }
