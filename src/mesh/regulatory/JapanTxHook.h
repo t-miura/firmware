@@ -21,21 +21,14 @@ class JapanTxHook : public RadioTxHook
     // Lower bound accommodates SX126x (-141 dBm), SX127x (-164 dBm HF offset), and LR11x0, above SPI errors (< -500).
     static constexpr int16_t RSSI_VALID_MIN = -192;
     static constexpr int16_t RSSI_INVALID_DRIVER_ERROR = -706;
-
-// Accomodates with external LNA(FEM LNA) gain to offset carrier sensing measurement
-// Not accounting LoRa radio's Rx Boosted Gain as its gain is relatively low(less than 5dB at SX127x, at best).
-// FIXME: per-variant values should be handled on their variant.h
-#if defined(M5STACK_UNITC6L) // This variant has SGM13005L4 LNA in front of SX1262
-    // SGM13005L4's minimum gain:17.8dB at 960MHz from datasheet, define here with 10% margin
-    static constexpr int16_t RSSI_FEM_LNA_OFFSET = 16;
-#else
-    static constexpr int16_t RSSI_FEM_LNA_OFFSET = 0;
-#endif
+    static constexpr uint8_t MAX_CONSECUTIVE_CS_FAULTS = 3;
 
     JapanTxHook();
     virtual ~JapanTxHook();
 
     PreTxAction beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) override;
+    PreTxAction preStageTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) override;
+    PreTxAction checkCarrierSense(RadioInterface *iface, meshtastic_MeshPacket *p) override;
     uint32_t getDeferDelayMs(uint32_t now) const override;
     void postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
     void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
@@ -46,37 +39,28 @@ class JapanTxHook : public RadioTxHook
     static uint32_t getMaxTxDurationMs(meshtastic_Config_LoRaConfig_RegionCode region);
     static bool isJapanRegion();
     static uint32_t computeBackoffMs(uint32_t count);
+    static void resetPauseState();
 
     // Valid RSSI must be strictly negative (< 0 rejects 0 fallback and positive saturation) and >= -192 dBm.
     static bool isValidRssi(int16_t rssi) { return rssi < RSSI_UNAVAILABLE && rssi >= RSSI_VALID_MIN; }
 
-    bool performCarrierSense(RadioInterface *iface);
+    bool performCarrierSense(RadioInterface *iface, bool rearmRxOnClear = true);
 
-    uint32_t getLastTxEndTime() const { return lastTxEndTime; }
-    void setLastTxEndTime(uint32_t t)
-    {
-        lastTxEndTime = t;
-        pauseArmed = (t != 0);
-    }
+    uint32_t getLastTxEndTime() const;
+    void setLastTxEndTime(uint32_t t);
     uint32_t getBusyCount() const { return busyCount; }
+    uint8_t getConsecutiveCsFaults() const { return consecutiveCsFaults; }
     void resetBusyCount() { busyCount = 0; }
-    void reset()
-    {
-        lastTxEndTime = 0;
-        pauseArmed = false;
-        backoffUntilMs = 0;
-        backoffArmed = false;
-        busyCount = 0;
-        backoffPacket = nullptr;
-    }
+    void reset();
 
   private:
-    uint32_t lastTxEndTime = 0;
-    bool pauseArmed = false;
-    uint32_t backoffUntilMs = 0;
+    uint32_t backoffStartMs = 0;
+    uint32_t backoffDurationMs = 0;
     bool backoffArmed = false;
     uint32_t busyCount = 0;
+    uint8_t consecutiveCsFaults = 0;
     const meshtastic_MeshPacket *backoffPacket = nullptr;
+    bool inCarrierSense = false;
 };
 
 extern JapanTxHook *japanTxHook;

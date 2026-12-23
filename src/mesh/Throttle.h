@@ -22,6 +22,13 @@ class Throttle
     /// Same sentinel rule as isWithinTimespanMs(): 0 is not treated as "never run".
     static uint32_t remainingMs(uint32_t lastExecutionMs, uint32_t intervalMs);
 
+    /// remainingMs() against a caller-supplied "now", for callers that snapshot the clock once.
+    static uint32_t remainingMsAt(uint32_t nowMs, uint32_t lastExecutionMs, uint32_t intervalMs)
+    {
+        const uint32_t elapsed = nowMs - lastExecutionMs;
+        return elapsed < intervalMs ? intervalMs - elapsed : 0;
+    }
+
     /// True once an absolute deadline has arrived. Use this rather than comparing against millis()
     /// directly: that inverts while the deadline sits on the far side of the 32-bit wrap, so the
     /// action either fires immediately or blocks for about the interval it should have waited.
