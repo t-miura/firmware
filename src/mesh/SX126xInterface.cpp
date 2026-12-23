@@ -58,8 +58,11 @@ bool SX126xInterface::init()
 
 #if HAS_LORA_FEM
     loraFEMInterface.init();
-    // Apply saved FEM LNA mode from config
+    // Apply saved FEM LNA mode from config; normalize pre-FEM NOT_PRESENT upgrades to the board's default mode.
     if (loraFEMInterface.isLnaCanControl()) {
+        if (config.lora.fem_lna_mode == meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT) {
+            config.lora.fem_lna_mode = DEFAULT_FEM_LNA_MODE;
+        }
         loraFEMInterface.setLnaMode(config.lora.fem_lna_mode);
     }
 #endif
