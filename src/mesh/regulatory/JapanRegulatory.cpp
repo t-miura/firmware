@@ -215,4 +215,33 @@ bool isBeaconTargetAllowed(const RegionInfo *jpRegion, const meshtastic_Config_L
     return isFrequencyRangeAllowed(plan.centerFreq(resolvedSlot - 1) + freqOffsetMHz, bwKHz, limits, jpRegion->bandSplitMHz);
 }
 
+int8_t getEffectiveMaxTxPowerDbm(const RegionInfo *jpRegion, float bwKHz, const GitekiLimits &limits)
+{
+    if (!jpRegion)
+        return 0;
+    if (jpRegion->code != meshtastic_Config_LoRaConfig_RegionCode_JP)
+        return static_cast<int8_t>(jpRegion->powerLimit);
+
+    int32_t cap = (jpRegion->powerLimit > 0) ? jpRegion->powerLimit : 13;
+    if (limits.maxTxPowerDbm >= 0 && limits.maxTxPowerDbm < cap)
+        cap = limits.maxTxPowerDbm;
+
+    const uint32_t units = getBondedUnitChannels(bwKHz);
+    int16_t unitCap = -1;
+    if (units == 1)
+        unitCap = limits.maxTxPower1UnitDbm;
+    else if (units == 2)
+        unitCap = limits.maxTxPower2UnitDbm;
+    else if (units == 3)
+        unitCap = limits.maxTxPower3UnitDbm;
+    if (unitCap >= 0 && unitCap < cap)
+        cap = unitCap;
+
+    if (cap < 0)
+        cap = 0;
+    if (cap > 127)
+        cap = 127;
+    return static_cast<int8_t>(cap);
+}
+
 } // namespace JapanRegulatory

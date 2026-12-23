@@ -53,6 +53,8 @@ class MockRadioInterface : public RadioInterface
     float getBw() const { return bw; }
     uint8_t getSf() const { return sf; }
     uint8_t getCr() const { return cr; }
+    int8_t getPower() const { return power; }
+    void limitPowerPublic(int8_t loraMaxPower) { limitPower(loraMaxPower); }
 
     ErrorCode send(meshtastic_MeshPacket *p) override
     {
@@ -1491,6 +1493,363 @@ void test_giteki_beacon_target_helper_pure_and_offset_aware(void)
     TEST_ASSERT_TRUE(RadioInterface::uses_custom_channel_name);
 }
 
+// ---------------------------------------------------------------------------
+// Per-device JP Giteki TX power clamping, non-sticky tx_power=0, 0 dBm cap,
+// low/negative power bounds, and no Ham bypass
+//
+// Pinned:
+//   - JapanRegulatory::getEffectiveMaxTxPowerDbm(): returns region->powerLimit for non-JP;
+//     on JP returns min(13, maxTxPowerDbm if >=0, matching unit maxTxPower{1,2,3}UnitDbm if >=0).
+//   - RadioInterface::applyModemConfig() and limitPower(): on JP, tx_power == 0 stays 0 in
+//     config.lora.tx_power across bandwidth switches while dynamically resolving member `power`
+//     (Wio-LR2021 2 <-> 10 dBm, Unit C6L 6 <-> 1 dBm); explicit 0 dBm cap never hits 17/255;
+//     owner.is_licensed == true on JP does NOT bypass Giteki TX power cap or TX_GAIN_LORA.
+//   - Negative tx_power in [-9, -1] (e.g. -5, -9 dBm) is preserved as low power on JP without
+//     jumping to maxTxPower; values < -9 (e.g. -20, -128) clamp to -9 dBm with a Level_INFO
+//     "for this device" notice, and limitPower() saturates TX_GAIN_LORA subtraction without
+//     int8_t underflow.
+// ---------------------------------------------------------------------------
+
+void test_giteki_effective_max_tx_power_dbm(void)
+{
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    const RegionInfo *us = getRegion(meshtastic_Config_LoRaConfig_RegionCode_US);
+    const RegionInfo *eu = getRegion(meshtastic_Config_LoRaConfig_RegionCode_EU_868);
+    TEST_ASSERT_NOT_NULL(jp);
+    TEST_ASSERT_NOT_NULL(us);
+    TEST_ASSERT_NOT_NULL(eu);
+
+    // 1. Default -1 across all power fields -> JP standard 13 dBm
+    const JapanRegulatory::GitekiLimits defaultLimits = {920.5f, 923.5f, 0.0f, 0.0f, 0u, 0u, 0u};
+    TEST_ASSERT_EQUAL_INT8(13, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 125.0f, defaultLimits));
+    TEST_ASSERT_EQUAL_INT8(13, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 250.0f, defaultLimits));
+    TEST_ASSERT_EQUAL_INT8(13, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 500.0f, defaultLimits));
+
+    // 2. Flat per-device limits: T1000-E (12), Stamp LoRa-1262 (9), LILYGO (4), explicit 0 dBm (1 mW), and >13 clamped to 13
+    struct FlatCase {
+        int16_t maxDbm;
+        int8_t expected;
+    };
+    const FlatCase flatCases[] = {{12, 12}, {9, 9}, {4, 4}, {0, 0}, {20, 13}};
+    for (const auto &c : flatCases) {
+        JapanRegulatory::GitekiLimits lim = defaultLimits;
+        lim.maxTxPowerDbm = c.maxDbm;
+        TEST_ASSERT_EQUAL_INT8(c.expected, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 62.5f, lim));
+        TEST_ASSERT_EQUAL_INT8(c.expected, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 125.0f, lim));
+        TEST_ASSERT_EQUAL_INT8(c.expected, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 250.0f, lim));
+
+        // Non-JP regions always pass through their own powerLimit untouched
+        TEST_ASSERT_EQUAL_INT8((int8_t)us->powerLimit, JapanRegulatory::getEffectiveMaxTxPowerDbm(us, 250.0f, lim));
+        TEST_ASSERT_EQUAL_INT8((int8_t)eu->powerLimit, JapanRegulatory::getEffectiveMaxTxPowerDbm(eu, 125.0f, lim));
+    }
+
+    // 3. Unit C6L per-BW limits: 1-unit (62.5/125 kHz) -> 6 dBm, 3-unit (500 kHz) -> 1 dBm
+    {
+        JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                             923.5f,
+                                             0.0f,
+                                             0.0f,
+                                             JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                             0u,
+                                             JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+        c6l.maxTxPower1UnitDbm = 6;
+        c6l.maxTxPower3UnitDbm = 1;
+        TEST_ASSERT_EQUAL_INT8(6, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 62.5f, c6l));
+        TEST_ASSERT_EQUAL_INT8(6, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 125.0f, c6l));
+        TEST_ASSERT_EQUAL_INT8(1, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 500.0f, c6l));
+        TEST_ASSERT_EQUAL_INT8((int8_t)us->powerLimit, JapanRegulatory::getEffectiveMaxTxPowerDbm(us, 125.0f, c6l));
+    }
+
+    // 4. Wio-LR2021 per-unit limits: 1-unit (125 kHz) -> 2 dBm, 2-unit (250 kHz) -> 10 dBm
+    {
+        JapanRegulatory::GitekiLimits lr2021 = {920.5f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+        lr2021.maxTxPower1UnitDbm = 2;
+        lr2021.maxTxPower2UnitDbm = 10;
+        TEST_ASSERT_EQUAL_INT8(2, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 125.0f, lr2021));
+        TEST_ASSERT_EQUAL_INT8(10, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 250.0f, lr2021));
+
+        // Combined flat + per-unit cap takes the minimum
+        lr2021.maxTxPowerDbm = 8;
+        TEST_ASSERT_EQUAL_INT8(2, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 125.0f, lr2021));
+        TEST_ASSERT_EQUAL_INT8(8, JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, 250.0f, lr2021));
+    }
+}
+
+void test_giteki_tx_power_apply_modem_and_limit_power(void)
+{
+    const meshtastic_ChannelFile savedChannels = channelFile;
+    const bool savedLicensed = devicestate.owner.is_licensed;
+    channels.initDefaults();
+    devicestate.owner.is_licensed = false;
+
+    // 1. Unit C6L limits: tx_power = 0 stays 0 across 125 <-> 500 kHz switches while resolving 6 <-> 1 dBm
+    {
+        JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                             923.5f,
+                                             0.0f,
+                                             0.0f,
+                                             JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                             0u,
+                                             JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+        c6l.maxTxPower1UnitDbm = 6;
+        c6l.maxTxPower3UnitDbm = 1;
+        JapanRegulatory::ScopedTestGitekiLimits scope(c6l);
+
+        MockRadioInterface radio;
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = 0;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(0, config.lora.tx_power, "tx_power=0 must stay 0 in JP config");
+        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
+
+        // Switching to custom 500 kHz (Slot 4 = 922.6 MHz) dynamically resolves tx_power=0 -> 1 dBm
+        config.lora.use_preset = false;
+        config.lora.bandwidth = 500;
+        config.lora.spread_factor = 7;
+        config.lora.coding_rate = 5;
+        config.lora.channel_num = 4;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(1, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(1, radio.getPower());
+
+        // Switching back to 125 kHz LITE_FAST restores 6 dBm automatically without sticking at 1 dBm
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.channel_num = 0;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
+
+        // Explicit tx_power = 6 on custom 500 kHz clamps down to 1 dBm
+        config.lora.use_preset = false;
+        config.lora.bandwidth = 500;
+        config.lora.channel_num = 4;
+        config.lora.tx_power = 6;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(1, radio.getPower());
+    }
+
+    // 2. Wio-LR2021 round trip (125 <-> 250 <-> 125 <-> 250 kHz) with tx_power = 0 tracks 2 <-> 10 dBm cleanly
+    {
+        JapanRegulatory::GitekiLimits lr2021 = {920.5f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+        lr2021.maxTxPower1UnitDbm = 2;
+        lr2021.maxTxPower2UnitDbm = 10;
+        JapanRegulatory::ScopedTestGitekiLimits scope(lr2021);
+
+        MockRadioInterface radio;
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = 0;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(2, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(2, radio.getPower());
+
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(2, radio.getPower());
+
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+    }
+
+    // 3. Explicit 0 dBm (1 mW) cap must NOT boost to 17 dBm or 255
+    {
+        JapanRegulatory::GitekiLimits zeroMw = {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        zeroMw.maxTxPowerDbm = 0;
+        JapanRegulatory::ScopedTestGitekiLimits scope(zeroMw);
+
+        MockRadioInterface radio;
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = 0;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(0, radio.getPower());
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(0, radio.getPower());
+
+        config.lora.tx_power = 5;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(0, radio.getPower());
+    }
+
+    // 4. owner.is_licensed = true (Ham mode) on JP must NOT bypass Giteki TX power cap or TX_GAIN_LORA subtraction
+    {
+        JapanRegulatory::GitekiLimits cap10 = {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        cap10.maxTxPowerDbm = 10;
+        JapanRegulatory::ScopedTestGitekiLimits scope(cap10);
+        devicestate.owner.is_licensed = true;
+
+        MockRadioInterface radio;
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = 20;
+        radio.reconfigure();
+        TEST_ASSERT_EQUAL_INT8(10, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+
+#if ARCH_PORTDUINO && !HAS_LORA_FEM
+        const int savedPaPoints = portduino_config.num_pa_points;
+        const uint16_t savedGain0 = portduino_config.tx_gain_lora[0];
+        portduino_config.num_pa_points = 1;
+        portduino_config.tx_gain_lora[0] = 3;
+
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(7, radio.getPower(),
+                                       "TX_GAIN_LORA must still be subtracted on JP when owner.is_licensed == true");
+
+        // Saturating subtraction: negative power with TX_GAIN_LORA must never underflow int8_t into positive power
+        config.lora.tx_power = -128;
+        radio.limitPowerPublic(22);
+        TEST_ASSERT_EQUAL_INT8(-12, radio.getPower()); // clamped to -9 then -3 = -12 dBm
+
+        portduino_config.num_pa_points = savedPaPoints;
+        portduino_config.tx_gain_lora[0] = savedGain0;
+#endif
+    }
+
+    devicestate.owner.is_licensed = savedLicensed;
+    channelFile = savedChannels;
+    channels.onConfigChanged();
+}
+
+void test_giteki_tx_power_negative_floor_and_low_power_preserved(void)
+{
+    const meshtastic_ChannelFile savedChannels = channelFile;
+    const bool savedLicensed = devicestate.owner.is_licensed;
+    channels.initDefaults();
+    devicestate.owner.is_licensed = false;
+
+    capturingComplianceService = new CapturingComplianceService();
+    service = capturingComplianceService;
+
+    JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                         923.5f,
+                                         0.0f,
+                                         0.0f,
+                                         JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                         0u,
+                                         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    c6l.maxTxPower1UnitDbm = 6;
+    c6l.maxTxPower3UnitDbm = 1;
+
+    {
+        JapanRegulatory::ScopedTestGitekiLimits scope(c6l);
+        MockRadioInterface radio;
+
+        // 1. Valid low negative power (-5, -9 dBm) is preserved untouched with 0 notifications (never jumped to max)
+        for (int8_t lowPower : {int8_t(-5), int8_t(-9)}) {
+            capturingComplianceService->messages.clear();
+            capturingComplianceService->types.clear();
+            capturingComplianceService->levels.clear();
+
+            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = true;
+            cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+            cfg.tx_power = lowPower;
+
+            TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+            RadioInterface::clampConfigLora(cfg);
+            TEST_ASSERT_EQUAL_INT8(lowPower, cfg.tx_power);
+            TEST_ASSERT_EQUAL_UINT(0, (unsigned)capturingComplianceService->messages.size());
+
+            config.lora = cfg;
+            radio.reconfigure();
+            TEST_ASSERT_EQUAL_INT8(lowPower, config.lora.tx_power);
+            TEST_ASSERT_EQUAL_INT8(lowPower, radio.getPower());
+            radio.limitPowerPublic(22);
+            TEST_ASSERT_EQUAL_INT8(lowPower, radio.getPower());
+
+            devicestate.owner.is_licensed = true;
+            radio.limitPowerPublic(22);
+            TEST_ASSERT_EQUAL_INT8(lowPower, radio.getPower());
+            devicestate.owner.is_licensed = false;
+        }
+
+        // 2. Out-of-range negative power (-20, -128) clamps to JP_MIN_TX_POWER_DBM (-9 dBm), NOT maxTxPower
+        for (int8_t tooLow : {int8_t(-20), int8_t(-128)}) {
+            capturingComplianceService->messages.clear();
+            capturingComplianceService->types.clear();
+            capturingComplianceService->levels.clear();
+
+            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = true;
+            cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+            cfg.tx_power = tooLow;
+
+            RadioInterface::clampConfigLora(cfg);
+            TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, cfg.tx_power);
+            TEST_ASSERT_EQUAL_UINT(1, (unsigned)capturingComplianceService->messages.size());
+            TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturingComplianceService->levels[0]);
+            TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingComplianceService->messages[0].find("for this device"));
+
+            config.lora = cfg;
+            config.lora.tx_power = tooLow;
+            radio.reconfigure();
+            TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, config.lora.tx_power);
+            TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, radio.getPower());
+
+            config.lora.tx_power = tooLow;
+            radio.limitPowerPublic(22);
+            TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, radio.getPower());
+        }
+
+        // 3. Excess positive power (+13) clamps to maxTxPower (6 dBm) with Level_INFO "for this device"
+        capturingComplianceService->messages.clear();
+        capturingComplianceService->levels.clear();
+        meshtastic_Config_LoRaConfig excess = meshtastic_Config_LoRaConfig_init_zero;
+        excess.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        excess.use_preset = true;
+        excess.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        excess.tx_power = 13;
+        RadioInterface::clampConfigLora(excess);
+        TEST_ASSERT_EQUAL_INT8(6, excess.tx_power);
+        TEST_ASSERT_EQUAL_UINT(1, (unsigned)capturingComplianceService->messages.size());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturingComplianceService->levels[0]);
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingComplianceService->messages[0].find("for this device"));
+    }
+
+    service = nullptr;
+    delete capturingComplianceService;
+    capturingComplianceService = nullptr;
+    devicestate.owner.is_licensed = savedLicensed;
+    channelFile = savedChannels;
+    channels.onConfigChanged();
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -1547,6 +1906,9 @@ void setup()
     RUN_TEST(test_giteki_frequency_offset_and_no_180day_or_ham_bypass);
     RUN_TEST(test_giteki_sub62_5kHz_option1_mask_vs_bwmax_and_airtime);
     RUN_TEST(test_giteki_beacon_target_helper_pure_and_offset_aware);
+    RUN_TEST(test_giteki_effective_max_tx_power_dbm);
+    RUN_TEST(test_giteki_tx_power_apply_modem_and_limit_power);
+    RUN_TEST(test_giteki_tx_power_negative_floor_and_low_power_preserved);
 
     exit(UNITY_END());
 }
