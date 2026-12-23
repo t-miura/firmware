@@ -1734,6 +1734,23 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
                 sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
             }
         }
+
+        const int8_t maxTxPower = JapanRegulatory::getEffectiveMaxTxPowerDbm(newRegion, postBw, jpLimits);
+        if (loraConfig.tx_power > maxTxPower) {
+            snprintf(err_string, sizeof(err_string), "TX power %d dBm invalid for this device in %s (max %d dBm), clamped",
+                     loraConfig.tx_power, newRegion->name, maxTxPower);
+            LOG_INFO("%s", err_string);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_UNSET,
+                                  meshtastic_LogRecord_Level_INFO);
+            loraConfig.tx_power = maxTxPower;
+        } else if (loraConfig.tx_power < JapanRegulatory::JP_MIN_TX_POWER_DBM) {
+            snprintf(err_string, sizeof(err_string), "TX power %d dBm invalid for this device in %s (min %d dBm), clamped",
+                     loraConfig.tx_power, newRegion->name, JapanRegulatory::JP_MIN_TX_POWER_DBM);
+            LOG_INFO("%s", err_string);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_UNSET,
+                                  meshtastic_LogRecord_Level_INFO);
+            loraConfig.tx_power = JapanRegulatory::JP_MIN_TX_POWER_DBM;
+        }
     }
     return true;
 }
@@ -1845,18 +1862,27 @@ void RadioInterface::applyModemConfig()
         cr = loraConfig.coding_rate;
     }
 
+    const bool isJP = (newRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP);
+    const int8_t regionMaxPower =
+        isJP ? JapanRegulatory::getEffectiveMaxTxPowerDbm(newRegion, bw, JapanRegulatory::getGitekiLimits())
+             : static_cast<int8_t>(newRegion->powerLimit);
+    const bool allowLicensedBypass = !isJP && devicestate.owner.is_licensed;
+
     power = loraConfig.tx_power;
 
-    if ((power == 0) || ((power > newRegion->powerLimit) && !devicestate.owner.is_licensed))
-        power = newRegion->powerLimit;
+    if ((power == 0) || ((power > regionMaxPower) && !allowLicensedBypass))
+        power = regionMaxPower;
+    else if (isJP && power < JapanRegulatory::JP_MIN_TX_POWER_DBM)
+        power = JapanRegulatory::JP_MIN_TX_POWER_DBM;
 
-    if (power == 0)
+    if (!isJP && power == 0)
         power = 17; // Default to this power level if we don't have a valid regional power limit (powerLimit of newRegion defaults
                     // to 0, currently no region has an actual power limit of 0 [dBm] so we can assume regions which have this
                     // variable set to 0 don't have a valid power limit)
 
-    // Set final tx_power back onto config
-    loraConfig.tx_power = (int8_t)power; // cppcheck-suppress assignmentAddressToInteger
+    // Set final tx_power back onto config; on JP keep 0 ("device max for current bandwidth") so per-BW caps do not stick.
+    if (!isJP || loraConfig.tx_power != 0)
+        loraConfig.tx_power = static_cast<int8_t>(power); // cppcheck-suppress assignmentAddressToInteger
 
     uint32_t channel_num;
     float freq;
@@ -1940,19 +1966,23 @@ uint32_t RadioInterface::computeSlotTimeMsec()
  */
 void RadioInterface::limitPower(int8_t loraMaxPower)
 {
-    power = config.lora.tx_power; // applyModemConfig() writes the resolved value back here
-    uint8_t maxPower = 255;       // No limit
+    power = config.lora.tx_power; // applyModemConfig() writes non-zero resolved values back; JP keeps 0 as "device max"
+    const bool isJP = myRegion && (myRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP);
+    const bool allowLicensedBypass = !isJP && devicestate.owner.is_licensed;
+    const int16_t maxPower = isJP ? JapanRegulatory::getEffectiveMaxTxPowerDbm(myRegion, bw, JapanRegulatory::getGitekiLimits())
+                                  : (myRegion && myRegion->powerLimit ? myRegion->powerLimit : 255);
 
-    if (myRegion->powerLimit)
-        maxPower = myRegion->powerLimit;
-
-    if ((power > maxPower) && !devicestate.owner.is_licensed) {
+    if (isJP && power == 0) {
+        power = static_cast<int8_t>(maxPower);
+    } else if (isJP && power < JapanRegulatory::JP_MIN_TX_POWER_DBM) {
+        power = JapanRegulatory::JP_MIN_TX_POWER_DBM;
+    } else if ((power > maxPower) && !allowLicensedBypass) {
         LOG_INFO("Lower Tx power: regulatory limits");
-        power = maxPower;
+        power = static_cast<int8_t>(maxPower);
     }
 
 #if HAS_LORA_FEM
-    if (!devicestate.owner.is_licensed) {
+    if (!allowLicensedBypass) {
         power = loraFEMInterface.powerConversion(power);
     }
 #else
@@ -1966,18 +1996,19 @@ void RadioInterface::limitPower(int8_t loraMaxPower)
 #endif
 
     if (num_pa_points == 1) {
-        if (tx_gain[0] > 0 && !devicestate.owner.is_licensed) {
+        if (tx_gain[0] > 0 && !allowLicensedBypass) {
             LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", power, tx_gain[0]);
-            power -= tx_gain[0];
+            power = static_cast<int8_t>(std::max<int16_t>(-128, static_cast<int16_t>(power) - static_cast<int16_t>(tx_gain[0])));
         }
-    } else if (!devicestate.owner.is_licensed) {
+    } else if (!allowLicensedBypass) {
         // we have an array of PA gain values.  Find the highest power setting that works.
         for (int radio_dbm = 0; radio_dbm < (int)num_pa_points; radio_dbm++) {
             if (((radio_dbm + tx_gain[radio_dbm]) > power) ||
                 ((radio_dbm == (int)(num_pa_points - 1)) && ((radio_dbm + tx_gain[radio_dbm]) <= power))) {
                 // we've exceeded the power limit, or hit the max we can do
                 LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", power, tx_gain[radio_dbm]);
-                power -= tx_gain[radio_dbm];
+                power = static_cast<int8_t>(
+                    std::max<int16_t>(-128, static_cast<int16_t>(power) - static_cast<int16_t>(tx_gain[radio_dbm])));
                 break;
             }
         }

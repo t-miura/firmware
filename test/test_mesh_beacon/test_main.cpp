@@ -1427,9 +1427,15 @@ class ReentrantRadioInterface : public RadioInterface
         return 0;
     }
 
+    bool callBaseReconfigure = false;
+
+    int8_t getPower() const { return power; }
+
     bool reconfigure() override
     {
         reconfigureCalls++;
+        if (callBaseReconfigure)
+            return RadioInterface::reconfigure();
         if (txPowerOnReconfigure)
             config.lora.tx_power = txPowerOnReconfigure;
         if (bandwidthOnReconfigure)
@@ -2641,6 +2647,66 @@ static void test_jpGiteki_beaconPreservesStaticFlagsAndHomeOffset(void)
     TEST_ASSERT_EQUAL_UINT32(7, config.lora.coding_rate);
 }
 
+/**
+ * reconfigureForBeaconTX() + restore preserves per-unit JP Giteki TX power caps across
+ * target switches (1-unit 125 kHz <-> 2-unit 250 kHz), keeps tx_power=0 non-sticky, and
+ * restores explicit home tx_power cleanly.
+ */
+static void test_jpGiteki_txPower_beaconSwitchAndRestorePreservesCap(void)
+{
+    resetConfigUS();
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+
+    JapanRegulatory::GitekiLimits lr2021 = {920.5f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+    lr2021.maxTxPower1UnitDbm = 2;
+    lr2021.maxTxPower2UnitDbm = 10;
+    JapanRegulatory::ScopedTestGitekiLimits scope(lr2021);
+
+    ReentrantRadioInterface radio;
+    radio.callBaseReconfigure = true;
+
+    // 1. Home 1-unit (LITE_FAST, 125 kHz, tx_power = 0) -> target 2-unit (LONG_FAST, 250 kHz) and restore
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    config.lora.tx_power = 0;
+    initRegion();
+
+    meshtastic_MeshPacket pkt1 = meshtastic_MeshPacket_init_zero;
+    pkt1.id = 0x7D000021;
+    MeshBeaconModule::setTargetRadioSettings(&pkt1, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, 6, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_FALSE(MeshBeaconModule::beaconTxConfigInvalid(&pkt1));
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt1));
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(0, config.lora.tx_power, "JP tx_power=0 must stay 0 across beacon switches");
+    TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+
+    MeshBeaconModule::clearTargetRadioSettings(&pkt1);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_EQUAL_INT(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT8(2, radio.getPower());
+
+    // 2. Home 2-unit with explicit tx_power = 10 -> target 1-unit clamps to 2 dBm during TX and restores 10 dBm after
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+    config.lora.tx_power = 10;
+    meshtastic_MeshPacket pkt2 = meshtastic_MeshPacket_init_zero;
+    pkt2.id = 0x7D000022;
+    MeshBeaconModule::setTargetRadioSettings(&pkt2, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, 13, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_FALSE(MeshBeaconModule::beaconTxConfigInvalid(&pkt2));
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_INT8(2, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT8(2, radio.getPower());
+
+    MeshBeaconModule::clearTargetRadioSettings(&pkt2);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_EQUAL_INT8(10, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT8(10, radio.getPower());
+}
+
 } // namespace
 
 // ===========================================================================
@@ -2822,6 +2888,7 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_jpGiteki_sendBeacon_skipsDisallowedTargetsAndAllowsValid);
     RUN_TEST(test_jpGiteki_txHook_dropsDisallowedTargetsAndAllowsValid);
     RUN_TEST(test_jpGiteki_beaconPreservesStaticFlagsAndHomeOffset);
+    RUN_TEST(test_jpGiteki_txPower_beaconSwitchAndRestorePreservesCap);
 
     exit(UNITY_END());
 }

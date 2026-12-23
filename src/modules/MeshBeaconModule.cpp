@@ -498,6 +498,16 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
             config.lora.region = targetRegion;
         // The switch tunes by slot: a home override_frequency would put the beacon on the home frequency.
         config.lora.override_frequency = 0;
+        if (targetRegion == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+            const RegionInfo *jp = getRegion(targetRegion);
+            const float targetBw = s->usePreset ? modemPresetToBwKHz(s->preset, jp->wideLora)
+                                                : clampBandwidthKHz(bwCodeToKHz(config.lora.bandwidth));
+            const int8_t maxPower = JapanRegulatory::getEffectiveMaxTxPowerDbm(jp, targetBw, JapanRegulatory::getGitekiLimits());
+            if (config.lora.tx_power > maxPower)
+                config.lora.tx_power = maxPower;
+            else if (config.lora.tx_power < JapanRegulatory::JP_MIN_TX_POWER_DBM)
+                config.lora.tx_power = JapanRegulatory::JP_MIN_TX_POWER_DBM;
+        }
 
         radioSwitched = true; // set before reconfigure(), so the flag never lags the radio it describes
         switchedForId = p->id;

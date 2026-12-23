@@ -2222,6 +2222,210 @@ static void test_jpGiteki_validatePurity_and_failClosedWhenNoSettingFits()
     capturingService = nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// JP Giteki TX power clamping: boot persistence across BW switches,
+// Channels::initDefaultLoraConfig() / NodeDB::resetRadioConfig(), RDEF_SPLIT powerLimit,
+// and negative TX power floor (-9 dBm) vs preserved low power (-5/-9 dBm).
+// ---------------------------------------------------------------------------
+
+static void test_jpGiteki_txPowerBootClampPersistsToDisk()
+{
+    RadioNodeDBScope dbScope;
+    JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                         923.5f,
+                                         0.0f,
+                                         0.0f,
+                                         JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                         0u,
+                                         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    c6l.maxTxPower1UnitDbm = 6;
+    c6l.maxTxPower3UnitDbm = 1;
+    JapanRegulatory::ScopedTestGitekiLimits limitsScope(c6l);
+
+    // 1. Seed valid JP config and default channels on disk first.
+    dbScope.reboot();
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    config.lora.tx_power = 6;
+    channels.initDefaults();
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
+
+    // 2. Persist out-of-allowance tx_power = 13 and 20 on 6 dBm 1-unit JP device; each boot clamps to 6 and persists.
+    for (int8_t excessPower : {int8_t(13), int8_t(20)}) {
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = excessPower;
+        TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+        dbScope.reboot();
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(6, config.lora.tx_power, "boot clamp must cap excess JP tx_power to 6 dBm");
+
+        meshtastic_LocalConfig diskCfg = meshtastic_LocalConfig_init_zero;
+        TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                          nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
+                                            &meshtastic_LocalConfig_msg, &diskCfg));
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(6, diskCfg.lora.tx_power, "clamped tx_power must persist to disk");
+
+        // Second boot reads clean disk config without mutating further.
+        dbScope.reboot();
+        TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+    }
+
+    // 3. Bandwidth switch from 125 kHz @ tx_power=6 to custom 500 kHz (1 dBm limit on C6L): clamps tx_power 6 -> 1.
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 500;
+    config.lora.spread_factor = 7;
+    config.lora.coding_rate = 5;
+    config.lora.channel_num = 4; // 922.6 MHz, valid 500 kHz slot on C6L
+    config.lora.tx_power = 6;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+    dbScope.reboot();
+    TEST_ASSERT_FALSE_MESSAGE(config.lora.use_preset, "valid custom 500 kHz mode must be preserved");
+    TEST_ASSERT_EQUAL_UINT16(500, config.lora.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32(4, config.lora.channel_num);
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(1, config.lora.tx_power, "500 kHz (3-unit) limit must clamp tx_power from 6 down to 1 dBm");
+
+    meshtastic_LocalConfig diskCfg = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
+                                        &meshtastic_LocalConfig_msg, &diskCfg));
+    TEST_ASSERT_EQUAL_INT8(1, diskCfg.lora.tx_power);
+}
+
+static void test_jpGiteki_txPowerInitDefaultAndRdefPowerLimitUnmodified()
+{
+    PrimaryNamed restoreChannels("");
+    const meshtastic_Config_LoRaConfig savedLora = config.lora;
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_NOT_NULL(jp);
+
+    // 1. Channels::initDefaults() -> initDefaultLoraConfig() with active 6 dBm Giteki limit
+    {
+        JapanRegulatory::GitekiLimits cap6 = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        cap6.maxTxPowerDbm = 6;
+        JapanRegulatory::ScopedTestGitekiLimits limitsScope(cap6);
+
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        initRegion();
+
+        channels.initDefaults();
+        TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(config.lora));
+#ifdef USERPREFS_LORACONFIG_TX_POWER
+        TEST_ASSERT_LESS_OR_EQUAL_INT8(6, config.lora.tx_power);
+#else
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+#endif
+        // NodeDB::resetRadioConfig() with excess tx_power on JP clamps to 6 dBm.
+        config.lora.tx_power = 20;
+        nodeDB->resetRadioConfig();
+        TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_UINT8(13, jp->powerLimit);
+    }
+
+    // 2. RDEF_SPLIT(JP) powerLimit remains 13 dBm across all restrictive Giteki power limits (including 0 dBm).
+    for (int16_t limDbm : {int16_t(0), int16_t(1), int16_t(4), int16_t(6), int16_t(12)}) {
+        JapanRegulatory::GitekiLimits lim = {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        lim.maxTxPowerDbm = limDbm;
+        JapanRegulatory::ScopedTestGitekiLimits limitsScope(lim);
+        TEST_ASSERT_EQUAL_UINT8(13, jp->powerLimit);
+    }
+
+    config.lora = savedLora;
+    initRegion();
+}
+
+// Negative tx_power boot persistence: valid low power (-5, -9 dBm) is preserved across boot,
+// while below-floor values (-20, -128) clamp to JP_MIN_TX_POWER_DBM (-9 dBm) and persist with
+// a "for this device" ClientNotification.
+static void test_jpGiteki_txPowerNegativeBootClampAndNotification()
+{
+    RadioNodeDBScope dbScope;
+    JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                         923.5f,
+                                         0.0f,
+                                         0.0f,
+                                         JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                         0u,
+                                         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    c6l.maxTxPower1UnitDbm = 6;
+    c6l.maxTxPower3UnitDbm = 1;
+    JapanRegulatory::ScopedTestGitekiLimits limitsScope(c6l);
+
+    // 1. Seed valid JP config and default channels on disk first.
+    dbScope.reboot();
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    config.lora.tx_power = 6;
+    channels.initDefaults();
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
+
+    // 2. Persist valid low negative power (-5, -9 dBm): stays intact across reboot.
+    for (int8_t lowPower : {int8_t(-5), int8_t(-9)}) {
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = lowPower;
+        TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+        dbScope.reboot();
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(lowPower, config.lora.tx_power,
+                                       "valid negative low power [-9, -1] must survive boot untouched");
+    }
+
+    // 3. Persist out-of-range negative power (-20, -128): boot clamp repairs to -9 dBm and persists.
+    for (int8_t tooLow : {int8_t(-20), int8_t(-128)}) {
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = tooLow;
+        TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+        dbScope.reboot();
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(JapanRegulatory::JP_MIN_TX_POWER_DBM, config.lora.tx_power,
+                                       "boot clamp must floor below-minimum negative JP tx_power to -9 dBm");
+
+        meshtastic_LocalConfig diskCfg = meshtastic_LocalConfig_init_zero;
+        TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                          nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
+                                            &meshtastic_LocalConfig_msg, &diskCfg));
+        TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, diskCfg.lora.tx_power);
+    }
+
+    // 4. clampConfigLora() emits "for this device" notification on below-floor (-20, -128) and excess (+13) tx_power.
+    CapturingMockMeshService *capturingService = new CapturingMockMeshService();
+    service = capturingService;
+    struct ClampExpect {
+        int8_t input;
+        int8_t expected;
+    };
+    const ClampExpect cases[] = {
+        {-20, JapanRegulatory::JP_MIN_TX_POWER_DBM}, {-128, JapanRegulatory::JP_MIN_TX_POWER_DBM}, {13, 6}};
+    for (const auto &tc : cases) {
+        capturingService->clearCaptured();
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        cfg.tx_power = tc.input;
+
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_EQUAL_INT8(tc.expected, cfg.tx_power);
+        TEST_ASSERT_EQUAL_UINT(1, (unsigned)capturingService->messages.size());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturingService->levels[0]);
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("for this device"));
+    }
+
+    service = mockMeshService;
+    delete capturingService;
+    capturingService = nullptr;
+}
+
 void setup()
 {
     delay(10);
@@ -2308,6 +2512,9 @@ void setup()
     RUN_TEST(test_jpGiteki_rdefSplitCalculationsInvariantAcrossLimits);
     RUN_TEST(test_jpGiteki_customSub62_5kHz_maskVsBwMax_and_notifications);
     RUN_TEST(test_jpGiteki_validatePurity_and_failClosedWhenNoSettingFits);
+    RUN_TEST(test_jpGiteki_txPowerBootClampPersistsToDisk);
+    RUN_TEST(test_jpGiteki_txPowerInitDefaultAndRdefPowerLimitUnmodified);
+    RUN_TEST(test_jpGiteki_txPowerNegativeBootClampAndNotification);
     exit(UNITY_END());
 }
 
