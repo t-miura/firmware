@@ -598,10 +598,7 @@ void RadioLibInterface::onNotify(uint32_t notification)
             // sets up, and the hook's pre-stage switch must not land mid-readout either. The adopt below needs it
             // too: inside it the readout task cannot be partway through the re-arm it is taking over.
             RadioSequence seq(this);
-            sent = handleTransmitInterrupt(); // radio already back on the home config
-            // Stamp carrier-off before pre-stage preStageTransmit() so queued packets see the 50ms pause instead of standby RSSI.
-            if (sent)
-                RadioTxHooks::postTransmit(this, sent);
+            sent = handleTransmitInterrupt(); // posts postTransmit while still on TX config, then releases home config
             // Pre-stage next queued packet without blocking ISR_TX on a 5ms G/FSK carrier-sense scan.
             (void)RadioTxHooks::preStageTransmit(this, txQueue.getFront());
             if (!adoptReceiveArmedFromIsr())
@@ -869,20 +866,17 @@ bool RadioLibInterface::removePendingTXPacket(NodeNum from, PacketId id, uint32_
 meshtastic_MeshPacket *RadioLibInterface::handleTransmitInterrupt()
 {
     // Null if we forced the device into standby, which already completed the send.
-    meshtastic_MeshPacket *sent = detachSentPacket();
+    meshtastic_MeshPacket *sent = detachSentPacket(true);
     powerMon->clearState(meshtastic_PowerMon_State_Lora_TXOn); // But our transmitter is definitely off now
     return sent;
 }
 
 void RadioLibInterface::completeSending()
 {
-    if (auto p = detachSentPacket()) {
-        RadioTxHooks::postTransmit(this, p);
-        finishSentPacket(p);
-    }
+    finishSentPacket(detachSentPacket(true));
 }
 
-meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
+meshtastic_MeshPacket *RadioLibInterface::detachSentPacket(bool postTx)
 {
     // Cleared first: printPacket() in finishSentPacket() can take a long time.
     auto p = sendingPacket;
@@ -892,8 +886,11 @@ meshtastic_MeshPacket *RadioLibInterface::detachSentPacket()
 #endif
     // Keep this behind `if (p)`: completeSending() also runs on every setStandby(), where a hook
     // undoing its own pre-TX switch would recurse back through reconfigure().
-    if (p)
+    if (p) {
+        if (postTx)
+            RadioTxHooks::postTransmit(this, p);
         RadioTxHooks::packetReleased(this, p);
+    }
     return p;
 }
 
@@ -1636,8 +1633,37 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
     }
 }
 
-bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
+bool RadioLibInterface::reconfigure()
 {
+    lastLoggedClampedCsBwKHz = 0.0f;
+    return RadioInterface::reconfigure();
+}
+
+bool RadioLibInterface::shouldLogCarrierSenseBwClamp(bool clamped, float targetDscBwKHz)
+{
+    if (!clamped) {
+        lastLoggedClampedCsBwKHz = 0.0f;
+        return false;
+    }
+    if (lastLoggedClampedCsBwKHz == targetDscBwKHz)
+        return false;
+    lastLoggedClampedCsBwKHz = targetDscBwKHz;
+    return true;
+}
+
+void RadioLibInterface::notifyCarrierSenseFault()
+{
+    RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
+    if (maybeRecoverChipStateLoss()) {
+        RadioSequence seq(this);
+        startReceive();
+    }
+}
+
+bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz, bool *outFault)
+{
+    if (outFault)
+        *outFault = false;
     if (inCarrierSense || sendingPacket != nullptr)
         return false;
 
@@ -1670,6 +1696,8 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
 #endif
 
     if (standbyForCarrierSense() != RADIOLIB_ERR_NONE) {
+        if (outFault)
+            *outFault = true;
         startReceive();
         if (carrierSenseSeqHeld) {
             unlockRadioSequence();
@@ -1680,14 +1708,23 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
 
     inCarrierSense = true;
     if (!beginGfskCarrierSense(targetDscBwKHz)) {
-        endGfskCarrierSense();
+        if (outFault)
+            *outFault = true;
+        const bool restored = endGfskCarrierSense();
 #if HAS_LORA_FEM
         if (loraFEMInterface.isLnaCanControl()) {
             loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
         }
         femLnaBypassedForCs = false;
 #endif
-        startReceive();
+        if (restored) {
+            startReceive();
+        } else {
+            isReceiving = false;
+            rxOffline = true;
+            lastChipRecoveryMs = Time::skipZero(Time::getMillis());
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
+        }
         inCarrierSense = false;
         if (carrierSenseSeqHeld) {
             unlockRadioSequence();
@@ -1711,20 +1748,39 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
     return true;
 }
 
-void RadioLibInterface::exitCarrierSense(bool rearmRx)
+bool RadioLibInterface::exitCarrierSense(bool rearmRx)
 {
     if (!inCarrierSense)
-        return;
+        return true;
 
-    endGfskCarrierSense();
+    const bool restored = endGfskCarrierSense();
     inCarrierSense = false;
-    if (rearmRx) {
+    if (!restored) {
 #if HAS_LORA_FEM
         if (loraFEMInterface.isLnaCanControl()) {
             loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
         }
         femLnaBypassedForCs = false;
 #endif
+        isReceiving = false;
+        rxOffline = true;
+        lastChipRecoveryMs = Time::skipZero(Time::getMillis());
+        RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
+        if (carrierSenseSeqHeld) {
+            carrierSenseSeqHeld = false;
+            unlockRadioSequence();
+        }
+        return false;
+    }
+#if HAS_LORA_FEM
+    if (rearmRx || loraFEMInterface.isLnaI2cControlled()) {
+        if (loraFEMInterface.isLnaCanControl()) {
+            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+        }
+        femLnaBypassedForCs = false;
+    }
+#endif
+    if (rearmRx) {
         startReceive();
     }
     if (carrierSenseSeqHeld) {
@@ -1738,4 +1794,5 @@ void RadioLibInterface::exitCarrierSense(bool rearmRx)
     LOG_DEBUG_RADIO("Carrier sense done: G/FSK restored LoRa %s (rxBoost=%d)", rearmRx ? "RX" : "Standby",
                     config.lora.sx126x_rx_boosted_gain);
 #endif
+    return true;
 }

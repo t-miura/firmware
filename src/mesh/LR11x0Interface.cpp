@@ -592,7 +592,7 @@ template <typename T> int16_t LR11x0Interface<T>::standbyForCarrierSense()
 template <typename T> bool LR11x0Interface<T>::beginGfskCarrierSense(float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectLr11x0GfskRxBw(targetDscBwKHz);
-    if (bwSel.clamped) {
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
         LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to LR11x0 max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
     }
 
@@ -625,7 +625,7 @@ template <typename T> bool LR11x0Interface<T>::beginGfskCarrierSense(float targe
     return true;
 }
 
-template <typename T> void LR11x0Interface<T>::endGfskCarrierSense()
+template <typename T> bool LR11x0Interface<T>::endGfskCarrierSense()
 {
     (void)standbyForCarrierSense();
     int16_t err = Lr11x0Cmds<T>::cmdClearIrqState(lora, RADIOLIB_LR11X0_IRQ_ALL);
@@ -644,8 +644,10 @@ template <typename T> void LR11x0Interface<T>::endGfskCarrierSense()
         LOG_ERROR("LR11x0 failed to restore LoRa after carrier sense %s%d, recovering", radioLibErr, err);
         if (!recoverChipStateLoss()) {
             LOG_ERROR("LR11x0 carrier-sense recovery failed");
+            return false;
         }
     }
+    return true;
 }
 
 /**

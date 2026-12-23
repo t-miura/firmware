@@ -14,6 +14,7 @@
 #include "airtime.h"
 #include "lr11x0_tests.h"
 #include "lr20x0_interface_tests.h"
+#include "main.h"
 #include "mesh/LR1121Interface.h"
 #include "mesh/MeshRadio.h"
 #include "mesh/MeshService.h"
@@ -121,6 +122,7 @@ class TestSx1262Interface : public SX1262Interface
 
     bool getIsReceiving() const { return isReceiving; }
     bool getInCarrierSense() const { return inCarrierSense; }
+    bool getRxOffline() const { return rxOffline; }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
     void schedulePendingNotify() { notify(TRANSMIT_DELAY_COMPLETED, true); }
     void clearPendingNotify() { checkNotification(); }
@@ -931,12 +933,15 @@ class FakeCarrierSenseInterface : public RadioLibInterface
     bool irqPending = false;
     int16_t standbyReturn = RADIOLIB_ERR_NONE;
     bool beginGfskReturn = true;
+    bool endGfskReturn = true;
+    bool recoverReturn = false;
     bool channelActiveReturn = false;
     int16_t launchTransmitReturn = RADIOLIB_ERR_NONE;
 
     uint32_t standbyCalls = 0;
     uint32_t beginGfskCalls = 0;
     uint32_t endGfskCalls = 0;
+    uint32_t recoverCalls = 0;
     uint32_t startReceiveCalls = 0;
     uint32_t isChannelActiveCalls = 0;
     uint32_t startSendCalls = 0;
@@ -951,12 +956,18 @@ class FakeCarrierSenseInterface : public RadioLibInterface
         irqPending = false;
         standbyReturn = RADIOLIB_ERR_NONE;
         beginGfskReturn = true;
+        endGfskReturn = true;
+        recoverReturn = false;
         channelActiveReturn = false;
         launchTransmitReturn = RADIOLIB_ERR_NONE;
         standbyCalls = 0;
         beginGfskCalls = 0;
         endGfskCalls = 0;
+        recoverCalls = 0;
         startReceiveCalls = 0;
+        lastChipRecoveryMs = 0;
+        chipRecoveryFailures = 0;
+        lastLoggedClampedCsBwKHz = 0.0f;
         isChannelActiveCalls = 0;
         startSendCalls = 0;
         launchTransmitCalls = 0;
@@ -992,6 +1003,8 @@ class FakeCarrierSenseInterface : public RadioLibInterface
     }
     bool getInCarrierSense() const { return inCarrierSense; }
     bool getIsReceiving() const { return isReceiving; }
+    bool getRxOffline() const { return rxOffline; }
+    bool callShouldLogBwClamp(bool clamped, float target) { return shouldLogCarrierSenseBwClamp(clamped, target); }
 #if HAS_LORA_FEM
     bool getFemLnaBypassedForCs() const { return femLnaBypassedForCs; }
     void setFemLnaBypassedForCsForTest(bool val) { femLnaBypassedForCs = val; }
@@ -1016,20 +1029,20 @@ class FakeCarrierSenseInterface : public RadioLibInterface
     void setRadioIsr(void (*)()) override {}
     void clearRadioIsr() override {}
 
-    bool enterCarrierSense(float targetDscBwKHz) override
+    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
     {
         if (eventLog)
             eventLog->push_back("enterCarrierSense");
-        return RadioLibInterface::enterCarrierSense(targetDscBwKHz);
+        return RadioLibInterface::enterCarrierSense(targetDscBwKHz, outFault);
     }
 
-    void exitCarrierSense(bool rearmRx = true) override
+    bool exitCarrierSense(bool rearmRx = true) override
     {
         exitCarrierSenseCalls++;
         lastExitRearmRx = rearmRx;
         if (eventLog)
             eventLog->push_back(rearmRx ? "exitCarrierSense(true)" : "exitCarrierSense(false)");
-        RadioLibInterface::exitCarrierSense(rearmRx);
+        return RadioLibInterface::exitCarrierSense(rearmRx);
     }
 
     void startReceive() override
@@ -1067,7 +1080,16 @@ class FakeCarrierSenseInterface : public RadioLibInterface
         beginGfskCalls++;
         return beginGfskReturn;
     }
-    void endGfskCarrierSense() override { endGfskCalls++; }
+    bool endGfskCarrierSense() override
+    {
+        endGfskCalls++;
+        return endGfskReturn;
+    }
+    bool recoverChipStateLoss() override
+    {
+        recoverCalls++;
+        return recoverReturn;
+    }
 };
 
 inline FakeCarrierSensePhy &fakeCsPhy()
@@ -1088,8 +1110,10 @@ inline void test_radiolib_enterCarrierSense_standby_failure_recovers_rx()
 {
     auto &iface = fakeCsInterface();
     iface.standbyReturn = RADIOLIB_ERR_SPI_CMD_TIMEOUT;
+    bool fault = false;
 
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f, &fault));
+    TEST_ASSERT_TRUE_MESSAGE(fault, "standbyForCarrierSense error must report hardware fault");
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, iface.startReceiveCalls, "failed standbyForCarrierSense must re-arm RX");
@@ -1100,8 +1124,10 @@ inline void test_radiolib_enterCarrierSense_beginGfsk_failure_rolls_back_and_rec
 {
     auto &iface = fakeCsInterface();
     iface.beginGfskReturn = false;
+    bool fault = false;
 
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f, &fault));
+    TEST_ASSERT_TRUE_MESSAGE(fault, "beginGfskCarrierSense error must report hardware fault");
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.beginGfskCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.endGfskCalls);
@@ -1114,9 +1140,11 @@ inline void test_radiolib_enterCarrierSense_non_peekable_active_rx_bails_out()
     auto &iface = fakeCsInterface();
     auto &phy = fakeCsPhy();
 
-    // 1. isActivelyReceiving() == true -> bail out without leaving LoRa RX
+    // 1. isActivelyReceiving() == true -> bail out without leaving LoRa RX, not a hardware fault
+    bool fault = true;
     iface.activeRx = true;
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f, &fault));
+    TEST_ASSERT_FALSE_MESSAGE(fault, "active RX contention must not report hardware fault");
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
 
@@ -1492,6 +1520,81 @@ inline void test_radiolib_onNotify_transmit_delay_pipeline_order()
     Time::useRealClock();
 }
 
+inline void test_sx126x_endGfsk_double_failure_aborts_tx_and_marks_rxOffline()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = sx126xInterface(hal);
+    config.lora.sx126x_rx_boosted_gain = true;
+
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    hal.transactions.clear();
+
+    // Fail SET_PACKET_TYPE(LORA) so both direct restore and recoverChipStateLoss() fail.
+    hal.reply({RADIOLIB_SX126X_CMD_SET_PACKET_TYPE, RADIOLIB_SX126X_PACKET_TYPE_LORA}, RADIOLIB_SX126X_STATUS_CMD_FAILED);
+
+    TEST_ASSERT_FALSE_MESSAGE(iface.exitCarrierSense(false),
+                              "exitCarrierSense(false) must return false when LoRa restore and recovery both fail");
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_FALSE(iface.getIsReceiving());
+    TEST_ASSERT_TRUE_MESSAGE(iface.getRxOffline(), "double failure must mark rxOffline for periodic recovery");
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, hal.count({RADIOLIB_SX126X_CMD_SET_RX}),
+                                     "must not arm SET_RX while chip could not leave G/FSK");
+}
+
+inline void test_radiolib_bw_clamp_dedup_and_fault_recovery_escalation()
+{
+    auto &iface = fakeCsInterface();
+
+    // 1. BW clamp warning deduplicates per clamped target and resets on unclamped or reconfigure().
+    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 600.0f));
+    TEST_ASSERT_FALSE(iface.callShouldLogBwClamp(true, 600.0f));
+    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 800.0f));
+    TEST_ASSERT_FALSE(iface.callShouldLogBwClamp(false, 200.0f));
+    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 800.0f));
+    iface.reconfigure();
+    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 800.0f));
+
+    // 2. endGfskCarrierSense() failure leaves rxOffline=true, returns false without calling startReceive(),
+    //    and stamps lastChipRecoveryMs so an immediate notifyCarrierSenseFault() skips a redundant second begin().
+    iface.resetState();
+    iface.endGfskReturn = false;
+    iface.recoverReturn = true;
+    Time::setTestMillis(5000);
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.exitCarrierSense(false));
+    TEST_ASSERT_TRUE(iface.getRxOffline());
+    TEST_ASSERT_FALSE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT32(0, iface.startReceiveCalls);
+    TEST_ASSERT_NOT_EQUAL(0, iface.lastChipRecoveryMs);
+    iface.notifyCarrierSenseFault();
+    TEST_ASSERT_EQUAL_UINT32(0, iface.recoverCalls);
+
+    // 3. notifyCarrierSenseFault() runs throttled recovery and re-arms RX on success without triggering a boot-loop
+    //    when LoRa RX remains healthy across > MAX_CHIP_RECOVERY_FAILURES throttle windows.
+    iface.resetState();
+    iface.recoverReturn = true;
+    const uint32_t savedRebootAt = rebootAtMsec;
+    rebootAtMsec = 0;
+    Time::setTestMillis(10000);
+    iface.notifyCarrierSenseFault();
+    TEST_ASSERT_EQUAL_UINT32(1, iface.recoverCalls);
+    TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
+
+    // Within 30s throttle window, a second fault does not re-run begin().
+    Time::setTestMillis(15000);
+    iface.notifyCarrierSenseFault();
+    TEST_ASSERT_EQUAL_UINT32(1, iface.recoverCalls);
+
+    for (uint8_t i = 1; i <= RadioLibInterface::MAX_CHIP_RECOVERY_FAILURES + 2; ++i) {
+        Time::setTestMillis(10000 + i * 35000UL);
+        iface.notifyCarrierSenseFault();
+    }
+    TEST_ASSERT_EQUAL_UINT32(1 + RadioLibInterface::MAX_CHIP_RECOVERY_FAILURES + 2, iface.recoverCalls);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, rebootAtMsec, "healthy RX must not reboot-loop on carrier-sense faults");
+    rebootAtMsec = savedRebootAt;
+    Time::useRealClock();
+}
+
 } // namespace carrier_sense_test
 
 static void runCarrierSenseDriverTests()
@@ -1504,6 +1607,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_sx126x_standbyForCarrierSense_avoids_reentrant_notify);
     RUN_TEST(test_sx126x_exitCarrierSense_rearmRx_false_vs_true);
     RUN_TEST(test_sx126x_exitCarrierSense_no_setRx_before_startSend_spi);
+    RUN_TEST(test_sx126x_endGfsk_double_failure_aborts_tx_and_marks_rxOffline);
 
     RUN_TEST(test_lr11x0_carrier_sense_enter_exit_and_rssi_skip_receive);
     RUN_TEST(test_lr11x0_carrier_sense_400khz_rxbw);
@@ -1524,6 +1628,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_radiolib_enterCarrierSense_reentrancy_and_exit_noop);
     RUN_TEST(test_radiolib_exitCarrierSense_rearmRx_false_vs_true);
     RUN_TEST(test_radiolib_onNotify_transmit_delay_pipeline_order);
+    RUN_TEST(test_radiolib_bw_clamp_dedup_and_fault_recovery_escalation);
 }
 
 static void runLr20x0CarrierSenseDriverTests()

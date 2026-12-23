@@ -78,7 +78,7 @@ template <class T> class SX128xInterface : public RadioLibInterface
 
     int16_t standbyForCarrierSense() override;
     bool beginGfskCarrierSense(float targetDscBwKHz) override;
-    void endGfskCarrierSense() override;
+    bool endGfskCarrierSense() override;
 
     uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
 

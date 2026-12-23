@@ -367,7 +367,7 @@ template <typename T> int16_t SX128xInterface<T>::standbyForCarrierSense()
 template <typename T> bool SX128xInterface<T>::beginGfskCarrierSense(float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectSx128xGfskBrBw(targetDscBwKHz);
-    if (bwSel.clamped) {
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
         LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to SX128x max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
     }
 
@@ -407,7 +407,7 @@ template <typename T> bool SX128xInterface<T>::beginGfskCarrierSense(float targe
     return true;
 }
 
-template <typename T> void SX128xInterface<T>::endGfskCarrierSense()
+template <typename T> bool SX128xInterface<T>::endGfskCarrierSense()
 {
     (void)standbyForCarrierSense();
 
@@ -431,12 +431,12 @@ template <typename T> void SX128xInterface<T>::endGfskCarrierSense()
 
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("SX128x endGfskCarrierSense %s%d, re-init", radioLibErr, err);
-        if (!reinitChip(false) || (err = programModemParams()) != RADIOLIB_ERR_NONE) {
+        if (!recoverChipStateLoss()) {
             LOG_ERROR("SX128x carrier-sense recovery failed %s%d", radioLibErr, err);
-        } else {
-            applyCadDetPeak();
+            return false;
         }
     }
+    return true;
 }
 
 /**

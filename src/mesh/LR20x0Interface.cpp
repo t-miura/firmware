@@ -573,7 +573,7 @@ template <typename T> int16_t LR20x0Interface<T>::standbyForCarrierSense()
 template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectLr2021GfskRxBw(targetDscBwKHz);
-    if (bwSel.clamped) {
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
         LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to LR2021 max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
     }
 
@@ -623,7 +623,7 @@ template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float targe
     return true;
 }
 
-template <typename T> void LR20x0Interface<T>::endGfskCarrierSense()
+template <typename T> bool LR20x0Interface<T>::endGfskCarrierSense()
 {
     (void)standbyForCarrierSense();
     // Flush any G/FSK demodulator bytes before returning to LoRa; the RX FIFO appends across frames.
@@ -645,10 +645,12 @@ template <typename T> void LR20x0Interface<T>::endGfskCarrierSense()
 
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("LR20x0 failed to restore LoRa after carrier sense %s%d, recovering", radioLibErr, err);
-        if (!fullBegin(getFreq())) {
+        if (!recoverChipStateLoss()) {
             LOG_ERROR("LR20x0 carrier-sense recovery failed");
+            return false;
         }
     }
+    return true;
 }
 
 /**

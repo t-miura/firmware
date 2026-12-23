@@ -87,8 +87,11 @@ bool SX126xInterface::init()
 
 #if HAS_LORA_FEM
     loraFEMInterface.init();
-    // Apply saved FEM LNA mode from config
+    // Apply saved FEM LNA mode from config; normalize pre-FEM NOT_PRESENT upgrades to the board's default mode.
     if (loraFEMInterface.isLnaCanControl()) {
+        if (config.lora.fem_lna_mode == meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT) {
+            config.lora.fem_lna_mode = DEFAULT_FEM_LNA_MODE;
+        }
         loraFEMInterface.setLnaMode(config.lora.fem_lna_mode);
     }
 #endif
@@ -540,7 +543,7 @@ int16_t SX126xInterface::standbyForCarrierSense()
 bool SX126xInterface::beginGfskCarrierSense(float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectSx126xGfskRxBw(targetDscBwKHz);
-    if (bwSel.clamped) {
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
         LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to SX126x max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
     }
 
@@ -581,7 +584,7 @@ bool SX126xInterface::beginGfskCarrierSense(float targetDscBwKHz)
     return true;
 }
 
-void SX126xInterface::endGfskCarrierSense()
+bool SX126xInterface::endGfskCarrierSense()
 {
     (void)standbyForCarrierSense();
 
@@ -611,8 +614,9 @@ void SX126xInterface::endGfskCarrierSense()
 
     if (err != RADIOLIB_ERR_NONE) {
         LOG_WARN("JP LBT: SX126x LoRa restore failed %s%d, recovering chip", radioLibErr, err);
-        recoverChipStateLoss();
+        return recoverChipStateLoss();
     }
+    return true;
 }
 
 /**
@@ -754,7 +758,10 @@ void SX126xInterface::rearmReceiveFromTask()
     if (rearmState != REARM_PENDING)
         return;
     // What startReceive() sends, less the standby: after TX_DONE the chip has already fallen back to standby.
-    setTransmitEnable(false);
+#if HAS_LORA_FEM
+    if (!loraFEMInterface.isLnaI2cControlled())
+#endif
+        setTransmitEnable(false);
     const int16_t err = startRxCommand();
     rearmErr = err;
     if (err != RADIOLIB_ERR_NONE) {
@@ -779,6 +786,10 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
         LOG_WARN("SX126X RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
     if (state != REARM_ARMED)
         return false;
+#if HAS_LORA_FEM
+    if (loraFEMInterface.isLnaI2cControlled())
+        setTransmitEnable(false);
+#endif
     RadioLibInterface::startReceive();
     rxArmedContinuous = true;
     enableInterrupt(isrRxLevel0);

@@ -22,7 +22,7 @@
 //     instead of gating only pause/backoff there and running LBT after CAD in checkCarrierSense().
 //   - #12446: losing the mandatory 50 ms pause when MeshBeaconTxHook::packetReleased() switches
 //     region back to non-JP and deletes JapanTxHook before the next JP packet arrives, or arming
-//     the 50 ms pause when onTransmit(pkt, false) fires on a failed TX start.
+//     the 50 ms pause when packetReleased() fires without postTransmit() on a failed TX start.
 //   - Hook registration order inversion: Head hooks (MeshBeaconTxHook / QzssDcr::ForwardingThread)
 //     must always execute before Tail-registered JapanTxHook regardless of registration order.
 //   - Non-JP regions (US, EU_868, ANZ, UNSET) having carrierSenseHookCount != 0, traversing
@@ -62,12 +62,15 @@ class MockRadioInterface : public RadioInterface
     uint32_t sampleCount = 0;
 
     bool enterCarrierSenseReturn = true;
+    bool enterCarrierSenseFault = true;
+    bool exitCarrierSenseReturn = true;
     bool inCarrierSenseMode = false;
     uint32_t enterCarrierSenseCount = 0;
     uint32_t exitCarrierSenseCount = 0;
     bool lastExitRearmRx = true;
     uint32_t exitRearmTrueCount = 0;
     uint32_t exitRearmFalseCount = 0;
+    uint32_t faultNotifyCount = 0;
     float lastTargetDscBwKHz = 0.0f;
     uint32_t samplesInCarrierSense = 0;
     uint32_t samplesOutsideCarrierSense = 0;
@@ -77,19 +80,23 @@ class MockRadioInterface : public RadioInterface
 
     void setBwForTest(float b) { bw = b; }
 
-    bool enterCarrierSense(float targetDscBwKHz) override
+    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
     {
         enterCarrierSenseCount++;
         lastTargetDscBwKHz = targetDscBwKHz;
         if (!enterCarrierSenseReturn) {
+            if (outFault)
+                *outFault = enterCarrierSenseFault;
             inCarrierSenseMode = false;
             return false;
         }
+        if (outFault)
+            *outFault = false;
         inCarrierSenseMode = true;
         return true;
     }
 
-    void exitCarrierSense(bool rearmRx = true) override
+    bool exitCarrierSense(bool rearmRx = true) override
     {
         exitCarrierSenseCount++;
         lastExitRearmRx = rearmRx;
@@ -98,7 +105,10 @@ class MockRadioInterface : public RadioInterface
         else
             exitRearmFalseCount++;
         inCarrierSenseMode = false;
+        return exitCarrierSenseReturn;
     }
+
+    void notifyCarrierSenseFault() override { faultNotifyCount++; }
 
     int16_t getCurrentRSSI() override
     {
@@ -174,16 +184,16 @@ class TestSimRadio : public SimRadio
         return fakeChannelActive || SimRadio::isChannelActive();
     }
 
-    bool enterCarrierSense(float targetDscBwKHz) override
+    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
     {
         enterCount++;
         lastTargetBwKHz = targetDscBwKHz;
         if (eventLog)
             eventLog->push_back("enterCarrierSense");
-        return SimRadio::enterCarrierSense(targetDscBwKHz);
+        return SimRadio::enterCarrierSense(targetDscBwKHz, outFault);
     }
 
-    void exitCarrierSense(bool rearmRx = true) override
+    bool exitCarrierSense(bool rearmRx = true) override
     {
         exitCount++;
         lastExitRearmRx = rearmRx;
@@ -193,7 +203,7 @@ class TestSimRadio : public SimRadio
             exitRearmFalseCount++;
         if (eventLog)
             eventLog->push_back(rearmRx ? "exitCarrierSense(true)" : "exitCarrierSense(false)");
-        SimRadio::exitCarrierSense(rearmRx);
+        return SimRadio::exitCarrierSense(rearmRx);
     }
 
     int16_t getCurrentRSSI() override
@@ -637,7 +647,7 @@ void test_dispatcher_integration(void)
     TEST_ASSERT_EQUAL_UINT32(1, radio.exitRearmFalseCount);
 
     // Complete sending
-    RadioTxHooks::onTransmit(&pkt, true);
+    RadioTxHooks::postTransmit(&radio, &pkt);
 
     // Consecutive transmit immediately after must defer via beforeTransmit() & preStageTransmit() without scanning
     meshtastic_MeshPacket pkt2 = meshtastic_MeshPacket_init_zero;
@@ -1520,11 +1530,11 @@ void test_deterministic_tail_hook_ordering(void)
     {
       public:
         std::vector<std::string> *trace = nullptr;
-        bool enterCarrierSense(float targetDscBwKHz) override
+        bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
         {
             if (trace)
                 trace->push_back("japan:enterCS");
-            return MockRadioInterface::enterCarrierSense(targetDscBwKHz);
+            return MockRadioInterface::enterCarrierSense(targetDscBwKHz, outFault);
         }
     };
 
@@ -1573,7 +1583,7 @@ void test_deterministic_tail_hook_ordering(void)
     trace.clear();
     lateHead.nextBeforeAction = RadioTxHook::PRETX_DEFER;
     Time::setTestMillis(1000);
-    RadioTxHooks::onTransmit(&pkt, true); // arm 50ms pause on JapanTxHook
+    RadioTxHooks::postTransmit(&radio, &pkt); // arm 50ms pause on JapanTxHook
     Time::setTestMillis(1010);
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &pkt));
     TEST_ASSERT_EQUAL_UINT32(1, trace.size());
@@ -1582,7 +1592,7 @@ void test_deterministic_tail_hook_ordering(void)
 
 // #12446: Mandatory 50 ms post-TX pause must survive MeshBeacon-style JP <-> non-JP region
 // switches across reconfigure() / initJapanTxHook() deletion/recreation, must not arm on
-// failed startSend (onTransmit(pkt, false)), and must clear on reset() / resetPauseState().
+// failed startSend (packetReleased without postTransmit), and must clear on reset() / resetPauseState().
 void test_persistent_pause_across_mesh_beacon_region_switches(void)
 {
     MockRadioInterface radio;
@@ -1592,13 +1602,13 @@ void test_persistent_pause_across_mesh_beacon_region_switches(void)
     pkt2.id = 0xA302;
 
     // 1. JP -> non-JP -> JP transition via reconfigure():
-    //    onTransmit(pkt1, true) runs at ISR_TX while still in JP, BEFORE packetReleased() restores US.
+    //    postTransmit() runs in detachSentPacket(true) while still in JP, BEFORE packetReleased() restores US.
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
     radio.reconfigure();
     TEST_ASSERT_NOT_NULL(japanTxHook);
 
     Time::setTestMillis(1000);
-    RadioTxHooks::onTransmit(&pkt1, true);
+    RadioTxHooks::postTransmit(&radio, &pkt1);
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
     radio.reconfigure(); // packetReleased switches region away -> deletes japanTxHook
     TEST_ASSERT_NULL(japanTxHook);
@@ -1633,7 +1643,7 @@ void test_persistent_pause_across_mesh_beacon_region_switches(void)
     TEST_ASSERT_NOT_NULL(japanTxHook);
 
     Time::setTestMillis(2000);
-    RadioTxHooks::onTransmit(&pkt1, true);
+    RadioTxHooks::postTransmit(&radio, &pkt1);
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
     radio.reconfigure();
     TEST_ASSERT_NULL(japanTxHook);
@@ -1649,28 +1659,146 @@ void test_persistent_pause_across_mesh_beacon_region_switches(void)
     Time::setTestMillis(2050);
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, RadioTxHooks::beforeTransmit(&radio, &pkt2));
 
-    // 3. onTransmit(pkt, false) (TX start / failed startSend) must NOT arm the 50 ms pause
+    // 3. Failed startSend (detachSentPacket(false): packetReleased without postTransmit) must NOT arm the 50 ms pause
     JapanTxHook::resetPauseState();
     Time::setTestMillis(3000);
-    RadioTxHooks::onTransmit(&pkt1, false);
+    RadioTxHooks::packetReleased(&radio, &pkt1);
     Time::setTestMillis(3005);
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, RadioTxHooks::beforeTransmit(&radio, &pkt2));
     TEST_ASSERT_EQUAL_UINT32(0, RadioTxHooks::getDeferDelayMs(3005));
 
     // 4. Both hook.reset() and JapanTxHook::resetPauseState() clear persistent pause state
     Time::setTestMillis(4000);
-    RadioTxHooks::onTransmit(&pkt1, true);
+    RadioTxHooks::postTransmit(&radio, &pkt1);
     Time::setTestMillis(4010);
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &pkt2));
     japanTxHook->reset();
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, RadioTxHooks::beforeTransmit(&radio, &pkt2));
 
     Time::setTestMillis(5000);
-    RadioTxHooks::onTransmit(&pkt1, true);
+    RadioTxHooks::postTransmit(&radio, &pkt1);
     Time::setTestMillis(5010);
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, RadioTxHooks::beforeTransmit(&radio, &pkt2));
     JapanTxHook::resetPauseState();
     TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, RadioTxHooks::beforeTransmit(&radio, &pkt2));
+}
+
+// Persistent 50 ms pause and LBT backoff must not suffer unsigned half-range (~24.85-day) stall when
+// remaining armed across a long quiet interval or region switch.
+void test_persistent_pause_and_backoff_half_range_wrap_no_multiday_stall(void)
+{
+    setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    MockRadioInterface radio;
+    meshtastic_MeshPacket pkt1 = meshtastic_MeshPacket_init_zero;
+    pkt1.id = 0xA351;
+    meshtastic_MeshPacket pkt2 = meshtastic_MeshPacket_init_zero;
+    pkt2.id = 0xA352;
+
+    // 1. Arm pause at t=1000, then jump ~24.86 days forward (past 0x80000000u).
+    JapanTxHook hook;
+    Time::setTestMillis(1000);
+    hook.postTransmit(&radio, &pkt1);
+
+    const uint32_t afterHalfRange = 1000u + 0x80000100u;
+    Time::setTestMillis(afterHalfRange);
+    TEST_ASSERT_EQUAL_UINT32(0, hook.getDeferDelayMs(afterHalfRange));
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, hook.preStageTransmit(&radio, &pkt2));
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, hook.beforeTransmit(&radio, &pkt2));
+
+    // 2. Across JP -> US -> ~24.86 days -> JP, JapanTxHook constructor clears expired static pauseArmed.
+    Time::setTestMillis(2000);
+    hook.postTransmit(&radio, &pkt1);
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    radio.reconfigure();
+    TEST_ASSERT_NULL(japanTxHook);
+
+    const uint32_t returnTime = 2000u + 0x80000100u;
+    Time::setTestMillis(returnTime);
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    radio.reconfigure();
+    TEST_ASSERT_NOT_NULL(japanTxHook);
+    TEST_ASSERT_EQUAL_UINT32(0, japanTxHook->getDeferDelayMs(returnTime));
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, japanTxHook->beforeTransmit(&radio, &pkt2));
+
+    // 3. Armed LBT backoff also clears cleanly past 0x80000000u instead of returning a multi-day delay.
+    radio.rssiToReturn = -60;
+    Time::setTestMillis(5000);
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt2));
+    const uint32_t backoffHalfRange = 5000u + 0x80000100u;
+    Time::setTestMillis(backoffHalfRange);
+    TEST_ASSERT_EQUAL_UINT32(0, hook.getDeferDelayMs(backoffHalfRange));
+    TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_SEND, hook.beforeTransmit(&radio, &pkt2));
+}
+
+// Carrier-sense fault escalation: rxBusy contention (outFault=false) must never trigger chip recovery;
+// consecutive hardware faults (outFault=true, 0 valid RSSI samples, or failed exitCarrierSense) must
+// remain fail-closed (PRETX_DEFER) and escalate after MAX_CONSECUTIVE_CS_FAULTS; valid RSSI scans
+// (clear or RF busy) clear fault tracking.
+void test_carrier_sense_fault_escalation_and_double_failure_abort(void)
+{
+    setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    JapanTxHook hook;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0xA361;
+
+    // 1. Normal contention (rxBusy: outFault=false) defers without escalating faults.
+    {
+        MockRadioInterface radio;
+        radio.enterCarrierSenseReturn = false;
+        radio.enterCarrierSenseFault = false;
+        for (uint8_t i = 0; i < 5; ++i) {
+            Time::setTestMillis(1000 + i * 5000);
+            TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+        }
+        TEST_ASSERT_EQUAL_UINT8(0, hook.getConsecutiveCsFaults());
+        TEST_ASSERT_EQUAL_UINT32(0, radio.faultNotifyCount);
+    }
+
+    // 2. Three consecutive entry hardware faults (outFault=true) trigger notifyCarrierSenseFault once.
+    {
+        hook.reset();
+        MockRadioInterface radio;
+        radio.enterCarrierSenseReturn = false;
+        radio.enterCarrierSenseFault = true;
+        for (uint8_t i = 0; i < JapanTxHook::MAX_CONSECUTIVE_CS_FAULTS - 1; ++i) {
+            Time::setTestMillis(2000 + i * 5000);
+            TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+            TEST_ASSERT_EQUAL_UINT32(0, radio.faultNotifyCount);
+        }
+        Time::setTestMillis(20000);
+        TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+        TEST_ASSERT_EQUAL_UINT32(1, radio.faultNotifyCount);
+        TEST_ASSERT_EQUAL_UINT8(0, hook.getConsecutiveCsFaults());
+    }
+
+    // 3. Valid busy RF scan (-75 dBm) resets consecutive fault count and marks CS healthy.
+    {
+        hook.reset();
+        MockRadioInterface radio;
+        radio.rssiToReturn = -706; // 0 valid samples -> fault
+        Time::setTestMillis(30000);
+        TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+        TEST_ASSERT_EQUAL_UINT8(1, hook.getConsecutiveCsFaults());
+
+        radio.rssiToReturn = -75; // real RF energy >= -80 dBm
+        Time::setTestMillis(40000);
+        TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+        TEST_ASSERT_EQUAL_UINT8(0, hook.getConsecutiveCsFaults());
+        TEST_ASSERT_EQUAL_UINT32(0, radio.faultNotifyCount);
+    }
+
+    // 4. Failed exitCarrierSense(false) on an otherwise clear scan must abort TX (PRETX_DEFER) and escalate after 3 faults.
+    {
+        hook.reset();
+        MockRadioInterface radio;
+        radio.rssiToReturn = -95;
+        radio.exitCarrierSenseReturn = false;
+        for (uint8_t i = 0; i < JapanTxHook::MAX_CONSECUTIVE_CS_FAULTS; ++i) {
+            Time::setTestMillis(50000 + i * 5000);
+            TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+        }
+        TEST_ASSERT_EQUAL_UINT32(1, radio.faultNotifyCount);
+    }
 }
 
 #if ARCH_PORTDUINO
@@ -1940,6 +2068,8 @@ void setup()
     RUN_TEST(test_carrier_sense_hook_count_and_non_jp_zero_overhead_isolation);
     RUN_TEST(test_deterministic_tail_hook_ordering);
     RUN_TEST(test_persistent_pause_across_mesh_beacon_region_switches);
+    RUN_TEST(test_persistent_pause_and_backoff_half_range_wrap_no_multiday_stall);
+    RUN_TEST(test_carrier_sense_fault_escalation_and_double_failure_abort);
 #if ARCH_PORTDUINO
     RUN_TEST(test_simradio_non_jp_isolation);
     RUN_TEST(test_simradio_jp_tx_pipeline_ordering);

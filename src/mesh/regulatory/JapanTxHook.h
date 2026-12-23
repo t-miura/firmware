@@ -21,6 +21,7 @@ class JapanTxHook : public RadioTxHook
     // Lower bound accommodates SX126x (-141 dBm), SX127x (-164 dBm HF offset), and LR11x0, above SPI errors (< -500).
     static constexpr int16_t RSSI_VALID_MIN = -192;
     static constexpr int16_t RSSI_INVALID_DRIVER_ERROR = -706;
+    static constexpr uint8_t MAX_CONSECUTIVE_CS_FAULTS = 3;
 
     JapanTxHook();
     virtual ~JapanTxHook();
@@ -30,7 +31,6 @@ class JapanTxHook : public RadioTxHook
     PreTxAction checkCarrierSense(RadioInterface *iface, meshtastic_MeshPacket *p) override;
     uint32_t getDeferDelayMs(uint32_t now) const override;
     void postTransmit(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
-    void onTransmit(const meshtastic_MeshPacket *p, bool completed) override;
     void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
 
     static uint32_t getTxPauseDurationMs();
@@ -49,13 +49,16 @@ class JapanTxHook : public RadioTxHook
     uint32_t getLastTxEndTime() const;
     void setLastTxEndTime(uint32_t t);
     uint32_t getBusyCount() const { return busyCount; }
+    uint8_t getConsecutiveCsFaults() const { return consecutiveCsFaults; }
     void resetBusyCount() { busyCount = 0; }
     void reset();
 
   private:
-    uint32_t backoffUntilMs = 0;
+    uint32_t backoffStartMs = 0;
+    uint32_t backoffDurationMs = 0;
     bool backoffArmed = false;
     uint32_t busyCount = 0;
+    uint8_t consecutiveCsFaults = 0;
     const meshtastic_MeshPacket *backoffPacket = nullptr;
     bool inCarrierSense = false;
 };

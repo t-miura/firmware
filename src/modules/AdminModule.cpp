@@ -1223,6 +1223,9 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
         // Apply FEM LNA mode from config (only meaningful on hardware that supports it)
         // Note that a rejected lora config will revert this as well.
         if (loraFEMInterface.isLnaCanControl()) {
+            if (validatedLora.fem_lna_mode == meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT) {
+                validatedLora.fem_lna_mode = DEFAULT_FEM_LNA_MODE;
+            }
             loraFEMInterface.setLnaMode(validatedLora.fem_lna_mode);
         } else if (validatedLora.fem_lna_mode != meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT) {
             // Hardware FEM does not support LNA control; normalize stored config to match actual capability

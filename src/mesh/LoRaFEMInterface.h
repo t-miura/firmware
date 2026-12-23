@@ -5,6 +5,10 @@
 #include "mesh/generated/meshtastic/config.pb.h"
 #include <stdint.h>
 
+#ifndef DEFAULT_FEM_LNA_MODE
+#define DEFAULT_FEM_LNA_MODE meshtastic_Config_LoRaConfig_FEM_LNA_Mode_AUTO
+#endif
+
 typedef enum { GC1109_PA, KCT8103L_PA, STATION_G3_FEM, M5STACK_UNITC6L_FEM, OTHER_FEM_TYPES } LoRaFEMType;
 
 class LoRaFEMInterface
@@ -33,6 +37,7 @@ class LoRaFEMInterface
     int16_t getRxLnaGainDb(void) { return (lna_can_control && lna_enabled) ? lna_gain_db : 0; }
     int8_t powerConversion(int8_t loraOutputPower);
     bool isLnaCanControl(void) { return lna_can_control; }
+    bool isLnaI2cControlled(void) const { return fem_type == M5STACK_UNITC6L_FEM; }
 
   private:
     /** Called from init() once a FEM's LNA is known to be switchable: driving pin to onLevel switches it in */
