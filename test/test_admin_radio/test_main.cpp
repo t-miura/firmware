@@ -3569,6 +3569,334 @@ static void test_handleSetConfig_jpGiteki_remoteRejectRepliesBadRequest()
     testAdmin->drainReply();
 }
 
+// ---------------------------------------------------------------------------
+// Per-device JP Giteki TX power admin clamping (local & remote), negative floor,
+// and Ham mode clamp without bypass
+//
+// Pinned:
+//   - Local AdminModule::handleSetConfig(fromOthers=false) clamps excess tx_power (> maxTxPower)
+//     to maxTxPower and below-floor tx_power (< -9) to -9 dBm with Level_INFO "for this device",
+//     while keeping 0 and [-9, -1] untouched with zero notifications.
+//   - Remote AdminModule::handleSetConfig(fromOthers=true) & handleReceivedProtobuf(): when preset,
+//     bandwidth, and slot are valid on JP, over-cap tx_power (e.g. 13 dBm or 30 dBm on US->JP) is
+//     clamped cleanly to maxTxPower and accepted (Routing_Error_NONE) so remote clients carrying the
+//     13 dBm JP slider value still work; disallowed preset/slot with over-cap tx_power is refused
+//     with Routing_Error_BAD_REQUEST and preserves oldLoraConfig.
+//   - AdminModule::handleSetHamMode() on JP clamps tx_power into [-9, maxTxPower] with no Ham bypass.
+// ---------------------------------------------------------------------------
+
+static void test_handleSetConfig_jpGiteki_txPowerLocalClampsAndNotifies()
+{
+    JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                         923.5f,
+                                         0.0f,
+                                         0.0f,
+                                         JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                         0u,
+                                         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    c6l.maxTxPower1UnitDbm = 6;
+    c6l.maxTxPower3UnitDbm = 1;
+    JapanRegulatory::ScopedTestGitekiLimits scope(c6l);
+
+    auto resetBaseline = []() {
+        channels.initDefaults();
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.tx_power = 4;
+        initRegion();
+        capturedWarnings.clear();
+        capturedTypes.clear();
+        capturedLevels.clear();
+        testAdmin->deferSaves();
+    };
+
+    // 1. tx_power = 13 on 6 dBm 1-unit device clamps to 6 and emits Level_INFO notification
+    resetBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.tx_power = 13;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+    }
+    TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+    TEST_ASSERT_FALSE(capturedLevels.empty());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 2. Switching to custom 500 kHz (1 dBm cap) with tx_power = 6 clamps tx_power to 1 + Level_INFO
+    resetBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.bandwidth = 500;
+        c.payload_variant.lora.spread_factor = 7;
+        c.payload_variant.lora.coding_rate = 5;
+        c.payload_variant.lora.channel_num = 4;
+        c.payload_variant.lora.tx_power = 6;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+    }
+    TEST_ASSERT_FALSE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL_UINT16(500, config.lora.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32(4, config.lora.channel_num);
+    TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
+    TEST_ASSERT_FALSE(capturedLevels.empty());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 3. tx_power = 0 (default max) and low negative power (-5, -9 dBm) succeed with zero notifications
+    for (int8_t okPower : {int8_t(0), int8_t(-5), int8_t(-9)}) {
+        resetBaseline();
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.tx_power = okPower;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+        TEST_ASSERT_EQUAL_INT8(okPower, config.lora.tx_power);
+        TEST_ASSERT_TRUE(capturedWarnings.empty());
+    }
+
+    // 4. Local region switch US -> JP carrying tx_power = 30 clamps to 6 + Level_INFO
+    channels.initDefaults();
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    config.lora.tx_power = 30;
+    initRegion();
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+    testAdmin->deferSaves();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.tx_power = 30;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+    }
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+    TEST_ASSERT_FALSE(capturedLevels.empty());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 5. Below-floor negative tx_power (-20, -128) clamps to -9 dBm (never maxTxPower) + Level_INFO
+    for (int8_t tooLow : {int8_t(-20), int8_t(-128)}) {
+        resetBaseline();
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.tx_power = tooLow;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+        TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, config.lora.tx_power);
+        TEST_ASSERT_FALSE(capturedLevels.empty());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    }
+}
+
+static void test_handleSetConfig_jpGiteki_txPowerRemoteClampsWhileFreqRefuses()
+{
+    JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                         923.5f,
+                                         0.0f,
+                                         0.0f,
+                                         JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                         0u,
+                                         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    c6l.maxTxPower1UnitDbm = 6;
+    c6l.maxTxPower3UnitDbm = 1;
+    JapanRegulatory::ScopedTestGitekiLimits scope(c6l);
+
+    auto setupActiveBaseline = []() {
+        channels.initDefaults();
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.channel_num = 14;
+        config.lora.tx_power = 4;
+        initRegion();
+        error_code = meshtastic_CriticalErrorCode_NONE;
+        capturedWarnings.clear();
+        capturedTypes.clear();
+        capturedLevels.clear();
+        testAdmin->deferSaves();
+    };
+
+    // 1. Remote valid preset + tx_power = 13 + hop_limit = 4 -> accepted, clamps tx_power to 6 dBm + Level_INFO
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.channel_num = 14;
+        c.payload_variant.lora.hop_limit = 4;
+        c.payload_variant.lora.tx_power = 13;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+    }
+    TEST_ASSERT_EQUAL_UINT32(4, config.lora.hop_limit);
+    TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 2. Remote valid custom 500 kHz (1 dBm cap) carrying tx_power = 6 -> accepted, clamps tx_power to 1 dBm
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.bandwidth = 500;
+        c.payload_variant.lora.spread_factor = 7;
+        c.payload_variant.lora.coding_rate = 5;
+        c.payload_variant.lora.channel_num = 4;
+        c.payload_variant.lora.tx_power = 6;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+    }
+    TEST_ASSERT_FALSE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL_UINT16(500, config.lora.bandwidth);
+    TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 3. Remote region switch US -> JP with valid LITE_FAST carrying tx_power = 30 -> switches to JP, clamps to 6 dBm
+    channels.initDefaults();
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    config.lora.tx_power = 30;
+    initRegion();
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+    testAdmin->deferSaves();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.tx_power = 30;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+    }
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 4. Remote disallowed preset (SHORT_FAST) + tx_power = 13 -> STILL refused cleanly (returns false, baseline intact)
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+        c.payload_variant.lora.tx_power = 13;
+        TEST_ASSERT_FALSE(testAdmin->handleSetConfig(c, true));
+    }
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_INT8(4, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+
+    // 5. Remote valid low negative power (-5 dBm) kept; below-floor (-128) floored to -9 dBm
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.channel_num = 14;
+        c.payload_variant.lora.tx_power = -5;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+        TEST_ASSERT_EQUAL_INT8(-5, config.lora.tx_power);
+        TEST_ASSERT_TRUE(capturedWarnings.empty());
+
+        c.payload_variant.lora.tx_power = -128;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+        TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    }
+}
+
+static void test_handleSetHamMode_jpGiteki_clampsTxPowerNoBypass()
+{
+    JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                         923.5f,
+                                         0.0f,
+                                         0.0f,
+                                         JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                         0u,
+                                         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    c6l.maxTxPower1UnitDbm = 6;
+    c6l.maxTxPower3UnitDbm = 1;
+    JapanRegulatory::ScopedTestGitekiLimits scope(c6l);
+
+    // 1. Activating Ham mode on JP with tx_power = 20 clamps to 6 dBm (no Ham bypass)
+    owner = meshtastic_User_init_zero;
+    channels.initDefaults();
+    nodeInfoModule = reinterpret_cast<NodeInfoModule *>(1);
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    initRegion();
+    testAdmin->deferSaves();
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+
+    meshtastic_HamParameters ham = meshtastic_HamParameters_init_zero;
+    strncpy(ham.call_sign, "JQ1XYZ", sizeof(ham.call_sign) - 1);
+    ham.frequency = 923.0f;
+    ham.tx_power = 20;
+    TEST_ASSERT_TRUE(testAdmin->handleSetHamMode(ham));
+    TEST_ASSERT_TRUE(owner.is_licensed);
+    TEST_ASSERT_EQUAL_INT8_MESSAGE(6, config.lora.tx_power, "Ham mode on JP must not exceed Giteki 6 dBm cap");
+
+    // 2. Subsequent remote write of tx_power = 13 while licensed on JP still clamps to 6 dBm (no Ham bypass)
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.tx_power = 13;
+        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+    }
+    TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedLevels.size());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 3. Explicit 0 dBm cap device: Ham mode with tx_power = 10 clamps down to 0 dBm
+    {
+        JapanRegulatory::GitekiLimits zeroMw = {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        zeroMw.maxTxPowerDbm = 0;
+        JapanRegulatory::ScopedTestGitekiLimits zeroScope(zeroMw);
+        owner = meshtastic_User_init_zero;
+        config.lora.tx_power = 0;
+
+        meshtastic_HamParameters hamZero = meshtastic_HamParameters_init_zero;
+        strncpy(hamZero.call_sign, "JQ1ZRO", sizeof(hamZero.call_sign) - 1);
+        hamZero.tx_power = 10;
+        TEST_ASSERT_TRUE(testAdmin->handleSetHamMode(hamZero));
+        TEST_ASSERT_TRUE(owner.is_licensed);
+        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+    }
+
+    // 4. Low negative Ham tx_power (-5) is preserved; below-floor (-128) clamps to -9 dBm
+    owner = meshtastic_User_init_zero;
+    config.lora.tx_power = 4;
+    capturedWarnings.clear();
+    {
+        meshtastic_HamParameters hamLow = meshtastic_HamParameters_init_zero;
+        strncpy(hamLow.call_sign, "JQ1LOW", sizeof(hamLow.call_sign) - 1);
+        hamLow.frequency = 923.0f;
+        hamLow.tx_power = -5;
+        TEST_ASSERT_TRUE(testAdmin->handleSetHamMode(hamLow));
+        TEST_ASSERT_EQUAL_INT8(-5, config.lora.tx_power);
+    }
+    {
+        meshtastic_HamParameters hamFloor = meshtastic_HamParameters_init_zero;
+        strncpy(hamFloor.call_sign, "JQ1FLR", sizeof(hamFloor.call_sign) - 1);
+        hamFloor.frequency = 923.0f;
+        hamFloor.tx_power = -128;
+        TEST_ASSERT_TRUE(testAdmin->handleSetHamMode(hamFloor));
+        TEST_ASSERT_EQUAL_INT8(JapanRegulatory::JP_MIN_TX_POWER_DBM, config.lora.tx_power);
+    }
+}
+
 // -----------------------------------------------------------------------
 // Test runner
 // -----------------------------------------------------------------------
@@ -3748,6 +4076,9 @@ void setup()
     RUN_TEST(test_handleSetConfig_jpGiteki_regionSwitchAndHamModeNoBypass);
     RUN_TEST(test_handleSetConfig_jpGiteki_sub62_5kHz_c6lMaskVsBwMax);
     RUN_TEST(test_handleSetConfig_jpGiteki_remoteRejectRepliesBadRequest);
+    RUN_TEST(test_handleSetConfig_jpGiteki_txPowerLocalClampsAndNotifies);
+    RUN_TEST(test_handleSetConfig_jpGiteki_txPowerRemoteClampsWhileFreqRefuses);
+    RUN_TEST(test_handleSetHamMode_jpGiteki_clampsTxPowerNoBypass);
 
     // Channel-configuration warning + coalescing
     RUN_TEST(test_set_channel_forgets_every_channel_proof);

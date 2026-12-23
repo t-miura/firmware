@@ -1261,6 +1261,11 @@ bool AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
             //  use_preset and bandwidth are coerced into valid values by the check.
         }
 
+        // Clamp JP TX power into [JP_MIN_TX_POWER_DBM, maxTxPower] for accepted local and remote configs.
+        if (!rejectedJpRemote && validatedLora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+            RadioInterface::clampConfigLora(validatedLora);
+        }
+
         // All LoRa radio changes apply live via configChanged observer → reconfigure().
         // reconfigure() puts the radio in standby, reprograms all modem parameters, and restarts receive.
         requiresReboot = false;
@@ -2074,7 +2079,7 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     }
     owner.is_licensed = true;
     config.lora.override_duty_cycle = true;
-    config.lora.tx_power = p.tx_power;
+    config.lora.tx_power = static_cast<int8_t>(std::clamp<int32_t>(p.tx_power, -128, 127));
     config.lora.override_frequency = p.frequency;
     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
         RadioInterface::clampConfigLora(config.lora);
