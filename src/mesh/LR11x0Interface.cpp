@@ -4,6 +4,33 @@
 #include "configuration.h"
 #include "error.h"
 #include "mesh/NodeDB.h"
+#include "regulatory/GfskCarrierSenseBw.h"
+
+namespace
+{
+// RadioLib keeps fast mode-switch & GFSK helpers protected; reach them via a derived type without resetting the chip.
+template <class R> struct Lr11x0Cmds : R {
+    static int16_t cmdSetDioIrqParams(R &r, uint32_t irq)
+    {
+        int16_t (R::*fn)(uint32_t) = &Lr11x0Cmds::setDioIrqParams;
+        return (r.*fn)(irq);
+    }
+    static int16_t cmdClearIrqState(R &r, uint32_t irq) { return (r.*&Lr11x0Cmds::clearIrqState)(irq); }
+    static int16_t cmdSetPacketType(R &r, uint8_t type) { return (r.*&Lr11x0Cmds::setPacketType)(type); }
+    static int16_t cmdSetModulationParamsGFSK(R &r, uint32_t br, uint8_t sh, uint8_t rxBw, uint32_t freqDev)
+    {
+        return (r.*&Lr11x0Cmds::setModulationParamsGFSK)(br, sh, rxBw, freqDev);
+    }
+    static int16_t cmdWorkaroundGFSK(R &r) { return (r.*&Lr11x0Cmds::workaroundGFSK)(); }
+    static int16_t cmdSetPacketParamsGFSK(R &r, uint16_t preambleLen, uint8_t preambleDetectorLen, uint8_t syncWordLen,
+                                          uint8_t addrCmp, uint8_t packType, uint8_t payloadLen, uint8_t crcType, uint8_t whiten)
+    {
+        return (r.*&Lr11x0Cmds::setPacketParamsGFSK)(preambleLen, preambleDetectorLen, syncWordLen, addrCmp, packType, payloadLen,
+                                                     crcType, whiten);
+    }
+    static int16_t cmdSetRx(R &r, uint32_t timeout) { return (r.*&Lr11x0Cmds::setRx)(timeout); }
+};
+} // namespace
 
 // A variant may define LR11X0_UPDATE_FIRMWARE_TO to a Semtech transceiver firmware version (e.g. 0x0402) to
 // bake that image in and update the radio on first boot. Every supported image is 61320 words, so this costs
@@ -540,6 +567,87 @@ template <typename T> void LR11x0Interface<T>::setStandby()
 {
     int16_t err = trySetStandby();
     assert(err == RADIOLIB_ERR_NONE);
+}
+
+template <typename T> int16_t LR11x0Interface<T>::standbyForCarrierSense()
+{
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    // Match reconfigure(): entering standby voids any pending/armed readout-task RX re-arm.
+    rearmState = REARM_NONE;
+    rxArmedBeforeTxDone = false;
+#endif
+    int16_t err = lora.standby();
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_DEBUG_RADIO("LR11x0 standby failed, err %d", err);
+    }
+    disableInterrupt();
+    isReceiving = false;
+    rxArmedContinuous = false;
+    activeReceiveStart = 0;
+    completeSending();
+    RadioLibInterface::setStandby();
+    return err;
+}
+
+template <typename T> bool LR11x0Interface<T>::beginGfskCarrierSense(float targetDscBwKHz)
+{
+    const GfskRxBwSelection bwSel = selectLr11x0GfskRxBw(targetDscBwKHz);
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
+        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to LR11x0 max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    }
+
+    int16_t err = Lr11x0Cmds<T>::cmdSetDioIrqParams(lora, RADIOLIB_LR11X0_IRQ_NONE);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdClearIrqState(lora, RADIOLIB_LR11X0_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdSetPacketType(lora, RADIOLIB_LR11X0_PACKET_TYPE_GFSK);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdSetModulationParamsGFSK(lora, 50000, RADIOLIB_LR11X0_GFSK_SHAPING_NONE, bwSel.regValue, 25000);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdWorkaroundGFSK(lora);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdSetPacketParamsGFSK(
+            lora, 8, RADIOLIB_LR11X0_GFSK_PREAMBLE_DETECT_DISABLED, 0, RADIOLIB_LR11X0_GFSK_ADDR_FILTER_DISABLED,
+            RADIOLIB_LR11X0_GFSK_PACKET_LENGTH_VARIABLE, RADIOLIB_LR11X0_MAX_PACKET_LENGTH, RADIOLIB_LR11X0_GFSK_CRC_DISABLED,
+            RADIOLIB_LR11X0_GFSK_WHITENING_DISABLED);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setFrequency(getFreq());
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setRxBoostedGainMode(false);
+    if (err == RADIOLIB_ERR_NONE) {
+        module.setRfSwitchState(Module::MODE_RX);
+        err = Lr11x0Cmds<T>::cmdSetRx(lora, RADIOLIB_LR11X0_RX_TIMEOUT_INF);
+    }
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("LR11x0 beginGfskCarrierSense failed %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
+
+template <typename T> bool LR11x0Interface<T>::endGfskCarrierSense()
+{
+    (void)standbyForCarrierSense();
+    int16_t err = Lr11x0Cmds<T>::cmdClearIrqState(lora, RADIOLIB_LR11X0_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdSetDioIrqParams(lora, RADIOLIB_LR11X0_IRQ_NONE);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Lr11x0Cmds<T>::cmdSetPacketType(lora, RADIOLIB_LR11X0_PACKET_TYPE_LORA);
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams();
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setCRC(2);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.invertIQ(false);
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_ERROR("LR11x0 failed to restore LoRa after carrier sense %s%d, recovering", radioLibErr, err);
+        if (!recoverChipStateLoss()) {
+            LOG_ERROR("LR11x0 carrier-sense recovery failed");
+            return false;
+        }
+    }
+    return true;
 }
 
 /**
