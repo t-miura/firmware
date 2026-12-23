@@ -88,5 +88,11 @@
 // Internally the TTGO module hooks the SX1262-DIO2 in to control the TX/RX switch (which is the default for
 // the sx1262interface code)
 
+// JP Giteki limits (LILYGO T-Watch S3, MIC 211-240808: single channel 923.0 MHz, <= 125 kHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 922.9f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.1f
+#define JP_GITEKI_BW_MAX_KHZ 125.0f
+#define JP_GITEKI_MAX_BONDED_UNITS 1u
+
 #define USE_VIRTUAL_KEYBOARD 1
 #define DISPLAY_CLOCK_FRAME 1

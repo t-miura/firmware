@@ -155,6 +155,14 @@ static const uint8_t A5 = PIN_A5;
 #define SX126X_DIO2_AS_RF_SWITCH // DIO2 is used to control the TX side of the RF switch
 #define SX126X_DIO3_TCXO_VOLTAGE 1.8
 
+#if !defined(XIAO_BLE_LEGACY_PINOUT) && !defined(EBYTE_E22) && !defined(EBYTE_E22_900M30S) && !defined(EBYTE_E22_900M33S)
+// JP Giteki limits (Seeed Wio-SX1262, MIC 201-250230: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 920.5f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.5f
+#define JP_GITEKI_BW_MAX_KHZ 250.0f
+#define JP_GITEKI_MAX_BONDED_UNITS 2u
+#endif
+
 /*
  * SPI Interfaces
  * Defined after pinout for SX1262x to factor in CS pinout variations
