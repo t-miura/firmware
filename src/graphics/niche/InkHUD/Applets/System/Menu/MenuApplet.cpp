@@ -25,6 +25,7 @@
 #include "graphics/niche/Utils/FlashData.h"
 #include "main.h"
 #include "mesh/generated/meshtastic/deviceonly.pb.h"
+#include "mesh/regulatory/JapanRegulatory.h"
 #include "modules/GeofenceModule.h"
 #include "modules/WaypointModule.h"
 #include <RadioLibInterface.h>
@@ -386,6 +387,10 @@ static void applyLoRaRegion(meshtastic_Config_LoRaConfig_RegionCode region)
     if (MQTT::applyRegionRootTopic(myRegion->name))
         changes |= SEGMENT_MODULECONFIG;
 #endif
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        RadioInterface::clampConfigLora(config.lora);
+    }
+
     // Notify UI that changes are being applied
     InkHUD::InkHUD::getInstance()->notifyApplyingChanges();
     service->reloadConfig(changes);
@@ -417,6 +422,10 @@ static void applyLoRaPreset(meshtastic_Config_LoRaConfig_ModemPreset preset)
 
     config.lora.use_preset = true;
     config.lora.modem_preset = preset;
+
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        RadioInterface::clampConfigLora(config.lora);
+    }
 
     nodeDB->saveToDisk(SEGMENT_CONFIG);
     service->reloadConfig(SEGMENT_CONFIG);
@@ -2081,7 +2090,11 @@ void InkHUD::MenuApplet::showPage(MenuPage page)
         if (myRegion && myRegion->profile) {
             const meshtastic_Config_LoRaConfig_ModemPreset *presets = myRegion->getAvailablePresets();
             size_t numPresets = myRegion->getNumPresets();
+            const bool isJP = (myRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP);
+            const JapanRegulatory::GitekiLimits jpLimits = JapanRegulatory::getGitekiLimits();
             for (size_t i = 0; i < numPresets && regionPresetCount < MAX_REGION_PRESETS; ++i) {
+                if (isJP && !JapanRegulatory::isPresetAllowedForDevice(myRegion, presets[i], jpLimits))
+                    continue;
                 regionPresets[regionPresetCount++] = presets[i];
                 const char *name = DisplayFormatters::getModemPresetDisplayName(presets[i], false, true);
                 nodeConfigLabels.emplace_back(name);

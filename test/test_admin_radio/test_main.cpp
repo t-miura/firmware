@@ -29,6 +29,7 @@
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h" // crypto global: the tests swap in a stub engine to drive key derivation
 #include "mesh/Router.h"       // router global: allocErrorResponse() allocates the reply through it
+#include "mesh/regulatory/JapanRegulatory.h"
 #include "modules/AdminModule.h"
 #include "modules/NodeInfoModule.h"
 #include "modules/StoreForwardModule.h"
@@ -50,6 +51,7 @@ extern meshtastic_Channel dummyChannel; // Channels.cpp: what getByIndex() retur
 // release-only stub because these tests need to inspect the captured message text, not just avoid leaks.
 static std::vector<std::string> capturedWarnings;
 static std::vector<meshtastic_ClientNotification_NotificationType> capturedTypes; // parallel to capturedWarnings
+static std::vector<meshtastic_LogRecord_Level> capturedLevels;                    // parallel to capturedWarnings
 
 class MockMeshService : public MeshService
 {
@@ -58,6 +60,7 @@ class MockMeshService : public MeshService
     {
         capturedWarnings.push_back(n->message);
         capturedTypes.push_back(n->type);
+        capturedLevels.push_back(n->level);
         releaseClientNotificationToPool(n);
     }
 };
@@ -868,6 +871,7 @@ static void rebootReplacementNodeDB()
     error_code = meshtastic_CriticalErrorCode_NONE;
     capturedWarnings.clear();
     capturedTypes.clear();
+    capturedLevels.clear();
     replacementNodeDB = new NodeDB();
     nodeDB = replacementNodeDB;
 }
@@ -3148,6 +3152,423 @@ static void test_presetForRegionSelection_ignoresNodesOnRawModemSettings()
 }
 #endif // HAS_SCREEN
 
+// ---------------------------------------------------------------------------
+// Per-device JP Giteki admin clamping vs remote refusal & no Ham bypass
+//
+// Pinned:
+//   - Local handleSetConfig(fromOthers=false) clamps out-of-allowance JP presets (SHORT_FAST),
+//     custom BW (250 kHz), out-of-allowance channel_num, and invalid override_frequency to the
+//     JP device fallback (LITE_FAST / Slot 13) and emits Level_INFO ClientNotifications.
+//   - Remote handleSetConfig(fromOthers=true) refuses the entire config change cleanly without
+//     mutating active radio config and emits Level_WARNING ClientNotifications.
+//   - Local vs remote region switch (US -> JP) and handleSetHamMode() under restricted Giteki
+//     limits enforce clamping/refusal with zero owner.is_licensed bypasses.
+//
+// Regressions guarded:
+//   - Remote admin silently clamping/accepting partial invalid JP LoRa settings instead of
+//     refusing the entire change, or emitting no warning notification when validation defers.
+//   - Region switch US -> JP or handleSetHamMode() bypassing Giteki clamping on JP.
+// ---------------------------------------------------------------------------
+
+static void test_handleSetConfig_jpGiteki_localClampsAndNotifies()
+{
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5OneUnit);
+
+    auto resetBaseline = []() {
+        channels.initDefaults();
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.channel_num = 0;
+        initRegion();
+        capturedWarnings.clear();
+        capturedTypes.clear();
+        capturedLevels.clear();
+        testAdmin->deferSaves();
+    };
+
+    // 1. Disallowed preset (SHORT_FAST, 250 kHz) clamps to LITE_FAST / Slot 13 + INFO notification
+    resetBaseline();
+    testAdmin->handleSetConfig(
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST),
+        false);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_FALSE(capturedTypes.empty());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("invalid for this device"));
+
+    // 2. Disallowed custom BW (250 kHz) clamps to LITE_FAST + INFO notification
+    resetBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.bandwidth = 250;
+        c.payload_variant.lora.spread_factor = 9;
+        c.payload_variant.lora.coding_rate = 5;
+        testAdmin->handleSetConfig(c, false);
+    }
+    TEST_ASSERT_TRUE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_FALSE(capturedTypes.empty());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("not allowed for this device"));
+
+    // 3. Disallowed channel_num (Slot 5 = 921.4 MHz < 921.9 MHz) clamps to Slot 13 (channel_num = 0) + INFO
+    resetBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.channel_num = 5;
+        testAdmin->handleSetConfig(c, false);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_EQUAL_UINT32(13, RadioInterface::resolveFrequencySlot(config.lora, ""));
+    TEST_ASSERT_FALSE(capturedTypes.empty());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("out of allowance for this device"));
+
+    // 4. Invalid override_frequency (921.8 MHz < 921.9 MHz) cleared and clamped + INFO
+    resetBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.override_frequency = 921.8f;
+        testAdmin->handleSetConfig(c, false);
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, config.lora.override_frequency);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_FALSE(capturedTypes.empty());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_UNSET, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+}
+
+static void test_handleSetConfig_jpGiteki_remoteRefusesWithWarning()
+{
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5OneUnit);
+
+    auto setupActiveBaseline = []() {
+        channels.initDefaults();
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.channel_num = 14; // 923.2 MHz, valid under [921.9, 923.5] and distinct from default
+        initRegion();
+        error_code = meshtastic_CriticalErrorCode_NONE;
+        capturedWarnings.clear();
+        capturedTypes.clear();
+        capturedLevels.clear();
+        testAdmin->deferSaves();
+    };
+
+    auto assertBaselinePreserved = []() {
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(14, config.lora.channel_num);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, config.lora.override_frequency);
+        TEST_ASSERT_EQUAL(meshtastic_CriticalErrorCode_NONE, error_code);
+    };
+
+    // 1. Remote disallowed preset (SHORT_FAST) -> refused, Level_WARNING
+    setupActiveBaseline();
+    testAdmin->handleSetConfig(
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST),
+        true);
+    assertBaselinePreserved();
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("invalid for this device"));
+
+    // 2. Remote disallowed custom BW (250 kHz) -> refused, Level_WARNING
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.bandwidth = 250;
+        c.payload_variant.lora.spread_factor = 9;
+        c.payload_variant.lora.coding_rate = 5;
+        testAdmin->handleSetConfig(c, true);
+    }
+    assertBaselinePreserved();
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("not allowed for this device"));
+
+    // 3. Remote disallowed channel_num (Slot 5 = 921.4 MHz) -> refused, Level_WARNING
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.channel_num = 5;
+        testAdmin->handleSetConfig(c, true);
+    }
+    assertBaselinePreserved();
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("out of allowance for this device"));
+
+    // 4. Remote unaligned override_frequency (922.9 MHz at 125 kHz) -> refused, Level_WARNING
+    setupActiveBaseline();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+        c.payload_variant.lora.override_frequency = 922.9f;
+        testAdmin->handleSetConfig(c, true);
+    }
+    assertBaselinePreserved();
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_UNSET, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+}
+
+static void test_handleSetConfig_jpGiteki_regionSwitchAndHamModeNoBypass()
+{
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5OneUnit);
+
+    // 1. Remote region switch US -> JP carrying SHORT_FAST must be refused completely (stays US)
+    channels.initDefaults();
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST;
+    initRegion();
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+    testAdmin->deferSaves();
+
+    testAdmin->handleSetConfig(
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST),
+        true);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_US, config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+    TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION, capturedTypes[0]);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("invalid for this device"));
+
+    // 2. Local region switch US -> JP carrying SHORT_FAST and out-of-band slot 3 clamps to JP LITE_FAST / Slot 13
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+    {
+        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true,
+                                                meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST);
+        c.payload_variant.lora.channel_num = 3;
+        testAdmin->handleSetConfig(c, false);
+    }
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_FALSE(capturedTypes.empty());
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("invalid for this device"));
+
+    // 3. handleSetHamMode() while region == JP must NOT bypass Giteki override_frequency / preset clamping
+    owner = meshtastic_User_init_zero;
+    nodeInfoModule = reinterpret_cast<NodeInfoModule *>(1);
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    initRegion();
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+
+    meshtastic_HamParameters ham = meshtastic_HamParameters_init_zero;
+    strncpy(ham.call_sign, "JQ1XYZ", sizeof(ham.call_sign) - 1);
+    ham.frequency = 921.8f; // below M5Stack 921.9 MHz min
+    ham.tx_power = 10;
+    TEST_ASSERT_TRUE(testAdmin->handleSetHamMode(ham));
+    TEST_ASSERT_TRUE(owner.is_licensed);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, config.lora.override_frequency);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+
+    // Subsequent admin LoRa change while licensed on JP still enforces Giteki limits (remote refused, local clamped)
+    capturedWarnings.clear();
+    capturedTypes.clear();
+    capturedLevels.clear();
+    testAdmin->handleSetConfig(
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, true, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST),
+        true);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    TEST_ASSERT_EQUAL_INT(1, warningsContaining("invalid for this device"));
+}
+
+// Sub-62.5 kHz custom bandwidth (Option 1) under discrete C6L mask vs bwMaxKHz=125.0f limits:
+// discrete mask rejects 31.25 kHz (local clamp -> LITE_FAST with INFO "for this device", remote
+// refusal with WARNING "for this device"); bwMaxKHz=125.0f accepts 31.25 kHz at SF7/CR5.
+static void test_handleSetConfig_jpGiteki_sub62_5kHz_c6lMaskVsBwMax()
+{
+    auto resetBaseline = []() {
+        channels.initDefaults();
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = true;
+        config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        config.lora.channel_num = 14;
+        initRegion();
+        capturedWarnings.clear();
+        capturedTypes.clear();
+        capturedLevels.clear();
+        testAdmin->deferSaves();
+    };
+
+    meshtastic_Config custom31 =
+        makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+    custom31.payload_variant.lora.bandwidth = 31; // 31.25 kHz
+    custom31.payload_variant.lora.spread_factor = 7;
+    custom31.payload_variant.lora.coding_rate = 5;
+
+    // 1. Discrete C6L mask (JP_BW_BIT_125 | JP_BW_BIT_500): local clamps to LITE_FAST, remote refuses
+    {
+        const JapanRegulatory::GitekiLimits c6lMask = {
+            921.9f,
+            923.5f,
+            0.0f,
+            0.0f,
+            JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+            0u,
+            JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+        };
+        JapanRegulatory::ScopedTestGitekiLimits scope(c6lMask);
+
+        resetBaseline();
+        testAdmin->handleSetConfig(custom31, true);
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(14, config.lora.channel_num);
+        TEST_ASSERT_EQUAL_INT(1, (int)capturedTypes.size());
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION, capturedTypes[0]);
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_WARNING, capturedLevels[0]);
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("not allowed for this device"));
+
+        resetBaseline();
+        testAdmin->handleSetConfig(custom31, false);
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+        TEST_ASSERT_FALSE(capturedTypes.empty());
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION, capturedTypes[0]);
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("not allowed for this device"));
+    }
+
+    // 2. bwMaxKHz=125.0f (n=1, bwMinKHz=0, allowedBwMask=0): accepts 31.25 kHz SF7/CR5 (<4s) locally and remotely
+    {
+        const JapanRegulatory::GitekiLimits bwMaxOnly = {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits scope(bwMaxOnly);
+
+        resetBaseline();
+        testAdmin->handleSetConfig(custom31, true);
+        TEST_ASSERT_FALSE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL_UINT16(31, config.lora.bandwidth);
+        TEST_ASSERT_EQUAL_UINT8(7, config.lora.spread_factor);
+        TEST_ASSERT_EQUAL_UINT8(5, config.lora.coding_rate);
+        TEST_ASSERT_EQUAL_INT(0, (int)capturedTypes.size());
+
+        resetBaseline();
+        testAdmin->handleSetConfig(custom31, false);
+        TEST_ASSERT_FALSE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL_UINT16(31, config.lora.bandwidth);
+        TEST_ASSERT_EQUAL_INT(0, (int)capturedTypes.size());
+    }
+}
+
+// Under test: AdminModule::handleReceivedProtobuf() remote JP LoRa rejection NAK (src/modules/AdminModule.cpp)
+// Pins:
+//   - Remote set_config on JP carrying a preset disallowed for this device (e.g. SHORT_FAST on C6L) returns
+//     ROUTING_APP BAD_REQUEST to the remote requester instead of a misleading Routing_Error_NONE ACK.
+//   - PKC-encrypted remote set_config rejection queues an encodable ROUTING_APP BAD_REQUEST reply.
+static void test_handleSetConfig_jpGiteki_remoteRejectRepliesBadRequest()
+{
+    const JapanRegulatory::GitekiLimits c6l = {921.9f,
+                                               923.5f,
+                                               0.0f,
+                                               0.0f,
+                                               JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+                                               3u,
+                                               JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3};
+    JapanRegulatory::ScopedTestGitekiLimits scope(c6l);
+
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    initRegion();
+    testAdmin->deferSaves();
+
+    meshtastic_AdminMessage m = meshtastic_AdminMessage_init_zero;
+    m.which_payload_variant = meshtastic_AdminMessage_set_config_tag;
+    m.set_config.which_payload_variant = meshtastic_Config_lora_tag;
+    m.set_config.payload_variant.lora = config.lora;
+    m.set_config.payload_variant.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+
+    // Authorize a remote PKC requester and verify BAD_REQUEST reply + encodability.
+    static constexpr NodeNum REMOTE_ADMIN = 0x0B0B0B0B;
+    myNodeInfo.my_node_num = 0x0A0A0A0A;
+    channels.initDefaults();
+    channels.onConfigChanged();
+    config.security.admin_key_count = 1;
+    config.security.admin_key[0].size = 32;
+    memset(config.security.admin_key[0].bytes, 0xAA, 32);
+
+    meshtastic_MeshPacket mp = meshtastic_MeshPacket_init_zero;
+    mp.from = REMOTE_ADMIN;
+    mp.to = myNodeInfo.my_node_num;
+    mp.id = 0x5177;
+    mp.channel = 0;
+    mp.want_ack = true;
+    mp.pki_encrypted = true;
+    mp.public_key.size = 32;
+    memset(mp.public_key.bytes, 0xAA, 32);
+    mp.which_payload_variant = meshtastic_MeshPacket_decoded_tag;
+    mp.decoded.want_response = true;
+    meshtastic_AdminMessage session = meshtastic_AdminMessage_init_zero;
+    testAdmin->setPassKey(&session);
+    m.session_passkey = session.session_passkey;
+
+    testAdmin->handleReceivedProtobuf(mp, &m);
+
+    meshtastic_MeshPacket *reply = testAdmin->reply();
+    TEST_ASSERT_NOT_NULL_MESSAGE(reply, "rejected remote JP set_config must send a routing reply");
+    TEST_ASSERT_EQUAL(meshtastic_PortNum_ROUTING_APP, reply->decoded.portnum);
+    meshtastic_Routing_Error err = meshtastic_Routing_Error_NONE;
+    TEST_ASSERT_TRUE(decodeRoutingError(reply, err));
+    TEST_ASSERT_EQUAL_MESSAGE(meshtastic_Routing_Error_BAD_REQUEST, err, "rejected remote JP set_config must reply BAD_REQUEST");
+    TEST_ASSERT_EQUAL(meshtastic_Routing_Error_NONE, perhapsEncode(reply));
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    testAdmin->drainReply();
+}
+
 // -----------------------------------------------------------------------
 // Test runner
 // -----------------------------------------------------------------------
@@ -3159,6 +3580,7 @@ void setUp(void)
     testAdmin = new AdminModuleTestShim();
     capturedWarnings.clear();
     capturedTypes.clear();
+    capturedLevels.clear();
     // Every test gets its own NodeDB and its own copy of the globals the admin handlers write.
     replaceAdminRadioGlobals();
 }
@@ -3321,6 +3743,11 @@ void setup()
     RUN_TEST(test_handleSetConfig_firstJpRespectsExplicitNonDefaultPreset);
     RUN_TEST(test_handleSetConfig_laterRegionSwitchToJpKeepsLongFast);
     RUN_TEST(test_handleSetConfig_unsettingRegionKeepsPreset);
+    RUN_TEST(test_handleSetConfig_jpGiteki_localClampsAndNotifies);
+    RUN_TEST(test_handleSetConfig_jpGiteki_remoteRefusesWithWarning);
+    RUN_TEST(test_handleSetConfig_jpGiteki_regionSwitchAndHamModeNoBypass);
+    RUN_TEST(test_handleSetConfig_jpGiteki_sub62_5kHz_c6lMaskVsBwMax);
+    RUN_TEST(test_handleSetConfig_jpGiteki_remoteRejectRepliesBadRequest);
 
     // Channel-configuration warning + coalescing
     RUN_TEST(test_set_channel_forgets_every_channel_proof);

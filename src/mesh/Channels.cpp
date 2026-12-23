@@ -130,6 +130,10 @@ void Channels::initDefaultLoraConfig()
 #ifdef USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY
     loraConfig.override_frequency = USERPREFS_LORACONFIG_OVERRIDE_FREQUENCY;
 #endif
+
+    if (loraConfig.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        RadioInterface::clampConfigLora(loraConfig);
+    }
 }
 
 bool Channels::ensureLicensedOperation()

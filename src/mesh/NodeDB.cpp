@@ -1001,6 +1001,10 @@ void NodeDB::resetRadioConfig(bool is_fresh_install)
             channels.ensureLicensedOperation();
     }
 
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        RadioInterface::clampConfigLora(config.lora);
+    }
+
     channels.onConfigChanged();
 
     // Update the global myRegion
@@ -2680,9 +2684,9 @@ void NodeDB::nodeDBSelfCare()
 
 void NodeDB::clampLoadedLoraConfig()
 {
-    // Coerce LoRa config fields derived from presets while bootstrapping.
+    // Coerce LoRa config fields derived from presets while bootstrapping (and custom-mode JP regulatory limits).
     // Some clients/UI components display bandwidth/spread_factor directly from config even in preset mode.
-    if (config.has_lora && config.lora.use_preset) {
+    if (config.has_lora && (config.lora.use_preset || config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP)) {
         // A fresh install has no channels yet (initDefaults() fills them later), and fixing up a slot of an
         // empty table would write getByIndex()'s shared dummy channel
         if (channels.getNumChannels() > 0) {
