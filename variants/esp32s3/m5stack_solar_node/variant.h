@@ -31,11 +31,12 @@
 #define SX126X_DIO2_AS_RF_SWITCH
 #define SX126X_DIO3_TCXO_VOLTAGE 3.0
 
-// JP Giteki limits (Stamp LoRa-1262 I, MIC 211-260117: 922.0-923.4 MHz, 1-unit <= 125 kHz)
+// JP Giteki limits (Stamp LoRa-1262 I, MIC 211-260117: 922.0-923.4 MHz, 1-unit <= 125 kHz, 8mW->9dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 921.9f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.5f
 #define JP_GITEKI_BW_MAX_KHZ 125.0f
 #define JP_GITEKI_MAX_BONDED_UNITS 1u
+#define JP_GITEKI_MAX_TX_POWER_DBM 9
 
 #define HAS_GPS 1
 #define GPS_RX_PIN 41
