@@ -126,6 +126,12 @@ static const uint8_t SCK = PIN_SPI_SCK;
 #define LR2021_SPI_MOSI_PIN PIN_SPI_MOSI
 #define LR2021_SPI_MISO_PIN PIN_SPI_MISO
 #define IRQ_DIO_NUM 8
+
+// JP Giteki limits (Seeed Wio-LR2021, MIC 217-263366: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 920.5f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.5f
+#define JP_GITEKI_BW_MAX_KHZ 250.0f
+#define JP_GITEKI_MAX_BONDED_UNITS 2u
 #else
 // Wio-SX1262 for XIAO
 #define USE_SX1262
@@ -137,4 +143,10 @@ static const uint8_t SCK = PIN_SPI_SCK;
 #define SX126X_TXEN RADIOLIB_NC
 #define SX126X_DIO2_AS_RF_SWITCH
 #define SX126X_DIO3_TCXO_VOLTAGE 1.8
+
+// JP Giteki limits (Seeed Wio-SX1262, MIC 201-250230: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 920.5f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.5f
+#define JP_GITEKI_BW_MAX_KHZ 250.0f
+#define JP_GITEKI_MAX_BONDED_UNITS 2u
 #endif

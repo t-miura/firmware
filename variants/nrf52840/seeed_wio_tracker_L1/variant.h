@@ -101,6 +101,12 @@ static const uint8_t SCL = PIN_WIRE_SCL;
 #define SX126X_RXEN D5               // RX enable control
 #define SX126X_TXEN RADIOLIB_NC
 #define SX126X_DIO2_AS_RF_SWITCH // This Line is really necessary for SX1262  to work with RF switch or will loss TX power
+
+// JP Giteki limits (Seeed Wio-SX1262, MIC 201-250230: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 920.5f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.5f
+#define JP_GITEKI_BW_MAX_KHZ 250.0f
+#define JP_GITEKI_MAX_BONDED_UNITS 2u
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Power Management
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

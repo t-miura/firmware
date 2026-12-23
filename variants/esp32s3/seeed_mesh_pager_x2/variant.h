@@ -144,6 +144,12 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define LR2021_DIO3_TCXO_VOLTAGE 3.0
 #define LR2021_DIO_AS_RF_SWITCH
 
+// JP Giteki limits (Seeed Wio-LR2021, MIC 217-263366: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+#define JP_GITEKI_FREQ_MIN_MHZ 920.5f
+#define JP_GITEKI_FREQ_MAX_MHZ 923.5f
+#define JP_GITEKI_BW_MAX_KHZ 250.0f
+#define JP_GITEKI_MAX_BONDED_UNITS 2u
+
 // GPS/GNSS - L76K (UART)
 #define HAS_GPS 1
 #define GPS_BAUDRATE 115200
