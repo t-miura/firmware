@@ -52,12 +52,12 @@ static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_EU_868[] = {
     PRESET(SHORT_SLOW), PRESET(SHORT_FAST), PRESET(LONG_MODERATE), MODEM_PRESET_END};
 
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP[] = {
-    PRESET(LONG_FAST),   PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST),  PRESET(SHORT_SLOW), PRESET(SHORT_FAST),
-    PRESET(SHORT_TURBO), PRESET(LONG_TURBO),  PRESET(MEDIUM_TURBO), MODEM_PRESET_END};
+    PRESET(LONG_FAST), PRESET(MEDIUM_SLOW), PRESET(MEDIUM_FAST), PRESET(SHORT_SLOW),  PRESET(SHORT_FAST),
+    PRESET(LITE_FAST), PRESET(LITE_SLOW),   PRESET(NARROW_FAST), PRESET(NARROW_SLOW), MODEM_PRESET_END};
 
-// Presets retired from JP by ARIB STD-T108 (4 s max airtime): migrated to defaultPreset at INFO.
-static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP_RETIRED[] = {PRESET(LONG_SLOW), PRESET(LONG_MODERATE),
-                                                                              MODEM_PRESET_END};
+// Presets retired from JP (4 s max airtime or 500 kHz BW): migrated to defaultPreset at INFO.
+static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_JP_RETIRED[] = {
+    PRESET(LONG_SLOW), PRESET(LONG_MODERATE), PRESET(SHORT_TURBO), PRESET(LONG_TURBO), PRESET(MEDIUM_TURBO), MODEM_PRESET_END};
 
 static const meshtastic_Config_LoRaConfig_ModemPreset PRESETS_UNDEF[] = {PRESET(LONG_FAST), MODEM_PRESET_END};
 
@@ -97,7 +97,8 @@ static bool isSwappableEuRegion(meshtastic_Config_LoRaConfig_RegionCode code)
 }
 
 // Region profiles: bundle preset list + regulatory parameters shared across regions
-// presets, retiredPresets, spacing, padding, unitChannelMHz, audio, licensed, text throttle, position throttle, telemetry throttle
+// presets, retiredPresets, spacing, padding, unitChannelMHz, audio, licensed, text throttle, position throttle, telemetry
+// throttle
 const RegionProfile PROFILE_STD = {PRESETS_STD, nullptr, 0, 0, 0, true, false, 0, 1, 1};
 // ARIB STD-T108: 200 kHz unit-channel raster and JP-compliant preset list
 const RegionProfile PROFILE_JP = {PRESETS_JP, PRESETS_JP_RETIRED, 0, 0, 0.2f, true, false, 0, 1, 1};

@@ -503,8 +503,39 @@ static void test_applyModemConfig_JP_aribUnitChannelGrid()
     testRadio->reconfigure();
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.900f, testRadio->getFreq());
 
-    // SHORT_TURBO (500 kHz): 3 lower slots (920.8, 921.4, 922.0) + 2 upper slots (922.6, 923.2).
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
+    // LITE_FAST (125 kHz): 9 lower slots (ch 24-32: 920.6..922.2) + 6 upper slots (ch 33-38: 922.4..923.4).
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    config.lora.channel_num = 1;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.600f, testRadio->getFreq());
+
+    config.lora.channel_num = 9;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.200f, testRadio->getFreq());
+
+    config.lora.channel_num = 10;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.400f, testRadio->getFreq());
+
+    config.lora.channel_num = 12;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.800f, testRadio->getFreq());
+
+    config.lora.channel_num = 15;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.400f, testRadio->getFreq());
+
+    config.lora.channel_num = 0; // default hash("LiteFast") % 15 + 1 == 5 (ch 28)
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 921.400f, testRadio->getFreq());
+
+    // Custom 500 kHz (500 kHz presets are retired on JP): 3 lower slots (920.8, 921.4, 922.0) + 2 upper slots (922.6, 923.2).
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 500;
+    config.lora.spread_factor = 7;
+    config.lora.coding_rate = 5;
     config.lora.channel_num = 1;
     testRadio->reconfigure();
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, testRadio->getFreq());
@@ -520,6 +551,16 @@ static void test_applyModemConfig_JP_aribUnitChannelGrid()
     config.lora.channel_num = 5;
     testRadio->reconfigure();
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.200f, testRadio->getFreq());
+
+    // Retired SHORT_TURBO clamps to LONG_FAST (250 kHz), so slot 1 tunes 920.700 MHz rather than 500 kHz's 920.800 MHz.
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
+    config.lora.channel_num = 1;
+    testRadio->reconfigure();
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.700f, testRadio->getFreq());
 }
 
 // Custom bandwidths on JP (125 kHz and 62.5 kHz) must center on ARIB unit channel 24 (920.6 MHz)
@@ -584,16 +625,27 @@ static void test_applyModemConfig_JP_clampsOobPresetSlot()
     TEST_ASSERT_EQUAL_UINT32(6, testRadio->getChannelNum() + 1);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.900f, testRadio->getFreq());
 
-    // Valid non-default preset SHORT_TURBO (500 kHz, 5 slots) with stale slot 7 -> keeps SHORT_TURBO, clears channel_num to 0,
-    // tunes slot 1.
-    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
-    config.lora.channel_num = 7;
+    // Valid non-default preset LITE_FAST (125 kHz, 15 slots) with stale slot 16 -> keeps LITE_FAST, clears channel_num to 0,
+    // tunes default slot 5 (921.4 MHz).
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    config.lora.channel_num = 16;
     testRadio->reconfigure();
-    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
     TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
     TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
-    TEST_ASSERT_EQUAL_UINT32(1, testRadio->getChannelNum() + 1);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, testRadio->getFreq());
+    TEST_ASSERT_EQUAL_UINT32(5, testRadio->getChannelNum() + 1);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 921.400f, testRadio->getFreq());
+
+    // Retired preset SHORT_TURBO + OOB slot 8 on JP -> clamps preset to LONG_FAST, clears channel_num to 0, tunes slot 6
+    // (922.9 MHz).
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO;
+    config.lora.channel_num = 8;
+    testRadio->reconfigure();
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+    TEST_ASSERT_TRUE(RadioInterface::uses_default_frequency_slot);
+    TEST_ASSERT_EQUAL_UINT32(6, testRadio->getChannelNum() + 1);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.900f, testRadio->getFreq());
 
     // Invalid preset + OOB slot on EU_868 -> clamps preset (LONG_FAST), clears channel_num to 0, tunes slot 1 (869.525 MHz).
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
