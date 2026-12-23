@@ -13,42 +13,12 @@
 // with no radio interface.
 
 #include "RecordingHal.h"
+#include "RecordingLockingHal.h"
 #include "TestUtil.h"
 #include "lr2021_tests.h"
 #include "mesh/LR2021Interface.h"
 #include "mesh/MeshRadio.h"
 #include "mesh/NodeDB.h"
-
-// A LockingArduinoHal, as the interface requires, that forwards everything to the suite's RecordingHal.
-// spiBeginTransaction() skips the base class, which takes spiLock: nothing here shares the bus.
-class RecordingLockingHal : public LockingArduinoHal
-{
-  public:
-    explicit RecordingLockingHal(RecordingHal &rec) : LockingArduinoHal(SPI, SPISettings()), rec(rec) {}
-
-    void init() override {}
-    void term() override {}
-    void pinMode(uint32_t pin, uint32_t mode) override { rec.pinMode(pin, mode); }
-    void digitalWrite(uint32_t pin, uint32_t value) override { rec.digitalWrite(pin, value); }
-    uint32_t digitalRead(uint32_t pin) override { return rec.digitalRead(pin); }
-    void attachInterrupt(uint32_t num, void (*cb)(void), uint32_t mode) override { rec.attachInterrupt(num, cb, mode); }
-    void detachInterrupt(uint32_t num) override { rec.detachInterrupt(num); }
-    void delay(RadioLibTime_t ms) override { rec.delay(ms); }
-    void delayMicroseconds(RadioLibTime_t us) override { rec.delayMicroseconds(us); }
-    RadioLibTime_t millis() override { return rec.millis(); }
-    RadioLibTime_t micros() override { return rec.micros(); }
-    long pulseIn(uint32_t pin, uint32_t state, RadioLibTime_t timeout) override { return rec.pulseIn(pin, state, timeout); }
-    void spiBegin() override {}
-    void spiBeginTransaction() override {}
-    void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override { rec.spiTransfer(out, len, in); }
-    void spiEndTransaction() override {}
-    void spiEnd() override {}
-    void yield() override {}
-    uint32_t pinToInterrupt(uint32_t pin) override { return pin; }
-
-  private:
-    RecordingHal &rec;
-};
 
 static constexpr uint32_t LR20X0_TEST_IRQ_PIN = 7;
 
@@ -63,6 +33,23 @@ class TestLr2021Interface : public LR2021Interface
     using LR20x0Interface<LR2021>::applyRegulator;
     using LR20x0Interface<LR2021>::isChannelActive;
     using LR20x0Interface<LR2021>::launchTransmit;
+    using LR20x0Interface<LR2021>::standbyForCarrierSense;
+    using RadioLibInterface::enterCarrierSense;
+    using RadioLibInterface::exitCarrierSense;
+    using RadioLibInterface::getCurrentRSSI;
+
+    void setModemForCarrierSense(float freqMHz, float bandwidthKHz, uint8_t spreadFactor, uint8_t codingRate)
+    {
+        savedFreq = freqMHz;
+        bw = bandwidthKHz;
+        sf = spreadFactor;
+        cr = codingRate;
+        power = 10;
+        preambleLength = 16;
+    }
+
+    bool getIsReceiving() const { return isReceiving; }
+    bool getInCarrierSense() const { return inCarrierSense; }
 
     // The plain chip command: setStandbyXOSC() would also latch XOSC standby into the suite's shared driver.
     int16_t chipStandby(uint8_t mode) { return lora.standby(mode); }
