@@ -300,7 +300,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     virtual bool recoverChipStateLoss() { return false; }
 
     /** Throttled recoverChipStateLoss(), so a dead chip can't stall the RX/TX hot paths with repeated begin(). */
-    bool maybeRecoverChipStateLoss();
+    bool maybeRecoverChipStateLoss(bool *outAttempted = nullptr);
 
     uint32_t lastChipRecoveryMs = 0;
 
@@ -323,6 +323,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
                       RADIOLIB_PIN_TYPE busy, PhysicalLayer *iface = NULL);
 
     bool usesPin(uint32_t pin) const override;
+
+    bool reconfigure() override;
 
     virtual ErrorCode send(meshtastic_MeshPacket *p) override;
 
@@ -373,6 +375,10 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /** Pure virtual hook for derived radio interfaces to provide instantaneous RSSI in dBm */
     int16_t getCurrentRSSI() override = 0;
+
+    bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr) override;
+    bool exitCarrierSense(bool rearmRx = true) override;
+    void notifyCarrierSenseFault() override;
 
     /** are we actively receiving a packet (only called during receiving state)
      *  This method is only public to facilitate debugging.  Do not call.
@@ -471,6 +477,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     static void timerCallback(void *p1, uint32_t p2);
 
+    meshtastic_QueueStatus getQueueStatus();
+
+  protected:
     virtual void onNotify(uint32_t notification) override;
 
     /** start an immediate transmit
@@ -479,9 +488,6 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      */
     virtual bool startSend(meshtastic_MeshPacket *txp);
 
-    meshtastic_QueueStatus getQueueStatus();
-
-  protected:
     uint32_t activeReceiveStart = 0;
     // Time::getMillis() when a look cleared PREAMBLE_DETECTED and began holding TX, or 0 if no hold.
     uint32_t preambleHoldStart = 0;
@@ -533,7 +539,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     void completeSending();
 
     /** Clear sendingPacket and release its per-packet radio state; returns the packet, or null. */
-    meshtastic_MeshPacket *detachSentPacket();
+    meshtastic_MeshPacket *detachSentPacket(bool postTx = false);
 
     /** Airtime, counters, log and pool release for a packet detachSentPacket() returned. */
     void finishSentPacket(meshtastic_MeshPacket *p);
@@ -551,6 +557,23 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * Subclasses must override, implement and then call into this base class implementation
      */
     virtual void setStandby();
+
+    /// Standby without re-entrant onNotify() dispatch, used when entering/exiting carrier sense.
+    virtual int16_t standbyForCarrierSense() { return RADIOLIB_ERR_UNSUPPORTED; }
+    virtual bool beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
+    {
+        (void)centerFreqMHz;
+        (void)targetDscBwKHz;
+        return false;
+    }
+    virtual bool endGfskCarrierSense() { return true; }
+
+    bool inCarrierSense = false;
+    bool carrierSenseSeqHeld = false;
+#if HAS_LORA_FEM
+    bool savedFemLnaEnabled = true;
+    bool femLnaBypassedForCs = false;
+#endif
 
     /** The LoRa header's raw coding rate and CRC flag for the frame the chip holds now; false where it cannot report
      *  them. Read with the frame, not later: on a chip left listening the status describes whatever it is receiving. */
