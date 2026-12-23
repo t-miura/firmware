@@ -77,7 +77,7 @@ class RF95Interface : public RadioLibInterface
 
     int16_t standbyForCarrierSense() override;
     bool beginGfskCarrierSense(float targetDscBwKHz) override;
-    void endGfskCarrierSense() override;
+    bool endGfskCarrierSense() override;
 
     /**
      *  We override to turn on transmitter power as needed.

@@ -80,7 +80,7 @@ template <class T> class LR20x0Interface : public RadioLibInterface
 
     int16_t standbyForCarrierSense() override;
     bool beginGfskCarrierSense(float targetDscBwKHz) override;
-    void endGfskCarrierSense() override;
+    bool endGfskCarrierSense() override;
 
     // GetLoraPacketStatus's coding rate accumulates the bitwise OR of every received header's rate since reset,
     // so one frame at another rate corrupts it for the session - it even reports values DS Table 9-4 does not define.

@@ -3,6 +3,9 @@
 void c6l_init();
 bool c6l_set_lna_en(bool enable);
 
+// Keep external SGM13005L4 LNA enabled by default on both clean and update flashes unless explicitly changed.
+#define DEFAULT_FEM_LNA_MODE meshtastic_Config_LoRaConfig_FEM_LNA_Mode_ENABLED
+
 #define HAS_GPS 1
 #define GPS_RX_PIN 4
 #define GPS_TX_PIN 5

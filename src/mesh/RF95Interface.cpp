@@ -380,7 +380,7 @@ bool RF95Interface::beginGfskCarrierSense(float targetDscBwKHz)
         return false;
 
     const GfskRxBwSelection bwSel = selectSx127xFskRxBwSsb(targetDscBwKHz);
-    if (bwSel.clamped) {
+    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
         LOG_WARN("JP LBT: requested %.1f kHz FSK RX BW clamped to SX127x max %.1f kHz DSB", targetDscBwKHz,
                  bwSel.effectiveDscKHz);
     }
@@ -431,10 +431,10 @@ bool RF95Interface::beginGfskCarrierSense(float targetDscBwKHz)
     return true;
 }
 
-void RF95Interface::endGfskCarrierSense()
+bool RF95Interface::endGfskCarrierSense()
 {
     if (!lora)
-        return;
+        return false;
 
     (void)standbyForCarrierSense();
     lora->clearIrqFlags(RADIOLIB_SX127X_FLAGS_ALL);
@@ -460,10 +460,12 @@ void RF95Interface::endGfskCarrierSense()
 
     if (err != RADIOLIB_ERR_NONE) {
         LOG_ERROR("RF95 endGfskCarrierSense %s%d, re-init", radioLibErr, err);
-        if (!reinitChip() || (err = programModemParams()) != RADIOLIB_ERR_NONE) {
+        if (!recoverChipStateLoss()) {
             LOG_ERROR("RF95 carrier-sense recovery failed %s%d", radioLibErr, err);
+            return false;
         }
     }
+    return true;
 }
 
 /** We override to turn on transmitter power as needed.

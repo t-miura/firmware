@@ -251,7 +251,7 @@ void LoRaFEMInterface::setTxModeEnable(void)
         digitalWrite(LORA_STATION_G3_LNA_EN, HIGH);
     }
 #elif defined(M5STACK_UNITC6L)
-    c6l_set_lna_en(false);
+    // M5STACK_UNITC6L: DIO2 SPDT isolates SGM13005L4 RX LNA during TX; skip I2C on TX path.
 #endif
 }
 

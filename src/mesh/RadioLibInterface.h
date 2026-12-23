@@ -324,6 +324,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     bool usesPin(uint32_t pin) const override;
 
+    bool reconfigure() override;
+
     virtual ErrorCode send(meshtastic_MeshPacket *p) override;
 
     /**
@@ -374,8 +376,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Pure virtual hook for derived radio interfaces to provide instantaneous RSSI in dBm */
     int16_t getCurrentRSSI() override = 0;
 
-    bool enterCarrierSense(float targetDscBwKHz) override;
-    void exitCarrierSense(bool rearmRx = true) override;
+    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override;
+    bool exitCarrierSense(bool rearmRx = true) override;
+    void notifyCarrierSenseFault() override;
 
     /** are we actively receiving a packet (only called during receiving state)
      *  This method is only public to facilitate debugging.  Do not call.
@@ -560,10 +563,12 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
         (void)targetDscBwKHz;
         return false;
     }
-    virtual void endGfskCarrierSense() {}
+    virtual bool endGfskCarrierSense() { return true; }
+    bool shouldLogCarrierSenseBwClamp(bool clamped, float targetDscBwKHz);
 
     bool inCarrierSense = false;
     bool carrierSenseSeqHeld = false;
+    float lastLoggedClampedCsBwKHz = 0.0f;
 #if HAS_LORA_FEM
     bool savedFemLnaEnabled = true;
     bool femLnaBypassedForCs = false;

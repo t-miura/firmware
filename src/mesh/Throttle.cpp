@@ -43,8 +43,7 @@ bool Throttle::isWithinTimespanMs(uint32_t lastExecutionMs, uint32_t timeSpanMs)
 /// @param intervalMs The interval in milliseconds
 uint32_t Throttle::remainingMs(uint32_t lastExecutionMs, uint32_t intervalMs)
 {
-    uint32_t elapsed = Time::getMillis() - lastExecutionMs;
-    return elapsed < intervalMs ? intervalMs - elapsed : 0;
+    return remainingMsAt(Time::getMillis(), lastExecutionMs, intervalMs);
 }
 
 /// @brief Check whether an absolute deadline has arrived, correctly across the millis() wrap

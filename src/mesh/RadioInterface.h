@@ -292,15 +292,25 @@ class RadioInterface
     /**
      * Prepare radio for broadband carrier-sense RSSI sampling over targetDscBwKHz (DSB kHz).
      * Non-RadioLib interfaces default to a no-op returning true; false means state and locks are already restored.
+     * When returning false, *outFault (if non-null) distinguishes a hardware/SPI fault (true) from normal contention (false).
      */
-    virtual bool enterCarrierSense(float targetDscBwKHz)
+    virtual bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr)
     {
         (void)targetDscBwKHz;
+        if (outFault)
+            *outFault = false;
         return true;
     }
 
     /** Restore LoRa configuration, gain, LNA, RX arm (when rearmRx), and locks acquired by enterCarrierSense(). */
-    virtual void exitCarrierSense(bool rearmRx = true) { (void)rearmRx; }
+    virtual bool exitCarrierSense(bool rearmRx = true)
+    {
+        (void)rearmRx;
+        return true;
+    }
+
+    /** Escalate repeated carrier-sense hardware/SPI faults to chip recovery. */
+    virtual void notifyCarrierSenseFault() {}
 
     /// Some boards (1st gen Pinetab Lora module) have broken IRQ wires, so we need to poll via i2c registers
     virtual bool isIRQPending() { return false; }

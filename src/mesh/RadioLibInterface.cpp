@@ -1640,8 +1640,37 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
     }
 }
 
-bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
+bool RadioLibInterface::reconfigure()
 {
+    lastLoggedClampedCsBwKHz = 0.0f;
+    return RadioInterface::reconfigure();
+}
+
+bool RadioLibInterface::shouldLogCarrierSenseBwClamp(bool clamped, float targetDscBwKHz)
+{
+    if (!clamped) {
+        lastLoggedClampedCsBwKHz = 0.0f;
+        return false;
+    }
+    if (lastLoggedClampedCsBwKHz == targetDscBwKHz)
+        return false;
+    lastLoggedClampedCsBwKHz = targetDscBwKHz;
+    return true;
+}
+
+void RadioLibInterface::notifyCarrierSenseFault()
+{
+    RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
+    if (maybeRecoverChipStateLoss()) {
+        RadioSequence seq(this);
+        startReceive();
+    }
+}
+
+bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz, bool *outFault)
+{
+    if (outFault)
+        *outFault = false;
     if (inCarrierSense || sendingPacket != nullptr)
         return false;
 
@@ -1674,6 +1703,8 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
 #endif
 
     if (standbyForCarrierSense() != RADIOLIB_ERR_NONE) {
+        if (outFault)
+            *outFault = true;
         startReceive();
         if (carrierSenseSeqHeld) {
             unlockRadioSequence();
@@ -1684,14 +1715,23 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
 
     inCarrierSense = true;
     if (!beginGfskCarrierSense(targetDscBwKHz)) {
-        endGfskCarrierSense();
+        if (outFault)
+            *outFault = true;
+        const bool restored = endGfskCarrierSense();
 #if HAS_LORA_FEM
         if (loraFEMInterface.isLnaCanControl()) {
             loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
         }
         femLnaBypassedForCs = false;
 #endif
-        startReceive();
+        if (restored) {
+            startReceive();
+        } else {
+            isReceiving = false;
+            rxOffline = true;
+            lastChipRecoveryMs = Time::skipZero(Time::getMillis());
+            RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
+        }
         inCarrierSense = false;
         if (carrierSenseSeqHeld) {
             unlockRadioSequence();
@@ -1715,20 +1755,39 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz)
     return true;
 }
 
-void RadioLibInterface::exitCarrierSense(bool rearmRx)
+bool RadioLibInterface::exitCarrierSense(bool rearmRx)
 {
     if (!inCarrierSense)
-        return;
+        return true;
 
-    endGfskCarrierSense();
+    const bool restored = endGfskCarrierSense();
     inCarrierSense = false;
-    if (rearmRx) {
+    if (!restored) {
 #if HAS_LORA_FEM
         if (loraFEMInterface.isLnaCanControl()) {
             loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
         }
         femLnaBypassedForCs = false;
 #endif
+        isReceiving = false;
+        rxOffline = true;
+        lastChipRecoveryMs = Time::skipZero(Time::getMillis());
+        RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
+        if (carrierSenseSeqHeld) {
+            carrierSenseSeqHeld = false;
+            unlockRadioSequence();
+        }
+        return false;
+    }
+#if HAS_LORA_FEM
+    if (rearmRx || loraFEMInterface.isLnaI2cControlled()) {
+        if (loraFEMInterface.isLnaCanControl()) {
+            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+        }
+        femLnaBypassedForCs = false;
+    }
+#endif
+    if (rearmRx) {
         startReceive();
     }
     if (carrierSenseSeqHeld) {
@@ -1742,4 +1801,5 @@ void RadioLibInterface::exitCarrierSense(bool rearmRx)
     LOG_DEBUG_RADIO("Carrier sense done: G/FSK restored LoRa %s (rxBoost=%d)", rearmRx ? "RX" : "Standby",
                     config.lora.sx126x_rx_boosted_gain);
 #endif
+    return true;
 }
