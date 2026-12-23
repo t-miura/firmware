@@ -76,6 +76,10 @@ template <class T> class SX128xInterface : public RadioLibInterface
 
     virtual void setStandby() override;
 
+    int16_t standbyForCarrierSense() override;
+    bool beginGfskCarrierSense(float targetDscBwKHz) override;
+    bool endGfskCarrierSense() override;
+
     uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
 
     bool readRxHeaderInfo(uint8_t &cr, bool &hasCRC) override
@@ -101,6 +105,8 @@ template <class T> class SX128xInterface : public RadioLibInterface
     /** setStandby()'s body, returning the standby error instead of asserting - for callers that can recover */
     int16_t trySetStandby();
 
+    void setRxTxPins(bool rxEnable);
+
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override
     {
@@ -109,4 +115,7 @@ template <class T> class SX128xInterface : public RadioLibInterface
         applyCadDetPeak(); // the reset took the CAD threshold with the rest of the chip state
         return true;
     }
+
+    uint8_t savedGainMode = 0;
+    bool gainModeSaved = false;
 };
