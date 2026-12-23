@@ -19,6 +19,7 @@
 #include "detect/LoRaRadioType.h"
 #include "main.h"
 #include "meshUtils.h" // for pow_of_2
+#include "regulatory/JapanRegulatory.h"
 #include "regulatory/JapanTxHook.h"
 #include "sleep.h"
 #include <algorithm>
@@ -755,6 +756,8 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
     // PROFILE_HAM_100KHZ share PRESETS_NARROW but differ in licensedOnly.
     const RegionProfile *groupProfile[sizeof(map.groups) / sizeof(map.groups[0])] = {};
 
+    const JapanRegulatory::GitekiLimits jpLimits = JapanRegulatory::getGitekiLimits();
+
     for (const RegionInfo *r = regions; r->code != meshtastic_Config_LoRaConfig_RegionCode_UNSET; r++) {
         // No room left to map any further region; once full we can't add more, so
         // log once and stop. An incomplete map means clients won't constrain the
@@ -764,10 +767,14 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
             break;
         }
 
+        const meshtastic_Config_LoRaConfig_ModemPreset groupDefault =
+            (r->code == meshtastic_Config_LoRaConfig_RegionCode_JP) ? JapanRegulatory::getFallbackPresetForDevice(r, jpLimits)
+                                                                    : r->getDefaultPreset();
+
         // Find the group this region belongs to, or create it.
         int gi = -1;
         for (pb_size_t g = 0; g < map.groups_count; g++) {
-            if (groupProfile[g] == r->profile && map.groups[g].default_preset == r->getDefaultPreset()) {
+            if (groupProfile[g] == r->profile && map.groups[g].default_preset == groupDefault) {
                 gi = g;
                 break;
             }
@@ -782,7 +789,7 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
             gi = map.groups_count++;
             groupProfile[gi] = r->profile;
             meshtastic_LoRaPresetGroup &grp = map.groups[gi];
-            grp.default_preset = r->getDefaultPreset();
+            grp.default_preset = groupDefault;
             grp.licensed_only = r->profile->licensedOnly;
             grp.presets_count = 0;
             // EU 86x siblings advertise the trio's superset - any of those presets is
@@ -790,8 +797,12 @@ void getRegionPresetMap(meshtastic_LoRaRegionPresetMap &map)
             // advertises exactly its own enforced profile list.
             const meshtastic_Config_LoRaConfig_ModemPreset *advertised =
                 isSwappableEuRegion(r->code) ? PRESETS_EU_SUPERSET : r->profile->presets;
-            for (size_t i = 0; advertised[i] != MODEM_PRESET_END && grp.presets_count < maxPresets; i++)
+            for (size_t i = 0; advertised[i] != MODEM_PRESET_END && grp.presets_count < maxPresets; i++) {
+                if (r->code == meshtastic_Config_LoRaConfig_RegionCode_JP &&
+                    !JapanRegulatory::isPresetAllowedForDevice(r, advertised[i], jpLimits))
+                    continue;
                 grp.presets[grp.presets_count++] = advertised[i];
+            }
         }
 
         // Map this region to its group (capacity checked at the top of the loop).
@@ -1379,6 +1390,16 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
     uint32_t preMigrationSlots = 0;
 
     const RegionInfo *newRegion = getRegion(loraConfig.region);
+    const bool isJP = (newRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP);
+    const JapanRegulatory::GitekiLimits jpLimits = JapanRegulatory::getGitekiLimits();
+    const meshtastic_Config_LoRaConfig_ModemPreset regionDefault =
+        isJP ? JapanRegulatory::getFallbackPresetForDevice(newRegion, jpLimits) : newRegion->getDefaultPreset();
+    const char *storedPrimaryName =
+        channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
+    auto effectiveChannelName = [&](const meshtastic_Config_LoRaConfig &cfg) -> const char * {
+        return *storedPrimaryName ? storedPrimaryName
+                                  : DisplayFormatters::getModemPresetDisplayName(cfg.modem_preset, false, cfg.use_preset);
+    };
 
     const char *presetName = DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
 
@@ -1415,7 +1436,7 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
             }
         }
         if (!preset_valid) {
-            const char *defaultName = DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true);
+            const char *defaultName = DisplayFormatters::getModemPresetDisplayName(regionDefault, false, true);
             // A preset retired from this region's profile is an expected upgrade migration, not a fault.
             const bool retired = newRegion->retiresPreset(loraConfig.modem_preset);
             if (clamp) {
@@ -1438,7 +1459,7 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
                     sendErrorNotification(err_string,
                                           meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
                 }
-                loraConfig.modem_preset = newRegion->getDefaultPreset();
+                loraConfig.modem_preset = regionDefault;
                 check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
             } else if (retired) {
                 LOG_INFO("Preset %s invalid for %s, defer to clamp", presetName, newRegion->name);
@@ -1450,6 +1471,24 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
                 sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
                 return false;
             }
+        } else if (isJP && !JapanRegulatory::isPresetAllowedForDevice(newRegion, loraConfig.modem_preset, jpLimits)) {
+            if (!clamp) {
+                LOG_INFO("Preset %s invalid for this device in %s, defer to clamp", presetName, newRegion->name);
+                return false;
+            }
+            const char *defaultName = DisplayFormatters::getModemPresetDisplayName(regionDefault, false, true);
+            const uint32_t currentSlots = frequencySlotCount(loraConfig);
+            const uint32_t unrastered = newRegion->unrasteredSlotCount(check_bw);
+            preMigrationSlots = currentSlots > unrastered ? currentSlots : unrastered;
+            snprintf(err_string, sizeof(err_string), "Preset %s invalid for this device in %s, using %s", presetName,
+                     newRegion->name, defaultName);
+            LOG_INFO("%s", err_string);
+            sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
+                                  meshtastic_LogRecord_Level_INFO);
+            loraConfig.modem_preset = regionDefault;
+            loraConfig.channel_num =
+                JapanRegulatory::getFallbackSlotForDevice(loraConfig, effectiveChannelName(loraConfig), newRegion, jpLimits);
+            check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
         }
     } else {
         // Clamp at the source so numFreqSlots below can never be 0 (bandwidth 0 is reachable from a crafted set_config)
@@ -1457,32 +1496,54 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
         const uint32_t unrasteredSlots =
             newRegion->getSlotPlan(check_bw).count > 0 ? newRegion->unrasteredSlotCount(check_bw) : 0;
         preMigrationSlots = unrasteredSlots;
-        if (newRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP) {
-            uint8_t sf = clampSpreadFactor(loraConfig.spread_factor);
-            uint8_t cr = clampCodingRate(loraConfig.coding_rate);
-            uint32_t maxAirtimeMs = calculateLoRaAirtimeMs(check_bw, sf, cr, MAX_LORA_PAYLOAD_LEN);
-            if (maxAirtimeMs > JapanTxHook::getMaxTxDurationMs(newRegion->code)) {
-                if (clamp) {
-                    const char *defaultName =
-                        DisplayFormatters::getModemPresetDisplayName(newRegion->getDefaultPreset(), false, true);
-                    snprintf(err_string, sizeof(err_string),
-                             "Custom LoRa config airtime %ums exceeds 4s limit for %s, clamped to %s", maxAirtimeMs,
-                             newRegion->name, defaultName);
-                    LOG_INFO("%s", err_string);
-                    sendErrorNotification(err_string,
-                                          meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
-                                          meshtastic_LogRecord_Level_INFO);
-                    const uint32_t currentSlots = frequencySlotCount(loraConfig);
-                    preMigrationSlots = currentSlots > unrasteredSlots ? currentSlots : unrasteredSlots;
-                    loraConfig.use_preset = true;
-                    loraConfig.modem_preset = newRegion->getDefaultPreset();
-                    loraConfig.coding_rate = 0;
-                    check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
-                } else {
-                    snprintf(err_string, sizeof(err_string), "Custom LoRa config airtime %ums exceeds 4s limit for %s",
-                             maxAirtimeMs, newRegion->name);
-                    LOG_INFO("%s, defer to clamp", err_string);
+        if (isJP) {
+            if (!JapanRegulatory::isBandwidthAllowedForDevice(newRegion, check_bw, jpLimits)) {
+                if (!clamp) {
+                    LOG_INFO("Custom bandwidth %.1fkHz not allowed for this device in %s, defer to clamp", check_bw,
+                             newRegion->name);
                     return false;
+                }
+                const char *defaultName = DisplayFormatters::getModemPresetDisplayName(regionDefault, false, true);
+                snprintf(err_string, sizeof(err_string),
+                         "Custom bandwidth %.1fkHz not allowed for this device in %s, clamped to %s", check_bw, newRegion->name,
+                         defaultName);
+                LOG_INFO("%s", err_string);
+                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION,
+                                      meshtastic_LogRecord_Level_INFO);
+                const uint32_t currentSlots = frequencySlotCount(loraConfig);
+                preMigrationSlots = currentSlots > unrasteredSlots ? currentSlots : unrasteredSlots;
+                loraConfig.use_preset = true;
+                loraConfig.modem_preset = regionDefault;
+                loraConfig.coding_rate = 0;
+                loraConfig.channel_num =
+                    JapanRegulatory::getFallbackSlotForDevice(loraConfig, effectiveChannelName(loraConfig), newRegion, jpLimits);
+                check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
+            } else {
+                uint8_t sf = clampSpreadFactor(loraConfig.spread_factor);
+                uint8_t cr = clampCodingRate(loraConfig.coding_rate);
+                uint32_t maxAirtimeMs = calculateLoRaAirtimeMs(check_bw, sf, cr, MAX_LORA_PAYLOAD_LEN);
+                if (maxAirtimeMs > JapanTxHook::getMaxTxDurationMs(newRegion->code)) {
+                    if (clamp) {
+                        const char *defaultName = DisplayFormatters::getModemPresetDisplayName(regionDefault, false, true);
+                        snprintf(err_string, sizeof(err_string),
+                                 "Custom LoRa config airtime %ums exceeds 4s limit for %s, clamped to %s", maxAirtimeMs,
+                                 newRegion->name, defaultName);
+                        LOG_INFO("%s", err_string);
+                        sendErrorNotification(err_string,
+                                              meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
+                                              meshtastic_LogRecord_Level_INFO);
+                        const uint32_t currentSlots = frequencySlotCount(loraConfig);
+                        preMigrationSlots = currentSlots > unrasteredSlots ? currentSlots : unrasteredSlots;
+                        loraConfig.use_preset = true;
+                        loraConfig.modem_preset = regionDefault;
+                        loraConfig.coding_rate = 0;
+                        check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
+                    } else {
+                        snprintf(err_string, sizeof(err_string), "Custom LoRa config airtime %ums exceeds 4s limit for %s",
+                                 maxAirtimeMs, newRegion->name);
+                        LOG_INFO("%s, defer to clamp", err_string);
+                        return false;
+                    }
                 }
             }
         }
@@ -1499,7 +1560,7 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
         sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION);
 
         if (clamp) {
-            loraConfig.bandwidth = bwKHzToCode(modemPresetToBwKHz(newRegion->getDefaultPreset(), newRegion->wideLora));
+            loraConfig.bandwidth = bwKHzToCode(modemPresetToBwKHz(regionDefault, newRegion->wideLora));
         } else {
             return false;
         }
@@ -1508,21 +1569,21 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
     const char *presetNameDisplay =
         DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false, loraConfig.use_preset);
     // Without a usable channel file the boot clamp runs before initDefaults() fills the table: resolve a blank primary.
-    const char *storedPrimaryName =
-        channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
     const char *channelName = *storedPrimaryName ? storedPrimaryName : presetNameDisplay;
     // After any clamp above, so this is the count applyModemConfig() tunes against
     numFreqSlots = frequencySlotCount(loraConfig);
 
     if (loraConfig.override_frequency == 0) {
-        // Unpinned, or pinned to the slot the region rule derives anyway
-        meshtastic_Config_LoRaConfig unpinned = loraConfig;
-        unpinned.channel_num = 0;
-        uses_default_frequency_slot =
-            (loraConfig.channel_num == 0) || (loraConfig.channel_num == resolveFrequencySlot(unpinned, channelName));
+        if (clamp) {
+            // Unpinned, or pinned to the slot the region rule derives anyway
+            meshtastic_Config_LoRaConfig unpinned = loraConfig;
+            unpinned.channel_num = 0;
+            uses_default_frequency_slot =
+                (loraConfig.channel_num == 0) || (loraConfig.channel_num == resolveFrequencySlot(unpinned, channelName));
 
-        // check if user setting different to preset name
-        uses_custom_channel_name = (strcmp(channelName, presetNameDisplay) != 0);
+            // check if user setting different to preset name
+            uses_custom_channel_name = (strcmp(channelName, presetNameDisplay) != 0);
+        }
 
         if (loraConfig.channel_num > numFreqSlots) {
             const bool causedByMigration = preMigrationSlots > 0 && loraConfig.channel_num <= preMigrationSlots;
@@ -1544,12 +1605,117 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
                     return false;
             }
             // The pin is what failed: clear it so the region rule picks the slot, and keeps following the channel name
-            loraConfig.channel_num = 0;
-            uses_default_frequency_slot = true;
+            loraConfig.channel_num =
+                isJP ? JapanRegulatory::getFallbackSlotForDevice(loraConfig, channelName, newRegion, jpLimits) : 0;
+            uses_default_frequency_slot = (loraConfig.channel_num == 0);
         } // end of channel number check
+
+        if (isJP) {
+            const char *effName = effectiveChannelName(loraConfig);
+            const uint32_t resolvedSlot = resolveFrequencySlot(loraConfig, effName);
+            const RegionInfo::SlotPlan plan = newRegion->getSlotPlan(check_bw);
+            const float slotCenter = (resolvedSlot >= 1 && resolvedSlot <= plan.count)
+                                         ? (plan.centerFreq(resolvedSlot - 1) + loraConfig.frequency_offset)
+                                         : 0.0f;
+            if (!JapanRegulatory::isFrequencyRangeAllowed(slotCenter, check_bw, jpLimits, newRegion->bandSplitMHz)) {
+                if (!clamp) {
+                    LOG_INFO("Frequency %.3f MHz (slot %u) out of allowance for this device in %s, defer to clamp", slotCenter,
+                             resolvedSlot, newRegion->name);
+                    return false;
+                }
+                snprintf(err_string, sizeof(err_string), "Frequency %.3f MHz (slot %u) out of allowance for this device in %s",
+                         slotCenter, resolvedSlot, newRegion->name);
+                LOG_INFO("%s", err_string);
+                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID,
+                                      meshtastic_LogRecord_Level_INFO);
+
+                loraConfig.frequency_offset = 0.0f;
+                loraConfig.channel_num = 0;
+                const uint32_t unpinnedSlot = resolveFrequencySlot(loraConfig, effectiveChannelName(loraConfig));
+                const float unpinnedCenter =
+                    (unpinnedSlot >= 1 && unpinnedSlot <= plan.count) ? plan.centerFreq(unpinnedSlot - 1) : 0.0f;
+                if (!JapanRegulatory::isFrequencyRangeAllowed(unpinnedCenter, check_bw, jpLimits, newRegion->bandSplitMHz)) {
+                    const uint32_t fallbackSlot = JapanRegulatory::getFallbackSlotForDevice(
+                        loraConfig, effectiveChannelName(loraConfig), newRegion, jpLimits);
+                    if (fallbackSlot > 0) {
+                        loraConfig.channel_num = fallbackSlot;
+                    } else {
+                        loraConfig.use_preset = true;
+                        loraConfig.modem_preset = regionDefault;
+                        loraConfig.coding_rate = 0;
+                        loraConfig.channel_num = JapanRegulatory::getFallbackSlotForDevice(
+                            loraConfig, effectiveChannelName(loraConfig), newRegion, jpLimits);
+                    }
+                }
+                meshtastic_Config_LoRaConfig unpinnedAfter = loraConfig;
+                unpinnedAfter.channel_num = 0;
+                const char *effNameAfter = effectiveChannelName(loraConfig);
+                uses_default_frequency_slot = (loraConfig.channel_num == 0) ||
+                                              (loraConfig.channel_num == resolveFrequencySlot(unpinnedAfter, effNameAfter));
+                uses_custom_channel_name =
+                    (strcmp(effNameAfter, DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false,
+                                                                                       loraConfig.use_preset)) != 0);
+            }
+        }
     } else {
-        // if we have a frequency override, we ignore the channel number and just use the override frequency
-        snprintf(err_string, sizeof(err_string), "Frequency override in place, using %.3f", loraConfig.override_frequency);
+        if (isJP) {
+            const float effectiveFreq = loraConfig.override_frequency + loraConfig.frequency_offset;
+            if (!JapanRegulatory::isFrequencyRangeAllowed(effectiveFreq, check_bw, jpLimits, newRegion->bandSplitMHz)) {
+                if (!clamp) {
+                    LOG_INFO("Override frequency %.3f MHz invalid for this device in %s, defer to clamp", effectiveFreq,
+                             newRegion->name);
+                    return false;
+                }
+                snprintf(err_string, sizeof(err_string), "Override frequency %.3f MHz invalid for this device in %s, cleared",
+                         effectiveFreq, newRegion->name);
+                LOG_INFO("%s", err_string);
+                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_UNSET,
+                                      meshtastic_LogRecord_Level_INFO);
+                loraConfig.override_frequency = 0.0f;
+                loraConfig.frequency_offset = 0.0f;
+                loraConfig.use_preset = true;
+                loraConfig.modem_preset = regionDefault;
+                loraConfig.coding_rate = 0;
+                loraConfig.channel_num =
+                    JapanRegulatory::getFallbackSlotForDevice(loraConfig, effectiveChannelName(loraConfig), newRegion, jpLimits);
+                meshtastic_Config_LoRaConfig unpinnedAfter = loraConfig;
+                unpinnedAfter.channel_num = 0;
+                const char *effNameAfter = effectiveChannelName(loraConfig);
+                uses_default_frequency_slot = (loraConfig.channel_num == 0) ||
+                                              (loraConfig.channel_num == resolveFrequencySlot(unpinnedAfter, effNameAfter));
+                uses_custom_channel_name =
+                    (strcmp(effNameAfter, DisplayFormatters::getModemPresetDisplayName(loraConfig.modem_preset, false,
+                                                                                       loraConfig.use_preset)) != 0);
+            }
+        } else {
+            // if we have a frequency override, we ignore the channel number and just use the override frequency
+            snprintf(err_string, sizeof(err_string), "Frequency override in place, using %.3f", loraConfig.override_frequency);
+        }
+    }
+
+    if (clamp && isJP) {
+        const float postBw = loraConfig.use_preset ? modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora)
+                                                   : clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
+        float postCenter = 0.0f;
+        if (loraConfig.override_frequency != 0.0f) {
+            postCenter = loraConfig.override_frequency + loraConfig.frequency_offset;
+        } else {
+            const uint32_t postSlot = resolveFrequencySlot(loraConfig, effectiveChannelName(loraConfig));
+            const RegionInfo::SlotPlan postPlan = newRegion->getSlotPlan(postBw);
+            if (postSlot >= 1 && postSlot <= postPlan.count)
+                postCenter = postPlan.centerFreq(postSlot - 1) + loraConfig.frequency_offset;
+        }
+        if (!JapanRegulatory::isBandwidthAllowed(postBw, jpLimits) ||
+            !JapanRegulatory::isFrequencyRangeAllowed(postCenter, postBw, jpLimits, newRegion->bandSplitMHz)) {
+            if (loraConfig.tx_enabled) {
+                loraConfig.tx_enabled = false;
+                snprintf(err_string, sizeof(err_string), "No valid LoRa setting fits this device in %s; disabling TX",
+                         newRegion->name);
+                LOG_ERROR("%s", err_string);
+                RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
+                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION);
+            }
+        }
     }
     return true;
 }
@@ -1579,6 +1745,9 @@ RadioInterface::defaultPresetForFirstRegion(const meshtastic_Config_LoRaConfig &
         newRegion != meshtastic_Config_LoRaConfig_RegionCode_UNSET && oldLora.use_preset &&
         oldLora.modem_preset == meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST &&
         incomingPreset == meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST) {
+        if (newRegion == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+            return JapanRegulatory::getFallbackPresetForDevice(getRegion(newRegion), JapanRegulatory::getGitekiLimits());
+        }
         return getRegion(newRegion)->getDefaultPreset();
     }
     return incomingPreset;

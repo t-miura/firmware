@@ -26,6 +26,7 @@
 #include "UptimeClock.h"
 #include "airtime.h"
 #include "mesh/TransmitHistory.h"
+#include "mesh/regulatory/JapanRegulatory.h"
 #include "modules/AdminModule.h"
 #include "modules/MeshBeaconModule.h"
 #include "support/AdminModuleTestShim.h"
@@ -2406,6 +2407,240 @@ static void test_adminValidation_messageCutMidCharacter_isRepaired(void)
     TEST_ASSERT_NOT_EQUAL_MESSAGE(0xC0, (uint8_t)msg[len - 1] & 0xC0, "the message must not end on a lead byte");
 }
 
+// ===========================================================================
+// Group 11: Per-device JP Giteki validation & TX gating
+//
+// Pinned:
+//   - MeshBeaconModule::sanitizeConfig() clears disallowed JP presets (e.g. SHORT_FAST on a
+//     1-unit device) and out-of-allowance JP frequency slots (e.g. Slot 5 = 921.4 MHz under
+//     [921.9, 923.5]) while preserving valid JP targets (LITE_FAST + Slot 13).
+//   - MeshBeaconBroadcastModule::sendBeacon() skips JP targets whose preset, custom BW, or
+//     slot violates the device's Giteki limits instead of keying up or silently clamping inside
+//     reconfigureForBeaconTX().
+//   - MeshBeaconModule::beaconTxConfigInvalid() drops queued packets targeting disallowed JP
+//     presets/slots and passes valid JP targets.
+//
+// Regressions guarded:
+//   - Stored or runtime beacon targets on a Giteki-restricted device passing sanitizeConfig(),
+//     sendBeacon(), or beaconTxConfigInvalid() and either transmitting out-of-allowance RF or
+//     triggering a silent clamp inside reconfigureForBeaconTX() that breaks home-config restore.
+// ===========================================================================
+
+static void test_jpGiteki_sanitizeConfig_clearsDisallowedPresetAndSlot(void)
+{
+    resetConfigUS();
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5OneUnit);
+
+    meshtastic_ModuleConfig_MeshBeaconConfig bcfg = meshtastic_ModuleConfig_MeshBeaconConfig_init_zero;
+    bcfg.broadcast_targets_count = 3;
+
+    // Target 0: SHORT_FAST (250 kHz) on JP -> has_preset cleared
+    bcfg.broadcast_targets[0].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    bcfg.broadcast_targets[0].has_preset = true;
+    bcfg.broadcast_targets[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+
+    // Target 1: LITE_FAST (125 kHz) + Slot 5 (921.4 MHz < 921.9 MHz) -> has_frequency_slot cleared
+    bcfg.broadcast_targets[1].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    bcfg.broadcast_targets[1].has_preset = true;
+    bcfg.broadcast_targets[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    bcfg.broadcast_targets[1].has_frequency_slot = true;
+    bcfg.broadcast_targets[1].frequency_slot = 5;
+
+    // Target 2: LITE_FAST (125 kHz) + Slot 13 (923.0 MHz) -> both preserved
+    bcfg.broadcast_targets[2].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    bcfg.broadcast_targets[2].has_preset = true;
+    bcfg.broadcast_targets[2].preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    bcfg.broadcast_targets[2].has_frequency_slot = true;
+    bcfg.broadcast_targets[2].frequency_slot = 13;
+
+    testAdmin->handleSetModuleConfig(makeBeaconModuleConfig(bcfg));
+
+    const auto &stored = moduleConfig.mesh_beacon;
+    TEST_ASSERT_FALSE_MESSAGE(stored.broadcast_targets[0].has_preset, "SHORT_FAST must be cleared on 1-unit JP target");
+    TEST_ASSERT_TRUE(stored.broadcast_targets[1].has_preset);
+    TEST_ASSERT_FALSE_MESSAGE(stored.broadcast_targets[1].has_frequency_slot,
+                              "Slot 5 (921.4 MHz) must be cleared under [921.9, 923.5]");
+    TEST_ASSERT_TRUE(stored.broadcast_targets[2].has_preset);
+    TEST_ASSERT_TRUE(stored.broadcast_targets[2].has_frequency_slot);
+    TEST_ASSERT_EQUAL_UINT32(13, stored.broadcast_targets[2].frequency_slot);
+}
+
+static void test_jpGiteki_sendBeacon_skipsDisallowedTargetsAndAllowsValid(void)
+{
+    resetConfigUS();
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5OneUnit);
+
+    moduleConfig.has_mesh_beacon = true;
+    strncpy(moduleConfig.mesh_beacon.broadcast_message, "jp-giteki", sizeof(moduleConfig.mesh_beacon.broadcast_message) - 1);
+    moduleConfig.mesh_beacon.broadcast_targets_count = 3;
+
+    // Target 0: JP + SHORT_FAST (disallowed 250 kHz) -> skipped
+    moduleConfig.mesh_beacon.broadcast_targets[0].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    moduleConfig.mesh_beacon.broadcast_targets[0].has_preset = true;
+    moduleConfig.mesh_beacon.broadcast_targets[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+
+    // Target 1: JP + LITE_FAST + Slot 5 (921.4 MHz < 921.9 MHz) -> skipped
+    moduleConfig.mesh_beacon.broadcast_targets[1].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    moduleConfig.mesh_beacon.broadcast_targets[1].has_preset = true;
+    moduleConfig.mesh_beacon.broadcast_targets[1].preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    moduleConfig.mesh_beacon.broadcast_targets[1].has_frequency_slot = true;
+    moduleConfig.mesh_beacon.broadcast_targets[1].frequency_slot = 5;
+
+    // Target 2: JP + LITE_FAST + Slot 13 (923.0 MHz) -> sent
+    moduleConfig.mesh_beacon.broadcast_targets[2].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    moduleConfig.mesh_beacon.broadcast_targets[2].has_preset = true;
+    moduleConfig.mesh_beacon.broadcast_targets[2].preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    moduleConfig.mesh_beacon.broadcast_targets[2].has_frequency_slot = true;
+    moduleConfig.mesh_beacon.broadcast_targets[2].frequency_slot = 13;
+
+    mockRouter->sentPackets.clear();
+    {
+        MeshBeaconBroadcastModuleTestShim bcast;
+        bcast.sendBeacon();
+    }
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, mockRouter->sentPackets.size(), "only the Giteki-compliant JP target should be sent");
+    const MeshBeaconModule_TargetRadioSettings *s = MeshBeaconModule::getTargetRadioSettings(&mockRouter->sentPackets[0]);
+    TEST_ASSERT_NOT_NULL(s);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, s->region);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, s->preset);
+    TEST_ASSERT_EQUAL_UINT16(13, s->slot);
+    MeshBeaconModule::clearTargetRadioSettings(&mockRouter->sentPackets[0]);
+
+    // Custom 250 kHz home node targeting JP without naming a preset must also be skipped cleanly.
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 250;
+    config.lora.spread_factor = 9;
+    config.lora.coding_rate = 5;
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    moduleConfig.mesh_beacon.broadcast_targets[0] = meshtastic_ModuleConfig_MeshBeaconConfig_BroadcastTarget_init_zero;
+    moduleConfig.mesh_beacon.broadcast_targets[0].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+
+    mockRouter->sentPackets.clear();
+    {
+        MeshBeaconBroadcastModuleTestShim bcast;
+        bcast.sendBeacon();
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(),
+                                     "custom 250 kHz targeting JP on a 1-unit device must be skipped");
+}
+
+static void test_jpGiteki_txHook_dropsDisallowedTargetsAndAllowsValid(void)
+{
+    resetConfigUS();
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5OneUnit);
+
+    // 1. Disallowed preset (SHORT_FAST) -> dropped
+    meshtastic_MeshPacket pBadPreset = meshtastic_MeshPacket_init_zero;
+    pBadPreset.id = 0x7D000001;
+    MeshBeaconModule::setTargetRadioSettings(&pBadPreset, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, 0, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_TRUE(MeshBeaconModule::beaconTxConfigInvalid(&pBadPreset));
+    MeshBeaconModule::clearTargetRadioSettings(&pBadPreset);
+
+    // 2. Disallowed slot (LITE_FAST + Slot 5 = 921.4 MHz < 921.9 MHz) -> dropped
+    meshtastic_MeshPacket pBadSlot = meshtastic_MeshPacket_init_zero;
+    pBadSlot.id = 0x7D000002;
+    MeshBeaconModule::setTargetRadioSettings(&pBadSlot, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, 5, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_TRUE(MeshBeaconModule::beaconTxConfigInvalid(&pBadSlot));
+    MeshBeaconModule::clearTargetRadioSettings(&pBadSlot);
+
+    // 3. Valid JP target (LITE_FAST + Slot 13 = 923.0 MHz) -> allowed
+    meshtastic_MeshPacket pValid = meshtastic_MeshPacket_init_zero;
+    pValid.id = 0x7D000003;
+    MeshBeaconModule::setTargetRadioSettings(&pValid, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, 13, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_FALSE(MeshBeaconModule::beaconTxConfigInvalid(&pValid));
+    MeshBeaconModule::clearTargetRadioSettings(&pValid);
+}
+
+/**
+ * JP beacon checks must not mutate RadioInterface's global default-slot / custom-channel-name flags,
+ * must validate with the real home frequency_offset (skipping if the offset pushes the target out of
+ * band), and must snapshot/restore home frequency_offset and coding_rate across beacon switches.
+ */
+static void test_jpGiteki_beaconPreservesStaticFlagsAndHomeOffset(void)
+{
+    resetConfigUS();
+    installTestPrimaryChannel("Home", kHomePsk, sizeof(kHomePsk));
+    const JapanRegulatory::GitekiLimits singleCh = {922.9f, 923.1f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(singleCh);
+
+    // 1. beaconTxConfigInvalid() and sendBeacon() must preserve uses_default_frequency_slot / uses_custom_channel_name.
+    RadioInterface::uses_default_frequency_slot = false;
+    RadioInterface::uses_custom_channel_name = true;
+
+    meshtastic_MeshPacket pSkip = meshtastic_MeshPacket_init_zero;
+    pSkip.id = 0x7D000010;
+    MeshBeaconModule::setTargetRadioSettings(&pSkip, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, 5, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_TRUE(MeshBeaconModule::beaconTxConfigInvalid(&pSkip));
+    TEST_ASSERT_FALSE_MESSAGE(RadioInterface::uses_default_frequency_slot,
+                              "beaconTxConfigInvalid() must not overwrite uses_default_frequency_slot");
+    TEST_ASSERT_TRUE_MESSAGE(RadioInterface::uses_custom_channel_name,
+                             "beaconTxConfigInvalid() must not overwrite uses_custom_channel_name");
+    MeshBeaconModule::clearTargetRadioSettings(&pSkip);
+
+    // 2. Large home frequency_offset (+0.050 MHz on 125 kHz -> high edge 923.1125 MHz > 923.1 MHz) must
+    //    reject the JP single-channel target without wiping home frequency_offset or coding_rate.
+    config.lora.frequency_offset = 0.050f;
+    config.lora.coding_rate = 7;
+    moduleConfig.has_mesh_beacon = true;
+    strncpy(moduleConfig.mesh_beacon.broadcast_message, "jp-offset", sizeof(moduleConfig.mesh_beacon.broadcast_message) - 1);
+    moduleConfig.mesh_beacon.broadcast_targets_count = 1;
+    moduleConfig.mesh_beacon.broadcast_targets[0] = meshtastic_ModuleConfig_MeshBeaconConfig_BroadcastTarget_init_zero;
+    moduleConfig.mesh_beacon.broadcast_targets[0].region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    moduleConfig.mesh_beacon.broadcast_targets[0].has_preset = true;
+    moduleConfig.mesh_beacon.broadcast_targets[0].preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    moduleConfig.mesh_beacon.broadcast_targets[0].has_frequency_slot = true;
+    moduleConfig.mesh_beacon.broadcast_targets[0].frequency_slot = 13;
+
+    mockRouter->sentPackets.clear();
+    {
+        MeshBeaconBroadcastModuleTestShim bcast;
+        bcast.sendBeacon();
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, mockRouter->sentPackets.size(),
+                                     "target pushed out of JP allowance by home frequency_offset must be skipped");
+    TEST_ASSERT_FALSE(RadioInterface::uses_default_frequency_slot);
+    TEST_ASSERT_TRUE(RadioInterface::uses_custom_channel_name);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.050f, config.lora.frequency_offset);
+    TEST_ASSERT_EQUAL_UINT32(7, config.lora.coding_rate);
+
+    // 3. Switching to a valid JP target snapshots and restores frequency_offset and coding_rate even if cleared on reconfigure.
+    struct ClearingOffsetRadio : ReentrantRadioInterface {
+        bool clearOnSwitch = true;
+        bool reconfigure() override
+        {
+            if (clearOnSwitch) {
+                config.lora.frequency_offset = 0.0f;
+                config.lora.coding_rate = 0;
+            }
+            return ReentrantRadioInterface::reconfigure();
+        }
+    };
+    config.lora.frequency_offset = 0.010f; // 923.010 +/- 0.0625 stays inside [922.9, 923.1]
+    config.lora.coding_rate = 7;
+    ClearingOffsetRadio radio;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0x7D000011;
+    MeshBeaconModule::setTargetRadioSettings(&pkt, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, 13, false,
+                                             meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, &pkt));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, config.lora.frequency_offset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.coding_rate);
+    radio.clearOnSwitch = false;
+    MeshBeaconModule::clearTargetRadioSettings(&pkt);
+    TEST_ASSERT_TRUE(MeshBeaconModule::reconfigureForBeaconTX(&radio, nullptr));
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.010f, config.lora.frequency_offset);
+    TEST_ASSERT_EQUAL_UINT32(7, config.lora.coding_rate);
+}
+
 } // namespace
 
 // ===========================================================================
@@ -2580,6 +2815,13 @@ BEACON_TEST_ENTRY void setup()
     RUN_TEST(test_beaconSwitch_tunesBySlot_restoresOverrideAndTxPower);
     RUN_TEST(test_beaconRestore_keepsEditMadeMidSwitch);
     RUN_TEST(test_adminValidation_messageCutMidCharacter_isRepaired);
+
+    printf("\n=== JP Giteki validation & TX gating ===\n");
+
+    RUN_TEST(test_jpGiteki_sanitizeConfig_clearsDisallowedPresetAndSlot);
+    RUN_TEST(test_jpGiteki_sendBeacon_skipsDisallowedTargetsAndAllowsValid);
+    RUN_TEST(test_jpGiteki_txHook_dropsDisallowedTargetsAndAllowsValid);
+    RUN_TEST(test_jpGiteki_beaconPreservesStaticFlagsAndHomeOffset);
 
     exit(UNITY_END());
 }

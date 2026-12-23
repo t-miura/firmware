@@ -9,6 +9,7 @@
 #include "configuration.h"
 #include "gps/RTC.h"
 #include "main.h"
+#include "mesh/regulatory/JapanRegulatory.h"
 #include "meshUtils.h"
 #include <Throttle.h>
 #include <algorithm>
@@ -19,8 +20,10 @@ meshtastic_Config_LoRaConfig_ModemPreset MeshBeaconModule::originalModemPreset;
 uint16_t MeshBeaconModule::originalLoraChannel;
 meshtastic_Config_LoRaConfig_RegionCode MeshBeaconModule::originalRegion;
 float MeshBeaconModule::originalOverrideFrequency;
+float MeshBeaconModule::originalFrequencyOffset;
 int8_t MeshBeaconModule::originalTxPower;
 uint32_t MeshBeaconModule::originalBandwidth;
+uint32_t MeshBeaconModule::originalCodingRate;
 bool MeshBeaconModule::originalUsePreset;
 
 // What the active switch installed, so the restore can tell a LoRa edit made mid-switch from its own.
@@ -29,8 +32,10 @@ static struct {
     uint32_t slot;
     meshtastic_Config_LoRaConfig_RegionCode region;
     float overrideFrequency;
+    float frequencyOffset;
     int8_t txPower;
     uint32_t bandwidth;
+    uint32_t codingRate;
     bool usePreset;
 } switchedTo;
 
@@ -226,7 +231,18 @@ bool MeshBeaconModule::beaconTxConfigInvalid(const meshtastic_MeshPacket *p)
     probe.use_preset = s->usePreset;
     probe.modem_preset = s->preset;
     probe.region = runs->code;
-    return s->slot > RadioInterface::frequencySlotCount(probe);
+    probe.channel_num = s->slot;
+    probe.override_frequency = 0.0f;
+    if (s->slot > RadioInterface::frequencySlotCount(probe))
+        return true;
+    if (runs->code == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        const uint32_t effSlot =
+            (s->slot > 0) ? s->slot : RadioInterface::resolveFrequencySlot(probe, channels.getName(channels.getPrimaryIndex()));
+        if (!JapanRegulatory::isBeaconTargetAllowed(runs, probe, effSlot, config.lora.frequency_offset,
+                                                    JapanRegulatory::getGitekiLimits()))
+            return true;
+    }
+    return false;
 }
 
 void MeshBeaconModule::beaconChannelName(const meshtastic_ChannelSettings &ch, meshtastic_Config_LoRaConfig_ModemPreset preset,
@@ -361,7 +377,10 @@ void MeshBeaconModule::sanitizeConfig(meshtastic_ModuleConfig_MeshBeaconConfig &
             t.region = meshtastic_Config_LoRaConfig_RegionCode_UNSET;
         }
         // channel_index is kept: a bad preset is no reason to move the target onto another channel.
-        if (t.has_preset && t.region != meshtastic_Config_LoRaConfig_RegionCode_UNSET && !beaconRegionFor(t.region, t.preset)) {
+        if (t.has_preset && t.region != meshtastic_Config_LoRaConfig_RegionCode_UNSET &&
+            (!beaconRegionFor(t.region, t.preset) ||
+             (t.region == meshtastic_Config_LoRaConfig_RegionCode_JP &&
+              !JapanRegulatory::isPresetAllowedForDevice(getRegion(t.region), t.preset, JapanRegulatory::getGitekiLimits())))) {
             LOG_WARN("Beacon: broadcast_targets[%u] preset %d invalid for region, clearing", i, t.preset);
             t.has_preset = false;
         }
@@ -372,6 +391,16 @@ void MeshBeaconModule::sanitizeConfig(meshtastic_ModuleConfig_MeshBeaconConfig &
         if (t.has_frequency_slot && !beaconSlotValid(t.frequency_slot, t.region, t.has_preset, t.preset)) {
             LOG_WARN("Beacon: broadcast_targets[%u] frequency_slot %u invalid, clearing", i, t.frequency_slot);
             t.has_frequency_slot = false;
+        } else if (t.has_frequency_slot && t.has_preset && t.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+            const RegionInfo *jp = getRegion(t.region);
+            const float bwKHz = modemPresetToBwKHz(t.preset, jp->wideLora);
+            const RegionInfo::SlotPlan plan = jp->getSlotPlan(bwKHz);
+            if (t.frequency_slot > plan.count ||
+                !JapanRegulatory::isFrequencyRangeAllowed(plan.centerFreq(t.frequency_slot - 1), bwKHz,
+                                                          JapanRegulatory::getGitekiLimits(), jp->bandSplitMHz)) {
+                LOG_WARN("Beacon: broadcast_targets[%u] frequency_slot %u out of JP allowance, clearing", i, t.frequency_slot);
+                t.has_frequency_slot = false;
+            }
         }
     }
     if (bcfg.has_broadcast_offer_frequency_slot &&
@@ -444,8 +473,10 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
             originalLoraChannel = config.lora.channel_num;
             originalRegion = config.lora.region;
             originalOverrideFrequency = config.lora.override_frequency;
+            originalFrequencyOffset = config.lora.frequency_offset;
             originalTxPower = config.lora.tx_power;
             originalBandwidth = config.lora.bandwidth;
+            originalCodingRate = config.lora.coding_rate;
             originalUsePreset = config.lora.use_preset;
             switchDepth = 0;
         }
@@ -472,8 +503,9 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
         switchedForId = p->id;
         iface->reconfigure();
         // After reconfigure(): applyModemConfig() clamps tx_power and an over-wide custom bandwidth in place.
-        switchedTo = {config.lora.modem_preset, config.lora.channel_num, config.lora.region,    config.lora.override_frequency,
-                      config.lora.tx_power,     config.lora.bandwidth,   config.lora.use_preset};
+        switchedTo = {config.lora.modem_preset,       config.lora.channel_num,      config.lora.region,
+                      config.lora.override_frequency, config.lora.frequency_offset, config.lora.tx_power,
+                      config.lora.bandwidth,          config.lora.coding_rate,      config.lora.use_preset};
         return true;
 
     } else if (radioSwitched) { // s is null here: either no packet, or one carrying no target
@@ -496,8 +528,10 @@ bool MeshBeaconModule::reconfigureForBeaconTX(RadioInterface *iface, meshtastic_
         restore(config.lora.channel_num, switchedTo.slot, (uint32_t)originalLoraChannel);
         restore(config.lora.region, switchedTo.region, originalRegion);
         restore(config.lora.override_frequency, switchedTo.overrideFrequency, originalOverrideFrequency);
+        restore(config.lora.frequency_offset, switchedTo.frequencyOffset, originalFrequencyOffset);
         restore(config.lora.tx_power, switchedTo.txPower, originalTxPower);
         restore(config.lora.bandwidth, switchedTo.bandwidth, originalBandwidth);
+        restore(config.lora.coding_rate, switchedTo.codingRate, originalCodingRate);
         restore(config.lora.use_preset, switchedTo.usePreset, originalUsePreset);
 
         if (nodeDB) { // config.lora describes the committed config again
@@ -728,6 +762,7 @@ void MeshBeaconBroadcastModule::sendBeacon()
         probe.use_preset = tgt.usePreset;
         probe.modem_preset = tgt.preset;
         probe.region = resolvedRegion;
+        probe.override_frequency = 0.0f;
         const bool pinned = bt && bt->has_frequency_slot && bt->frequency_slot > 0;
         const bool homeRadio = resolvedRegion == config.lora.region && tgt.preset == config.lora.modem_preset &&
                                tgt.usePreset == config.lora.use_preset;
@@ -738,6 +773,20 @@ void MeshBeaconBroadcastModule::sendBeacon()
         }
         probe.channel_num = pinned ? bt->frequency_slot : homeRadio ? homeSlot : 0;
         tgt.slot = (uint16_t)RadioInterface::resolveFrequencySlot(probe, tgt.channelName);
+
+        if (resolvedRegion == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+            const RegionInfo *jp = getRegion(resolvedRegion);
+            if (probe.use_preset && !jp->supportsPreset(probe.modem_preset)) {
+                LOG_WARN("Beacon: target %d preset %d invalid for JP, skip", ti, probe.modem_preset);
+                continue;
+            }
+            if (!JapanRegulatory::isBeaconTargetAllowed(jp, probe, tgt.slot, config.lora.frequency_offset,
+                                                        JapanRegulatory::getGitekiLimits())) {
+                LOG_WARN("Beacon: target %d preset=%d slot=%u rejected by JP Giteki limits, skip", ti, probe.modem_preset,
+                         tgt.slot);
+                continue;
+            }
+        }
 
         // Skip a target whose effective radio config duplicates one already sent this cycle.
         bool duplicate = false;

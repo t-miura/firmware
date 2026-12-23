@@ -1,4 +1,5 @@
 #include "Arduino.h"
+#include "MeshService.h"
 #include "NodeDB.h"
 #include "TestUtil.h"
 #include "UptimeClock.h"
@@ -7,7 +8,10 @@
 #include "mesh/RadioInterface.h"
 #include "mesh/RadioTxHook.h"
 #include "mesh/Throttle.h"
+#include "mesh/regulatory/JapanRegulatory.h"
 #include "mesh/regulatory/JapanTxHook.h"
+#include <cmath>
+#include <string>
 #include <unity.h>
 #include <vector>
 
@@ -63,6 +67,24 @@ void setRegion(meshtastic_Config_LoRaConfig_RegionCode code)
     initRegion();
 }
 
+class CapturingComplianceService : public MeshService
+{
+  public:
+    std::vector<std::string> messages;
+    std::vector<meshtastic_ClientNotification_NotificationType> types;
+    std::vector<meshtastic_LogRecord_Level> levels;
+
+    void sendClientNotification(meshtastic_ClientNotification *n) override
+    {
+        messages.push_back(n->message);
+        types.push_back(n->type);
+        levels.push_back(n->level);
+        releaseClientNotificationToPool(n);
+    }
+};
+
+CapturingComplianceService *capturingComplianceService = nullptr;
+
 } // namespace
 
 void setUp(void)
@@ -75,6 +97,12 @@ void setUp(void)
 
 void tearDown(void)
 {
+    if (capturingComplianceService) {
+        if (service == capturingComplianceService)
+            service = nullptr;
+        delete capturingComplianceService;
+        capturingComplianceService = nullptr;
+    }
     Time::useRealClock();
     setRegion(meshtastic_Config_LoRaConfig_RegionCode_UNSET);
     initJapanTxHook();
@@ -872,6 +900,597 @@ void test_apply_modem_config_jp_clamps_custom_over_4s(void)
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, radio.getFreq());
 }
 
+// ---------------------------------------------------------------------------
+// Per-device JP Giteki frequency, bonded unit-channel, and bandwidth clamping
+//
+// Pinned:
+//   - JapanRegulatory::getBondedUnitChannels(), isBandwidthAllowed(), isFrequencyRangeAllowed(),
+//     isPresetAllowedForDevice(), getFallbackPresetForDevice(), and getFallbackSlotForDevice()
+//     under ScopedTestGitekiLimits.
+//   - M5Stack 1-unit limits ([921.9, 923.5], max 1 unit / <=125 kHz) and non-contiguous BACL mask
+//     limits (allowedBwMask = JP_BW_BIT_125 | JP_BW_BIT_500, allowedUnitMask = JP_UNIT_BIT_1 |
+//     JP_UNIT_BIT_3): 125 kHz valid on Slots 8..15 (922.0..923.4 MHz), 62.5/250 kHz rejected, and
+//     500 kHz legal ONLY on 922.6/922.8/923.0/923.2 MHz (satisfying both certificate and ARIB
+//     STD-T108 §3.2.3 split/edge containment).
+//   - Single-channel LILYGO-like limits ([922.9, 923.1], 1 unit, <=125 kHz): only Slot 13 (923.0 MHz)
+//     allowed; out-of-band slots clamp to Slot 13 for both 125 kHz and 62.5 kHz, and non-slot-13
+//     single-channel limits pin to their valid fallback slot.
+//   - frequency_offset combined with slot center or override_frequency checked against
+//     [freqMinMHz, freqMaxMHz], bandSplitMHz = 922.3, and ARIB 200 kHz unit-channel alignment.
+//   - Strict enforcement without any 180-day experimental bypass or owner.is_licensed Ham bypass.
+//
+// Regressions guarded:
+//   - Contiguous min..max BW checks accidentally allowing 250 kHz when a certificate only covers
+//     non-contiguous 125 kHz & 500 kHz, or allowing 500 kHz across the 922.3 split / band edges.
+//   - Accepting half-step unaligned override_frequency (e.g. 922.9 MHz at 125 kHz) that straddles
+//     two 200 kHz ARIB unit channels, or bypassing Giteki checks after 180 days or in Ham mode.
+// ---------------------------------------------------------------------------
+
+void test_giteki_bonded_unit_channels_and_bandwidth_allowance(void)
+{
+    struct BondCase {
+        float bwKHz;
+        uint32_t expectedUnits;
+    };
+    const BondCase bondCases[] = {
+        {0.0f, 0},     {-125.0f, 0}, {NAN, 0},    {31.25f, 1},  {62.5f, 1},  {125.0f, 1}, {200.0f, 1},
+        {203.125f, 2}, {250.0f, 2},  {400.0f, 2}, {406.25f, 3}, {500.0f, 3}, {800.0f, 4}, {812.5f, 5},
+    };
+    for (const auto &c : bondCases) {
+        TEST_ASSERT_EQUAL_UINT32(c.expectedUnits, JapanRegulatory::getBondedUnitChannels(c.bwKHz));
+    }
+
+    // M5Stack 1-unit limits: <= 125 kHz (1 unit)
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(62.5f, m5OneUnit));
+    TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(125.0f, m5OneUnit));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(250.0f, m5OneUnit));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(500.0f, m5OneUnit));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(0.0f, m5OneUnit));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(-62.5f, m5OneUnit));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(NAN, m5OneUnit));
+
+    // Non-contiguous M5Stack BACL mask: 125 kHz (1 unit) and 500 kHz (3 units) only; 62.5 & 250 rejected.
+    const JapanRegulatory::GitekiLimits m5Bacl = {
+        921.9f,
+        923.5f,
+        0.0f,
+        0.0f,
+        JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+        0u,
+        JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+    };
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(62.5f, m5Bacl));
+    TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(125.0f, m5Bacl));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(250.0f, m5Bacl));
+    TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(500.0f, m5Bacl));
+
+    // Single-channel LILYGO-like limits: <= 125 kHz (1 unit)
+    const JapanRegulatory::GitekiLimits lilygoSingle = {922.9f, 923.1f, 0.0f, 125.0f, 0u, 1u, 0u};
+    TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(62.5f, lilygoSingle));
+    TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(125.0f, lilygoSingle));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(250.0f, lilygoSingle));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(500.0f, lilygoSingle));
+}
+
+void test_giteki_m5stack_1unit_and_non_contiguous_bacl_mask(void)
+{
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_NOT_NULL(jp);
+
+    // 1. M5Stack 1-unit limits: [921.9, 923.5], 1 unit, <= 125 kHz
+    {
+        const JapanRegulatory::GitekiLimits m5Limits = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits scope(m5Limits);
+
+        TEST_ASSERT_TRUE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, m5Limits));
+        TEST_ASSERT_TRUE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW, m5Limits));
+        TEST_ASSERT_FALSE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, m5Limits));
+        TEST_ASSERT_FALSE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, m5Limits));
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST,
+                          JapanRegulatory::getFallbackPresetForDevice(jp, m5Limits));
+
+        // Slots 8..15 (922.0..923.4 MHz) at 125 kHz allowed; Slot 7 (921.8 MHz) rejected
+        const RegionInfo::SlotPlan plan125 = jp->getSlotPlan(125.0f);
+        TEST_ASSERT_EQUAL_UINT32(15, plan125.count);
+        for (uint32_t slot = 1; slot <= 7; slot++) {
+            TEST_ASSERT_FALSE(
+                JapanRegulatory::isFrequencyRangeAllowed(plan125.centerFreq(slot - 1), 125.0f, m5Limits, jp->bandSplitMHz));
+        }
+        for (uint32_t slot = 8; slot <= 15; slot++) {
+            TEST_ASSERT_TRUE(
+                JapanRegulatory::isFrequencyRangeAllowed(plan125.centerFreq(slot - 1), 125.0f, m5Limits, jp->bandSplitMHz));
+        }
+
+        // Unaligned ARIB 200 kHz raster (922.9 MHz at 125 kHz straddles [922.7, 922.9] & [922.9, 923.1]) rejected
+        TEST_ASSERT_FALSE(JapanRegulatory::isFrequencyRangeAllowed(922.9f, 125.0f, m5Limits, jp->bandSplitMHz));
+        TEST_ASSERT_FALSE(JapanRegulatory::isFrequencyRangeAllowed(921.8f, 125.0f, m5Limits, jp->bandSplitMHz));
+
+        // SHORT_FAST clamps to LITE_FAST / Slot 13
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
+
+        // Slot 7 (921.8 MHz) clamps to Slot 13 (channel_num = 0)
+        cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        cfg.channel_num = 7;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
+        TEST_ASSERT_EQUAL_UINT32(13, RadioInterface::resolveFrequencySlot(cfg, ""));
+
+        // Invalid override_frequency (921.8 and unaligned 922.9) rejected and clamped
+        for (float badFreq : {921.8f, 922.9f}) {
+            cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = true;
+            cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+            cfg.override_frequency = badFreq;
+            TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+            RadioInterface::clampConfigLora(cfg);
+            TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.override_frequency);
+            TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
+            TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
+        }
+    }
+
+    // 2. Non-contiguous M5Stack BACL mask: allowedBwMask = JP_BW_BIT_125 | JP_BW_BIT_500, allowedUnitMask = JP_UNIT_BIT_1 |
+    // JP_UNIT_BIT_3, [921.9, 923.5]
+    {
+        const JapanRegulatory::GitekiLimits m5Bacl = {
+            921.9f,
+            923.5f,
+            0.0f,
+            0.0f,
+            JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+            0u,
+            JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+        };
+        JapanRegulatory::ScopedTestGitekiLimits scope(m5Bacl);
+
+        // 125 kHz presets allowed; 62.5 kHz (NARROW_SLOW) & 250 kHz presets rejected
+        TEST_ASSERT_TRUE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, m5Bacl));
+        TEST_ASSERT_FALSE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW, m5Bacl));
+        TEST_ASSERT_FALSE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST, m5Bacl));
+        TEST_ASSERT_FALSE(
+            JapanRegulatory::isPresetAllowedForDevice(jp, meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST, m5Bacl));
+
+        // 125 kHz allowed on Slots 8..15 (922.0..923.4)
+        const RegionInfo::SlotPlan plan125 = jp->getSlotPlan(125.0f);
+        for (uint32_t slot = 8; slot <= 15; slot++) {
+            TEST_ASSERT_TRUE(
+                JapanRegulatory::isFrequencyRangeAllowed(plan125.centerFreq(slot - 1), 125.0f, m5Bacl, jp->bandSplitMHz));
+        }
+
+        // 500 kHz: Slots 1..3 (920.8, 921.4, 922.0) rejected; Slots 4 & 5 (922.6, 923.2) allowed
+        const RegionInfo::SlotPlan plan500 = jp->getSlotPlan(500.0f);
+        TEST_ASSERT_EQUAL_UINT32(5, plan500.count);
+        TEST_ASSERT_FALSE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(0), 500.0f, m5Bacl, jp->bandSplitMHz));
+        TEST_ASSERT_FALSE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(1), 500.0f, m5Bacl, jp->bandSplitMHz));
+        TEST_ASSERT_FALSE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(2), 500.0f, m5Bacl, jp->bandSplitMHz));
+        TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(3), 500.0f, m5Bacl, jp->bandSplitMHz));
+        TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(4), 500.0f, m5Bacl, jp->bandSplitMHz));
+
+        // 500 kHz override_frequency: ONLY 922.6, 922.8, 923.0, 923.2 MHz allowed
+        for (float okFreq : {922.6f, 922.8f, 923.0f, 923.2f}) {
+            TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(okFreq, 500.0f, m5Bacl, jp->bandSplitMHz));
+            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = false;
+            cfg.bandwidth = 500;
+            cfg.spread_factor = 7;
+            cfg.coding_rate = 5;
+            cfg.override_frequency = okFreq;
+            TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+        }
+
+        // Reject 922.0 (spills below 921.9), 922.2 & 922.4 (straddle 922.3 split), 923.4 (spills above 923.5),
+        // and unaligned half-step 922.7 / 922.9 / 923.1.
+        for (float badFreq : {922.0f, 922.2f, 922.4f, 922.7f, 922.9f, 923.1f, 923.4f}) {
+            TEST_ASSERT_FALSE(JapanRegulatory::isFrequencyRangeAllowed(badFreq, 500.0f, m5Bacl, jp->bandSplitMHz));
+            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = false;
+            cfg.bandwidth = 500;
+            cfg.spread_factor = 7;
+            cfg.coding_rate = 5;
+            cfg.override_frequency = badFreq;
+            TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        }
+
+        // 500 kHz slot clamping: Slots 1..3 clamp to Slot 4 (922.6 MHz), Slots 4 & 5 stay pinned
+        for (uint32_t badSlot = 1; badSlot <= 3; badSlot++) {
+            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = false;
+            cfg.bandwidth = 500;
+            cfg.spread_factor = 7;
+            cfg.coding_rate = 5;
+            cfg.channel_num = badSlot;
+            TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+            RadioInterface::clampConfigLora(cfg);
+            TEST_ASSERT_FALSE(cfg.use_preset);
+            TEST_ASSERT_EQUAL_UINT16(500, cfg.bandwidth);
+            TEST_ASSERT_EQUAL_UINT32(4, cfg.channel_num);
+        }
+        for (uint32_t okSlot : {uint32_t(4), uint32_t(5)}) {
+            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            cfg.use_preset = false;
+            cfg.bandwidth = 500;
+            cfg.spread_factor = 7;
+            cfg.coding_rate = 5;
+            cfg.channel_num = okSlot;
+            TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+        }
+    }
+}
+
+void test_giteki_single_channel_lilygo_slot13_clamping(void)
+{
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_NOT_NULL(jp);
+
+    // 1. Single-channel LILYGO-like limits: [922.9, 923.1], 1 unit, <= 125 kHz (only Slot 13 = 923.0 MHz allowed)
+    {
+        const JapanRegulatory::GitekiLimits lilygoLimits = {922.9f, 923.1f, 0.0f, 125.0f, 0u, 1u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits scope(lilygoLimits);
+
+        const RegionInfo::SlotPlan plan125 = jp->getSlotPlan(125.0f);
+        for (uint32_t slot = 1; slot <= 15; slot++) {
+            const bool expected = (slot == 13);
+            TEST_ASSERT_EQUAL(expected, JapanRegulatory::isFrequencyRangeAllowed(plan125.centerFreq(slot - 1), 125.0f,
+                                                                                 lilygoLimits, jp->bandSplitMHz));
+        }
+
+        // LITE_FAST (125 kHz) and NARROW_SLOW (62.5 kHz): Slots 1..12 and 14..15 clamp to Slot 13 (channel_num = 0)
+        for (auto preset :
+             {meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, meshtastic_Config_LoRaConfig_ModemPreset_NARROW_SLOW}) {
+            for (uint32_t slot = 1; slot <= 15; slot++) {
+                meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+                cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+                cfg.use_preset = true;
+                cfg.modem_preset = preset;
+                cfg.channel_num = slot;
+                if (slot == 13) {
+                    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+                } else {
+                    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+                    RadioInterface::clampConfigLora(cfg);
+                    TEST_ASSERT_EQUAL(preset, cfg.modem_preset);
+                    TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
+                    TEST_ASSERT_EQUAL_UINT32(13, RadioInterface::resolveFrequencySlot(cfg, ""));
+                }
+            }
+        }
+
+        // getFallbackSlotForDevice returns 0 when unpinned already resolves to Slot 13
+        meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
+        probe.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        probe.use_preset = true;
+        probe.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        TEST_ASSERT_EQUAL_UINT32(0, JapanRegulatory::getFallbackSlotForDevice(probe, "", jp, lilygoLimits));
+    }
+
+    // 2. Non-slot-13 single-channel limits ([922.5, 922.7] -> only Slot 11 = 922.6 MHz): getFallbackSlotForDevice pins to 11
+    {
+        const JapanRegulatory::GitekiLimits slot11Only = {922.5f, 922.7f, 0.0f, 125.0f, 0u, 1u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits scope(slot11Only);
+
+        meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
+        probe.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        probe.use_preset = true;
+        probe.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        TEST_ASSERT_EQUAL_UINT32(11, JapanRegulatory::getFallbackSlotForDevice(probe, "", jp, slot11Only));
+
+        // Slot 13 (even unpinned channel_num = 0) must clamp to explicit Slot 11
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(probe));
+        RadioInterface::clampConfigLora(probe);
+        TEST_ASSERT_EQUAL_UINT32(11, probe.channel_num);
+        TEST_ASSERT_EQUAL_UINT32(11, RadioInterface::resolveFrequencySlot(probe, ""));
+    }
+}
+
+void test_giteki_frequency_offset_and_no_180day_or_ham_bypass(void)
+{
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_NOT_NULL(jp);
+
+    const JapanRegulatory::GitekiLimits m5Limits = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(m5Limits);
+
+    // 1. frequency_offset combined with slot center:
+    //    - Slot 13 (923.0) + 0.1 = 923.1 (unaligned 200 kHz raster) -> rejected & offset cleared
+    //    - Slot 15 (923.4) + 0.2 = 923.6 (> freqMax 923.5) -> rejected & offset cleared
+    //    - Slot 9 (922.2) + 0.1 = 922.3 (straddles bandSplit 922.3) -> rejected & offset cleared
+    //    - Slot 12 (922.8) + 0.2 = 923.0 (aligned & inside [921.9, 923.5]) -> accepted
+    for (const auto &badCase :
+         {std::pair<uint32_t, float>{13, 0.1f}, std::pair<uint32_t, float>{15, 0.2f}, std::pair<uint32_t, float>{9, 0.1f}}) {
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        cfg.channel_num = badCase.first;
+        cfg.frequency_offset = badCase.second;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.frequency_offset);
+        TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
+    }
+
+    {
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        cfg.channel_num = 12;
+        cfg.frequency_offset = 0.2f;
+        TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+    }
+
+    // 2. frequency_offset combined with override_frequency:
+    //    - 922.8 + 0.2 = 923.0 -> valid
+    //    - 922.8 + 0.1 = 922.9 (unaligned) -> rejected & cleared
+    //    - 922.2 + 0.1 = 922.3 (straddles split) -> rejected & cleared
+    {
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        cfg.override_frequency = 922.8f;
+        cfg.frequency_offset = 0.2f;
+        TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+
+        cfg.frequency_offset = 0.1f;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.override_frequency);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.frequency_offset);
+
+        cfg.override_frequency = 922.2f;
+        cfg.frequency_offset = 0.1f;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.override_frequency);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.frequency_offset);
+    }
+
+    // 3. No 180-day experimental bypass and no Ham mode (owner.is_licensed) bypass
+    const bool savedLicensed = devicestate.owner.is_licensed;
+    devicestate.owner.is_licensed = true;
+    Time::setTestMillis(0xFFFFFFFFu); // far past any uptime window
+
+    meshtastic_Config_LoRaConfig bypassed = meshtastic_Config_LoRaConfig_init_zero;
+    bypassed.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    bypassed.use_preset = true;
+    bypassed.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST; // disallowed 250 kHz
+    bypassed.override_frequency = 921.8f;                                        // disallowed < 921.9 MHz
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(bypassed));
+
+    MockRadioInterface radio;
+    config.lora = bypassed;
+    radio.reconfigure();
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, config.lora.override_frequency);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, radio.getFreq());
+
+    devicestate.owner.is_licensed = savedLicensed;
+}
+
+// Sub-62.5 kHz bandwidth handling (Option 1) in JapanRegulatory / RadioInterface:
+//   - Discrete-mask C6L limits (allowedBwMask = JP_BW_BIT_125 | JP_BW_BIT_500): < 62.5 kHz
+//     (31.25f, 15.6f, 7.8f, 41.7f) must be rejected by isBandwidthAllowed(), refused remotely
+//     (validateConfigLora() == false), and clamped locally/at boot (use_preset=false, bw=31 ->
+//     LITE_FAST with "for this device" notice).
+//   - bwMaxKHz-only n=1 limits ({920.5, 923.5, 0, 125, 0, 1, 0}) and standard JP: 31.25f with
+//     SF=7, CR=5 (airtime < 4 s) is allowed across all 15 1-unit slots (920.6..923.4 MHz), while
+//     31.25f with SF=12, CR=8 (> 4 s) is rejected and clamped by the 4-second airtime limit.
+void test_giteki_sub62_5kHz_option1_mask_vs_bwmax_and_airtime(void)
+{
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_NOT_NULL(jp);
+
+    capturingComplianceService = new CapturingComplianceService();
+    service = capturingComplianceService;
+
+    // 1. Discrete-mask C6L limits: reject all < 62.5 kHz BWs and clamp bw=31 -> LITE_FAST
+    {
+        const JapanRegulatory::GitekiLimits c6lMask = {
+            921.9f,
+            923.5f,
+            0.0f,
+            0.0f,
+            JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+            0u,
+            JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+        };
+        JapanRegulatory::ScopedTestGitekiLimits scope(c6lMask);
+
+        for (float subBw : {31.25f, 15.6f, 7.8f, 41.7f}) {
+            TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowed(subBw, c6lMask));
+            TEST_ASSERT_FALSE(JapanRegulatory::isBandwidthAllowedForDevice(jp, subBw, c6lMask));
+        }
+
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = false;
+        cfg.bandwidth = 31; // 31.25 kHz
+        cfg.spread_factor = 7;
+        cfg.coding_rate = 5;
+
+        // Remote refusal path (validation rejects without mutating or notifying)
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        TEST_ASSERT_EQUAL_UINT(0, (unsigned)capturingComplianceService->messages.size());
+
+        // Local clamp path -> LITE_FAST with "for this device" notice
+        meshtastic_Config_LoRaConfig clamped = cfg;
+        RadioInterface::clampConfigLora(clamped);
+        TEST_ASSERT_TRUE(clamped.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, clamped.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(0, clamped.channel_num);
+        TEST_ASSERT_EQUAL_UINT(1, (unsigned)capturingComplianceService->messages.size());
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION,
+                          capturingComplianceService->types[0]);
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturingComplianceService->levels[0]);
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingComplianceService->messages[0].find("for this device"));
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingComplianceService->messages[0].find("not allowed for this device"));
+
+        // Boot/reconfigure path -> clamps persisted custom bw=31 to LITE_FAST
+        MockRadioInterface radio;
+        config.lora = cfg;
+        radio.reconfigure();
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 125.0f, radio.getBw());
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, radio.getFreq());
+    }
+
+    // 2. bwMaxKHz-only n=1 limits and standard JP: 31.25 kHz SF7/CR5 (<4s) allowed on 920.6..923.4 MHz;
+    //    31.25 kHz SF12/CR8 (>4s) rejected and clamped by the 4-second airtime limit.
+    const JapanRegulatory::GitekiLimits bwMaxLimits[] = {
+        {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u}, // bwMaxKHz-only n=1 limits
+        {920.5f, 923.5f, 0.0f, 0.0f, 0u, 0u, 0u},   // standard JP limits
+    };
+    const uint32_t fastAirtimeMs = RadioInterface::calculateLoRaAirtimeMs(31.25f, 7, 5, MAX_LORA_PAYLOAD_LEN);
+    const uint32_t slowAirtimeMs = RadioInterface::calculateLoRaAirtimeMs(31.25f, 12, 8, MAX_LORA_PAYLOAD_LEN);
+    TEST_ASSERT_TRUE(fastAirtimeMs > 0 && fastAirtimeMs <= 4000);
+    TEST_ASSERT_TRUE(slowAirtimeMs > 4000);
+
+    for (const auto &lim : bwMaxLimits) {
+        JapanRegulatory::ScopedTestGitekiLimits scope(lim);
+
+        TEST_ASSERT_EQUAL_UINT32(1, JapanRegulatory::getBondedUnitChannels(31.25f));
+        TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowed(31.25f, lim));
+        TEST_ASSERT_TRUE(JapanRegulatory::isBandwidthAllowedForDevice(jp, 31.25f, lim));
+
+        const RegionInfo::SlotPlan plan31 = jp->getSlotPlan(31.25f);
+        TEST_ASSERT_EQUAL_UINT32(15, plan31.count);
+        for (uint32_t slot = 1; slot <= 15; slot++) {
+            const float center = plan31.centerFreq(slot - 1);
+            TEST_ASSERT_TRUE(center >= 920.6f - 0.001f && center <= 923.4f + 0.001f);
+            TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(center, 31.25f, lim, jp->bandSplitMHz));
+        }
+
+        // Valid < 4s config (31.25 kHz, SF=7, CR=5) accepted across all 15 1-unit slots & unpinned
+        for (uint32_t slot : {uint32_t(0), uint32_t(1), uint32_t(9), uint32_t(10), uint32_t(13), uint32_t(15)}) {
+            meshtastic_Config_LoRaConfig okCfg = meshtastic_Config_LoRaConfig_init_zero;
+            okCfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+            okCfg.use_preset = false;
+            okCfg.bandwidth = 31;
+            okCfg.spread_factor = 7;
+            okCfg.coding_rate = 5;
+            okCfg.channel_num = slot;
+            TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(okCfg));
+
+            meshtastic_Config_LoRaConfig afterClamp = okCfg;
+            RadioInterface::clampConfigLora(afterClamp);
+            TEST_ASSERT_FALSE(afterClamp.use_preset);
+            TEST_ASSERT_EQUAL_UINT16(31, afterClamp.bandwidth);
+            TEST_ASSERT_EQUAL_UINT8(7, afterClamp.spread_factor);
+            TEST_ASSERT_EQUAL_UINT8(5, afterClamp.coding_rate);
+            TEST_ASSERT_EQUAL_UINT32(slot, afterClamp.channel_num);
+        }
+
+        MockRadioInterface radio;
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = false;
+        config.lora.bandwidth = 31;
+        config.lora.spread_factor = 7;
+        config.lora.coding_rate = 5;
+        config.lora.channel_num = 13;
+        radio.reconfigure();
+        TEST_ASSERT_FALSE(config.lora.use_preset);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 31.25f, radio.getBw());
+        TEST_ASSERT_EQUAL_UINT8(7, radio.getSf());
+        TEST_ASSERT_EQUAL_UINT8(5, radio.getCr());
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, radio.getFreq());
+
+        // > 4s airtime config (31.25 kHz, SF=12, CR=8) rejected & clamped to LITE_FAST
+        meshtastic_Config_LoRaConfig overAirtime = meshtastic_Config_LoRaConfig_init_zero;
+        overAirtime.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        overAirtime.use_preset = false;
+        overAirtime.bandwidth = 31;
+        overAirtime.spread_factor = 12;
+        overAirtime.coding_rate = 8;
+        overAirtime.channel_num = 13;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(overAirtime));
+
+        RadioInterface::clampConfigLora(overAirtime);
+        TEST_ASSERT_TRUE(overAirtime.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, overAirtime.modem_preset);
+
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        config.lora.use_preset = false;
+        config.lora.bandwidth = 31;
+        config.lora.spread_factor = 12;
+        config.lora.coding_rate = 8;
+        radio.reconfigure();
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    }
+
+    service = nullptr;
+    delete capturingComplianceService;
+    capturingComplianceService = nullptr;
+}
+
+// Pure beacon target helper regression guard:
+//   - JapanRegulatory::isBeaconTargetAllowed() validates preset/custom BW, 4s airtime, and real frequency_offset
+//     without touching RadioInterface's static slot/channel-name flags.
+void test_giteki_beacon_target_helper_pure_and_offset_aware(void)
+{
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    const JapanRegulatory::GitekiLimits singleCh = {922.9f, 923.1f, 0.0f, 125.0f, 0u, 1u, 0u};
+
+    RadioInterface::uses_default_frequency_slot = false;
+    RadioInterface::uses_custom_channel_name = true;
+
+    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    cfg.use_preset = true;
+    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+
+    TEST_ASSERT_TRUE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 13, 0.0f, singleCh));
+    TEST_ASSERT_TRUE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 13, 0.010f, singleCh));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 13, 0.050f, singleCh));
+    TEST_ASSERT_FALSE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 5, 0.0f, singleCh));
+
+    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+    TEST_ASSERT_FALSE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 6, 0.0f, singleCh));
+
+    // Custom >4s airtime (31.25 kHz SF12 CR8) rejected even on Slot 13
+    cfg.use_preset = false;
+    cfg.bandwidth = 31;
+    cfg.spread_factor = 12;
+    cfg.coding_rate = 8;
+    TEST_ASSERT_FALSE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 13, 0.0f, singleCh));
+
+    // Custom <4s airtime (31.25 kHz SF7 CR5) allowed on Slot 13
+    cfg.spread_factor = 7;
+    cfg.coding_rate = 5;
+    TEST_ASSERT_TRUE(JapanRegulatory::isBeaconTargetAllowed(jp, cfg, 13, 0.0f, singleCh));
+
+    TEST_ASSERT_FALSE(RadioInterface::uses_default_frequency_slot);
+    TEST_ASSERT_TRUE(RadioInterface::uses_custom_channel_name);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -921,6 +1540,13 @@ void setup()
     RUN_TEST(test_dynamic_hook_attachment_on_region_switch);
     RUN_TEST(test_radio_reconfigure_region_switch);
     RUN_TEST(test_stack_allocated_hook_does_not_clobber_global);
+
+    RUN_TEST(test_giteki_bonded_unit_channels_and_bandwidth_allowance);
+    RUN_TEST(test_giteki_m5stack_1unit_and_non_contiguous_bacl_mask);
+    RUN_TEST(test_giteki_single_channel_lilygo_slot13_clamping);
+    RUN_TEST(test_giteki_frequency_offset_and_no_180day_or_ham_bypass);
+    RUN_TEST(test_giteki_sub62_5kHz_option1_mask_vs_bwmax_and_airtime);
+    RUN_TEST(test_giteki_beacon_target_helper_pure_and_offset_aware);
 
     exit(UNITY_END());
 }
