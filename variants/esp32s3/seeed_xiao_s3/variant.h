@@ -86,9 +86,10 @@ L76K GPS Module Information : https://www.seeedstudio.com/L76K-GNSS-Module-for-S
 #define SX126X_TXEN RADIOLIB_NC
 #define SX126X_DIO3_TCXO_VOLTAGE 1.8
 
-// JP Giteki limits (Seeed Wio-SX1262, MIC 201-250230: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+// JP Giteki limits (Seeed Wio-SX1262, MIC 201-250230: n=1,2 up to 250 kHz in 920.5-923.5 MHz, 10mW->10dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 920.5f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.5f
 #define JP_GITEKI_BW_MAX_KHZ 250.0f
 #define JP_GITEKI_MAX_BONDED_UNITS 2u
+#define JP_GITEKI_MAX_TX_POWER_DBM 10
 #endif

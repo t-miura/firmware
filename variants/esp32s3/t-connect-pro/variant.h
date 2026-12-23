@@ -63,11 +63,12 @@
 #define SX126X_DIO2_AS_RF_SWITCH
 #define SX126X_DIO3_TCXO_VOLTAGE 1.8
 
-// JP Giteki limits (LILYGO T-Connect Pro, MIC 211-250716: single channel 923.0 MHz, <= 125 kHz)
+// JP Giteki limits (LILYGO T-Connect Pro, MIC 211-250716: single channel 923.0 MHz, <= 125 kHz, 3mW->4dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 922.9f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.1f
 #define JP_GITEKI_BW_MAX_KHZ 125.0f
 #define JP_GITEKI_MAX_BONDED_UNITS 1u
+#define JP_GITEKI_MAX_TX_POWER_DBM 4
 
 // W5500 ethernet, sharing the LoRa SPI bus
 #define HAS_ETHERNET 1

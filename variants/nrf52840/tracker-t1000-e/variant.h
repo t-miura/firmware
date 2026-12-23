@@ -104,11 +104,12 @@ extern "C" {
 #define LR11X0_DIO3_TCXO_VOLTAGE 1.6
 #define LR11X0_DIO_AS_RF_SWITCH
 
-// JP Giteki limits (Seeed SenseCAP T1000-E, MIC 217-252754: n=1,2 up to 250 kHz in 920.5-923.5 MHz)
+// JP Giteki limits (Seeed SenseCAP T1000-E, MIC 217-252754: n=1,2 up to 250 kHz in 920.5-923.5 MHz, 19mW/16mW->12dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 920.5f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.5f
 #define JP_GITEKI_BW_MAX_KHZ 250.0f
 #define JP_GITEKI_MAX_BONDED_UNITS 2u
+#define JP_GITEKI_MAX_TX_POWER_DBM 12
 
 #define HAS_GPS 1
 #define GPS_RX_PIN PIN_SERIAL1_RX
