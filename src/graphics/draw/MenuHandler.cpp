@@ -38,6 +38,7 @@
 #endif
 #include "mesh/MeshTypes.h"
 #include "mesh/RadioLibInterface.h"
+#include "mesh/regulatory/JapanRegulatory.h"
 #include "modules/AdminModule.h"
 #include "modules/CannedMessageModule.h"
 #if !MESHTASTIC_EXCLUDE_MQTT
@@ -345,6 +346,9 @@ static void applyLoraRegion(meshtastic_Config_LoRaConfig_RegionCode region, bool
         LOG_WARN("Setting config.lora.tx_enabled to true");
         config.lora.tx_enabled = true;
     }
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        RadioInterface::clampConfigLora(config.lora);
+    }
     service->reloadConfig(changes);
 }
 
@@ -600,7 +604,11 @@ static BannerOverlayOptions buildRegionPresetBanner()
     if (myRegion && myRegion->profile) {
         const meshtastic_Config_LoRaConfig_ModemPreset *presets = myRegion->getAvailablePresets();
         size_t numPresets = myRegion->getNumPresets();
+        const bool isJP = (myRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP);
+        const JapanRegulatory::GitekiLimits jpLimits = JapanRegulatory::getGitekiLimits();
         for (size_t i = 0; i < numPresets && count < MAX_PRESET_OPTIONS; ++i) {
+            if (isJP && !JapanRegulatory::isPresetAllowedForDevice(myRegion, presets[i], jpLimits))
+                continue;
             const char *name = DisplayFormatters::getModemPresetDisplayName(presets[i], false, true);
             strncpy(presetLabelBuf[count], name, sizeof(presetLabelBuf[count]) - 1);
             presetLabelBuf[count][sizeof(presetLabelBuf[count]) - 1] = '\0';
@@ -633,6 +641,9 @@ static BannerOverlayOptions buildRegionPresetBanner()
         config.lora.modem_preset = static_cast<meshtastic_Config_LoRaConfig_ModemPreset>(selected);
         config.lora.channel_num = 0;        // Reset to default channel for the preset
         config.lora.override_frequency = 0; // Clear any custom frequency
+        if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+            RadioInterface::clampConfigLora(config.lora);
+        }
         service->reloadConfig(SEGMENT_CONFIG);
     };
     return bannerOptions;

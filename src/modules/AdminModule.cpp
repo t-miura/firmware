@@ -43,6 +43,8 @@
 #include "TypeConversions.h"
 #include "mesh/AdminKeys.h"
 #include "mesh/RadioLibInterface.h"
+#include "mesh/regulatory/JapanRegulatory.h"
+#include "mesh/regulatory/JapanTxHook.h"
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
 #include "mesh/PhoneAPI.h"
 #endif
@@ -354,7 +356,9 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         // Only LORA_24 requires hardware capability validation.
         if (r->set_config.payload_variant.lora.region != meshtastic_Config_LoRaConfig_RegionCode_LORA_24) {
             LOG_DEBUG("LoRa config, region is not LORA_24, applying directly");
-            handleSetConfig(r->set_config, fromOthers);
+            if (!handleSetConfig(r->set_config, fromOthers)) {
+                myReply = allocErrorResponse(meshtastic_Routing_Error_BAD_REQUEST, &mp);
+            }
             break;
         }
 
@@ -930,13 +934,14 @@ static bool isBareKeypairRotation(const meshtastic_Config_SecurityConfig &incomi
                meshtastic_Config_SecurityConfig_PacketSignaturePolicy_PACKET_SIGNATURE_POLICY_COMPATIBLE;
 }
 
-void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
+bool AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
 {
     auto changes = SEGMENT_CONFIG;
     auto existingRole = config.device.role;
     bool isRegionUnset = (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET);
     bool requiresReboot = true;
     bool loraPresetWarnPending = false;
+    bool rejectedJpRemote = false;
     meshtastic_Config_LoRaConfig pendingOldLora = {}, pendingNewLora = {};
 
     switch (c.which_payload_variant) {
@@ -1099,11 +1104,66 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
 
         auto rejectRemoteLora = [&]() {
             LOG_WARN("Invalid LoRa config from another node, rejecting changes");
-            // Validation defers a retired preset to the clamp without notifying, so say why it was refused.
-            if (validatedLora.use_preset && getRegion(validatedLora.region)->retiresPreset(validatedLora.modem_preset)) {
-                const char *presetName = DisplayFormatters::getModemPresetDisplayName(validatedLora.modem_preset, false, true);
+            const RegionInfo *targetRegion = getRegion(validatedLora.region);
+            const char *presetName =
+                DisplayFormatters::getModemPresetDisplayName(validatedLora.modem_preset, false, validatedLora.use_preset);
+            // Validation defers retired presets and JP Giteki checks to the clamp without notifying, so say why it was refused.
+            if (validatedLora.use_preset && targetRegion->retiresPreset(validatedLora.modem_preset)) {
                 sendWarning(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
-                            "Preset %s invalid for %s", presetName, getRegion(validatedLora.region)->name);
+                            "Preset %s invalid for %s", presetName, targetRegion->name);
+                if (targetRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP)
+                    rejectedJpRemote = true;
+            } else if (targetRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+                rejectedJpRemote = true;
+                const JapanRegulatory::GitekiLimits jpLimits = JapanRegulatory::getGitekiLimits();
+                const float checkBw = validatedLora.use_preset
+                                          ? modemPresetToBwKHz(validatedLora.modem_preset, targetRegion->wideLora)
+                                          : clampBandwidthKHz(bwCodeToKHz(validatedLora.bandwidth));
+                if (validatedLora.use_preset && targetRegion->supportsPreset(validatedLora.modem_preset) &&
+                    !JapanRegulatory::isPresetAllowedForDevice(targetRegion, validatedLora.modem_preset, jpLimits)) {
+                    sendWarning(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
+                                "Preset %s invalid for this device in %s", presetName, targetRegion->name);
+                } else if (!validatedLora.use_preset &&
+                           !JapanRegulatory::isBandwidthAllowedForDevice(targetRegion, checkBw, jpLimits)) {
+                    sendWarning(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION,
+                                "Custom bandwidth %.1fkHz not allowed for this device in %s", checkBw, targetRegion->name);
+                } else if (!validatedLora.use_preset && RadioInterface::calculateLoRaAirtimeMs(
+                                                            checkBw, clampSpreadFactor(validatedLora.spread_factor),
+                                                            clampCodingRate(validatedLora.coding_rate), MAX_LORA_PAYLOAD_LEN) >
+                                                            JapanTxHook::getMaxTxDurationMs(targetRegion->code)) {
+                    sendWarning(meshtastic_ClientNotification_NotificationType_LORA_PRESET_INVALID_FOR_REGION,
+                                "Custom LoRa config airtime exceeds 4s limit for %s", targetRegion->name);
+                } else if (validatedLora.override_frequency != 0) {
+                    const float effectiveFreq = validatedLora.override_frequency + validatedLora.frequency_offset;
+                    if (!JapanRegulatory::isFrequencyRangeAllowed(effectiveFreq, checkBw, jpLimits, targetRegion->bandSplitMHz)) {
+                        sendWarning(meshtastic_ClientNotification_NotificationType_UNSET,
+                                    "Override frequency %.3f MHz invalid for this device in %s", effectiveFreq,
+                                    targetRegion->name);
+                    }
+                } else {
+                    const uint32_t numFreqSlots = RadioInterface::frequencySlotCount(validatedLora);
+                    if (validatedLora.channel_num > numFreqSlots &&
+                        validatedLora.channel_num <= targetRegion->unrasteredSlotCount(checkBw)) {
+                        sendWarning(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID,
+                                    "Channel number %u invalid for this device in %s, max is %u", validatedLora.channel_num,
+                                    targetRegion->name, numFreqSlots);
+                    } else if (validatedLora.channel_num <= numFreqSlots) {
+                        const char *storedPrimaryName =
+                            channels.getNumChannels() ? channels.getByIndex(channels.getPrimaryIndex()).settings.name : "";
+                        const char *channelName = *storedPrimaryName ? storedPrimaryName : presetName;
+                        const uint32_t resolvedSlot = RadioInterface::resolveFrequencySlot(validatedLora, channelName);
+                        const RegionInfo::SlotPlan plan = targetRegion->getSlotPlan(checkBw);
+                        const float slotCenter = (resolvedSlot >= 1 && resolvedSlot <= plan.count)
+                                                     ? (plan.centerFreq(resolvedSlot - 1) + validatedLora.frequency_offset)
+                                                     : 0.0f;
+                        if (!JapanRegulatory::isFrequencyRangeAllowed(slotCenter, checkBw, jpLimits,
+                                                                      targetRegion->bandSplitMHz)) {
+                            sendWarning(meshtastic_ClientNotification_NotificationType_LORA_CHANNEL_NUM_INVALID,
+                                        "Frequency %.3f MHz (slot %u) out of allowance for this device in %s", slotCenter,
+                                        resolvedSlot, targetRegion->name);
+                        }
+                    }
+                }
             }
             validatedLora = oldLoraConfig;
         };
@@ -1122,7 +1182,9 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
                     }
                 }
                 const bool allowRegionSwap = oldLoraConfig.use_preset && validatedLora.modem_preset != oldLoraConfig.modem_preset;
-                if (!fromOthers && validatedLora.use_preset) {
+                if (!fromOthers && validatedLora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+                    RadioInterface::clampConfigLora(validatedLora);
+                } else if (!fromOthers && validatedLora.use_preset) {
                     if (!allowRegionSwap &&
                         RadioInterface::regionSwapForPreset(validatedLora.region, validatedLora.modem_preset)) {
                         // Explicit switch into an EU sibling region keeps that region and clamps the carried-over preset.
@@ -1266,6 +1328,8 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
 #endif
 
         config.lora = validatedLora; // Finally, return the validated config back to the main config
+        if (rejectedJpRemote)
+            return false;
         if (validatedLora.modem_preset != oldLoraConfig.modem_preset) {
             pendingOldLora = oldLoraConfig;
             pendingNewLora = validatedLora;
@@ -1360,6 +1424,7 @@ void AdminModule::handleSetConfig(const meshtastic_Config &c, bool fromOthers)
     // Inside an edit transaction the queued warnings are flushed once at commit; otherwise emit now.
     if (!hasOpenEditTransaction)
         flushChannelWarnings();
+    return true;
 } // end of handleSetConfig
 
 bool AdminModule::handleSetModuleConfig(const meshtastic_ModuleConfig &c)
@@ -2047,6 +2112,9 @@ bool AdminModule::handleSetHamMode(const meshtastic_HamParameters &p)
     config.lora.override_duty_cycle = true;
     config.lora.tx_power = p.tx_power;
     config.lora.override_frequency = p.frequency;
+    if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+        RadioInterface::clampConfigLora(config.lora);
+    }
     // Set node info broadcast interval to 10 minutes
     // For FCC minimum call-sign announcement
     config.device.node_info_broadcast_secs = 600;

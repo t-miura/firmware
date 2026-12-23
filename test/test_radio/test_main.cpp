@@ -17,14 +17,41 @@
 #include "TestUtil.h"
 #include "UptimeClock.h"
 #include "memory/MemAudit.h"
+#include "mesh/regulatory/JapanRegulatory.h"
 #include <math.h>
 #include <string.h>
+#include <string>
 #include <unity.h>
+#include <vector>
 
 #include "meshtastic/config.pb.h"
 #include "support/MockMeshService.h"
 
+class CapturingMockMeshService : public MockMeshService
+{
+  public:
+    std::vector<std::string> messages;
+    std::vector<meshtastic_ClientNotification_NotificationType> types;
+    std::vector<meshtastic_LogRecord_Level> levels;
+
+    void sendClientNotification(meshtastic_ClientNotification *n) override
+    {
+        messages.push_back(n->message);
+        types.push_back(n->type);
+        levels.push_back(n->level);
+        MockMeshService::sendClientNotification(n);
+    }
+
+    void clearCaptured()
+    {
+        messages.clear();
+        types.clear();
+        levels.clear();
+    }
+};
+
 static MockMeshService *mockMeshService;
+static CapturingMockMeshService *capturingService;
 
 static void test_lr20x0BandClassification()
 {
@@ -1348,6 +1375,8 @@ void tearDown(void)
     delete testRadio;
     testRadio = nullptr;
     service = nullptr;
+    delete capturingService;
+    capturingService = nullptr;
     delete mockMeshService;
     mockMeshService = nullptr;
 }
@@ -1762,6 +1791,437 @@ static void test_cadHandoffRxEnded_falseWithoutAHandoff()
     delete radioIf;
 }
 
+// ---------------------------------------------------------------------------
+// JP Giteki device limits: custom-mode boot clamp persistence, 500 kHz slot pinning,
+// Channels::initDefaultLoraConfig(), getRegionPresetMap(), and RDEF_SPLIT invariance.
+//
+// Pinned:
+//   - NodeDB::clampLoadedLoraConfig() runs for custom mode (use_preset == false) too:
+//     persisted custom bandwidth=250 or invalid override_frequency on a 1-unit JP device clamps
+//     on boot and sets configClampedOnLoad so the repaired config persists to disk.
+//   - Under non-contiguous BACL limits (allowedBwMask = JP_BW_BIT_125 | JP_BW_BIT_500,
+//     [921.9, 923.5]), custom 500 kHz mode is preserved and an unpinned / out-of-band slot
+//     clamps to Slot 4 (922.6 MHz) instead of clobbering custom mode back to LITE_FAST.
+//   - Channels::initDefaultLoraConfig() clamps JP defaults to the active Giteki limits.
+//   - getRegionPresetMap() filters JP presets and updates default_preset under Giteki limits.
+//   - RDEF_SPLIT(JP) slot counts, slot numbering, and center frequencies remain identical
+//     regardless of Giteki limits.
+//
+// Regressions guarded:
+//   - NodeDB::clampLoadedLoraConfig() gating on config.lora.use_preset, leaving persisted
+//     illegal custom-mode JP settings untouched at boot.
+//   - Clamping unpinned custom 500 kHz slot to LITE_FAST instead of pinning fallbackSlot (4).
+//   - Per-device limits altering RDEF_SPLIT slot geometry and breaking cross-device slot alignment.
+// ---------------------------------------------------------------------------
+
+struct RadioNodeDBScope {
+    NodeDB *savedNodeDB;
+    meshtastic_DeviceState savedDeviceState;
+    meshtastic_LocalConfig savedConfig;
+    meshtastic_ChannelFile savedChannelFile;
+    meshtastic_CriticalErrorCode savedErrorCode;
+    NodeDB *owned = nullptr;
+
+    RadioNodeDBScope()
+        : savedNodeDB(nodeDB), savedDeviceState(devicestate), savedConfig(config), savedChannelFile(channelFile),
+          savedErrorCode(error_code)
+    {
+    }
+
+    void reboot()
+    {
+        delete owned;
+        owned = nullptr;
+        nodeDB = nullptr;
+        nodeDatabase.version = 0;
+        nodeDatabase.nodes.clear();
+        devicestate = meshtastic_DeviceState_init_zero;
+        config = meshtastic_LocalConfig_init_zero;
+        channelFile = meshtastic_ChannelFile_init_zero;
+        error_code = meshtastic_CriticalErrorCode_NONE;
+        owned = new NodeDB();
+        nodeDB = owned;
+    }
+
+    ~RadioNodeDBScope()
+    {
+        delete owned;
+        owned = nullptr;
+        nodeDB = savedNodeDB;
+        devicestate = savedDeviceState;
+        config = savedConfig;
+        channelFile = savedChannelFile;
+        error_code = savedErrorCode;
+        initRegion();
+    }
+};
+
+static void test_jpGiteki_customModeBootClampPersistsToDisk()
+{
+    RadioNodeDBScope dbScope;
+    const JapanRegulatory::GitekiLimits m5OneUnit = {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits limitsScope(m5OneUnit);
+
+    // 1. Seed valid JP config and default channels on disk first.
+    dbScope.reboot();
+    config.has_lora = true;
+    config.lora = meshtastic_Config_LoRaConfig_init_zero;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    config.lora.use_preset = true;
+    config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    channels.initDefaults();
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS));
+
+    // 2. Write disallowed custom 250 kHz mode directly to disk, then cold-boot NodeDB.
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 250;
+    config.lora.spread_factor = 9;
+    config.lora.coding_rate = 5;
+    config.lora.channel_num = 1;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+    dbScope.reboot();
+    TEST_ASSERT_TRUE_MESSAGE(config.lora.use_preset, "custom 250 kHz on 1-unit JP must clamp to preset at boot");
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_UINT32(0, config.lora.channel_num);
+
+    meshtastic_LocalConfig diskCfg = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
+                                        &meshtastic_LocalConfig_msg, &diskCfg));
+    TEST_ASSERT_TRUE_MESSAGE(diskCfg.lora.use_preset, "clamped custom config must persist to disk");
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, diskCfg.lora.modem_preset);
+
+    // 3. Write disallowed custom override_frequency (921.8 MHz < 921.9 MHz) directly to disk, then cold-boot.
+    config.lora.use_preset = false;
+    config.lora.bandwidth = 125;
+    config.lora.spread_factor = 9;
+    config.lora.coding_rate = 5;
+    config.lora.override_frequency = 921.8f;
+    TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+    dbScope.reboot();
+    TEST_ASSERT_TRUE(config.lora.use_preset);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, config.lora.override_frequency);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+
+    diskCfg = meshtastic_LocalConfig_init_zero;
+    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                      nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
+                                        &meshtastic_LocalConfig_msg, &diskCfg));
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, diskCfg.lora.override_frequency);
+    TEST_ASSERT_TRUE(diskCfg.lora.use_preset);
+}
+
+static void test_jpGiteki_custom500kHzPreservedAndClampsUnpinnedSlotToSlot4()
+{
+    const JapanRegulatory::GitekiLimits m5Bacl = {
+        921.9f,
+        923.5f,
+        0.0f,
+        0.0f,
+        JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+        0u,
+        JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+    };
+    JapanRegulatory::ScopedTestGitekiLimits limitsScope(m5Bacl);
+
+    // Primary name that hashes to an out-of-band 500 kHz slot (Slots 1..3 are < 922.3 split / < 921.9 min).
+    // Even with channel_num == 0 ("unpinned"), clampConfigLora must preserve 500 kHz custom mode and pin Slot 4 (922.6 MHz).
+    PrimaryNamed named("");
+    meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
+    probe.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    probe.use_preset = false;
+    probe.bandwidth = 500;
+    probe.spread_factor = 7;
+    probe.coding_rate = 5;
+    probe.channel_num = 0;
+
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    const RegionInfo::SlotPlan plan500 = jp->getSlotPlan(500.0f);
+    const uint32_t unpinnedSlot = RadioInterface::resolveFrequencySlot(probe, "Custom");
+    TEST_ASSERT_TRUE_MESSAGE(unpinnedSlot >= 1 && unpinnedSlot <= 3,
+                             "precondition: default custom hash lands on an uncertified lower 500 kHz slot");
+    TEST_ASSERT_FALSE(
+        JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(unpinnedSlot - 1), 500.0f, m5Bacl, jp->bandSplitMHz));
+
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(probe));
+    RadioInterface::clampConfigLora(probe);
+
+    TEST_ASSERT_FALSE_MESSAGE(probe.use_preset, "custom 500 kHz mode must be preserved when valid slot exists");
+    TEST_ASSERT_EQUAL_UINT16(500, probe.bandwidth);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(4, probe.channel_num, "unpinned 500 kHz must pin to first valid Slot 4 (922.6 MHz)");
+    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(probe));
+
+    testRadio->reconfigure();
+    config.lora = probe;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.600f, testRadio->getFreq());
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 500.0f, testRadio->getBw());
+}
+
+static void test_jpGiteki_initDefaultLoraConfig_and_regionPresetMap()
+{
+    // 1. Channels::initDefaults() -> initDefaultLoraConfig() on JP with narrow slot-11-only allowance clamps channel_num to 11.
+    {
+        PrimaryNamed restoreChannels("");
+        const meshtastic_Config_LoRaConfig savedLora = config.lora;
+        const JapanRegulatory::GitekiLimits slot11Only = {922.5f, 922.7f, 0.0f, 125.0f, 0u, 1u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits limitsScope(slot11Only);
+
+        config.lora = meshtastic_Config_LoRaConfig_init_zero;
+        config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        initRegion();
+
+        channels.initDefaults();
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_RegionCode_JP, config.lora.region);
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(11, config.lora.channel_num);
+
+        config.lora = savedLora;
+        initRegion();
+    }
+
+    // 2. getRegionPresetMap() filters JP advertised presets and updates default_preset under Giteki limits.
+    {
+        const JapanRegulatory::GitekiLimits m5Bacl = {
+            921.9f,
+            923.5f,
+            0.0f,
+            0.0f,
+            JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+            0u,
+            JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+        };
+        JapanRegulatory::ScopedTestGitekiLimits limitsScope(m5Bacl);
+
+        meshtastic_LoRaRegionPresetMap map;
+        getRegionPresetMap(map);
+
+        const meshtastic_LoRaPresetGroup *jpGrp = nullptr;
+        for (pb_size_t i = 0; i < map.region_groups_count; i++) {
+            if (map.region_groups[i].region == meshtastic_Config_LoRaConfig_RegionCode_JP) {
+                jpGrp = &map.groups[map.region_groups[i].group_index];
+                break;
+            }
+        }
+        TEST_ASSERT_NOT_NULL(jpGrp);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, jpGrp->default_preset);
+        TEST_ASSERT_EQUAL_UINT(2, (unsigned)jpGrp->presets_count);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, jpGrp->presets[0]);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_SLOW, jpGrp->presets[1]);
+    }
+}
+
+static void test_jpGiteki_rdefSplitCalculationsInvariantAcrossLimits()
+{
+    PrimaryNamed named("");
+    const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+    TEST_ASSERT_NOT_NULL(jp);
+
+    const float bws[] = {62.5f, 125.0f, 250.0f, 500.0f};
+    const uint32_t expectedCounts[] = {15, 15, 7, 5};
+
+    // Baseline under stock JP limits
+    std::vector<std::vector<float>> stockCenters(4);
+    for (size_t b = 0; b < 4; b++) {
+        const RegionInfo::SlotPlan plan = jp->getSlotPlan(bws[b]);
+        TEST_ASSERT_EQUAL_UINT32(expectedCounts[b], plan.count);
+        for (uint32_t s = 0; s < plan.count; s++)
+            stockCenters[b].push_back(plan.centerFreq(s));
+    }
+
+    const JapanRegulatory::GitekiLimits restrictiveSets[] = {
+        {921.9f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u},
+        {922.9f, 923.1f, 0.0f, 125.0f, 0u, 1u, 0u},
+        {921.9f, 923.5f, 0.0f, 0.0f, JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500, 0u,
+         JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3},
+    };
+
+    for (const auto &lim : restrictiveSets) {
+        JapanRegulatory::ScopedTestGitekiLimits scope(lim);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 920.5f, jp->freqStart);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 923.5f, jp->freqEnd);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 922.3f, jp->bandSplitMHz);
+        TEST_ASSERT_EQUAL_INT(13, jp->overrideSlot);
+
+        for (size_t b = 0; b < 4; b++) {
+            const RegionInfo::SlotPlan plan = jp->getSlotPlan(bws[b]);
+            TEST_ASSERT_EQUAL_UINT32(expectedCounts[b], plan.count);
+            for (uint32_t s = 0; s < plan.count; s++) {
+                TEST_ASSERT_FLOAT_WITHIN(0.0001f, stockCenters[b][s], plan.centerFreq(s));
+            }
+        }
+
+        meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
+        probe.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        probe.use_preset = true;
+        probe.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        TEST_ASSERT_EQUAL_UINT32(15, RadioInterface::frequencySlotCount(probe));
+        TEST_ASSERT_EQUAL_UINT32(13, RadioInterface::resolveFrequencySlot(probe, ""));
+
+        probe.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LONG_FAST;
+        TEST_ASSERT_EQUAL_UINT32(7, RadioInterface::frequencySlotCount(probe));
+        TEST_ASSERT_EQUAL_UINT32(6, RadioInterface::resolveFrequencySlot(probe, ""));
+    }
+}
+
+// Sub-62.5 kHz custom bandwidth (Option 1) and per-device ClientNotification wording:
+//   - Under discrete mask (allowedBwMask = JP_BW_BIT_125 | JP_BW_BIT_500), custom bandwidth=31
+//     (31.25 kHz) SF=7 is rejected by validateConfigLora() and clamped by clampConfigLora() to
+//     LITE_FAST with a "for this device" ClientNotification.
+//   - Under bwMaxKHz=125.0f (bwMinKHz=0, allowedBwMask=0), custom bandwidth=31 SF=7 passes
+//     validateConfigLora() and stays unchanged through clampConfigLora().
+//   - Disallowed preset and out-of-allowance slot clamping also emit "for this device" notices.
+static void test_jpGiteki_customSub62_5kHz_maskVsBwMax_and_notifications()
+{
+    capturingService = new CapturingMockMeshService();
+    service = capturingService;
+
+    // 1. Discrete mask (allowedBwMask = JP_BW_BIT_125 | JP_BW_BIT_500): bw=31 clamped + "for this device"
+    {
+        const JapanRegulatory::GitekiLimits c6lMask = {
+            921.9f,
+            923.5f,
+            0.0f,
+            0.0f,
+            JapanRegulatory::JP_BW_BIT_125 | JapanRegulatory::JP_BW_BIT_500,
+            0u,
+            JapanRegulatory::JP_UNIT_BIT_1 | JapanRegulatory::JP_UNIT_BIT_3,
+        };
+        JapanRegulatory::ScopedTestGitekiLimits scope(c6lMask);
+
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = false;
+        cfg.bandwidth = 31; // 31.25 kHz
+        cfg.spread_factor = 7;
+        cfg.coding_rate = 5;
+
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        TEST_ASSERT_EQUAL_UINT(0, (unsigned)capturingService->messages.size());
+
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_TRUE(cfg.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
+        TEST_ASSERT_EQUAL_UINT32(0, cfg.channel_num);
+        TEST_ASSERT_EQUAL_UINT(1, (unsigned)capturingService->messages.size());
+        TEST_ASSERT_EQUAL(meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION,
+                          capturingService->types[0]);
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturingService->levels[0]);
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("for this device"));
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("not allowed for this device"));
+
+        // Disallowed preset & out-of-allowance slot also emit "for this device"
+        capturingService->clearCaptured();
+        meshtastic_Config_LoRaConfig badPreset = meshtastic_Config_LoRaConfig_init_zero;
+        badPreset.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        badPreset.use_preset = true;
+        badPreset.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+        RadioInterface::clampConfigLora(badPreset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, badPreset.modem_preset);
+        TEST_ASSERT_FALSE(capturingService->messages.empty());
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("for this device"));
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("invalid for this device"));
+
+        capturingService->clearCaptured();
+        meshtastic_Config_LoRaConfig badSlot = meshtastic_Config_LoRaConfig_init_zero;
+        badSlot.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        badSlot.use_preset = true;
+        badSlot.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        badSlot.channel_num = 5; // 921.4 MHz < 921.9 MHz
+        RadioInterface::clampConfigLora(badSlot);
+        TEST_ASSERT_EQUAL_UINT32(0, badSlot.channel_num);
+        TEST_ASSERT_EQUAL_UINT(1, (unsigned)capturingService->messages.size());
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("for this device"));
+        TEST_ASSERT_NOT_EQUAL(std::string::npos, capturingService->messages[0].find("out of allowance for this device"));
+    }
+
+    // 2. bwMaxKHz=125.0f (bwMinKHz=0, allowedBwMask=0): bw=31 SF=7 accepted with 0 notifications
+    {
+        const JapanRegulatory::GitekiLimits bwMaxOnly = {920.5f, 923.5f, 0.0f, 125.0f, 0u, 1u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits scope(bwMaxOnly);
+        capturingService->clearCaptured();
+
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = false;
+        cfg.bandwidth = 31; // 31.25 kHz
+        cfg.spread_factor = 7;
+        cfg.coding_rate = 5;
+
+        TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_FALSE(cfg.use_preset);
+        TEST_ASSERT_EQUAL_UINT16(31, cfg.bandwidth);
+        TEST_ASSERT_EQUAL_UINT8(7, cfg.spread_factor);
+        TEST_ASSERT_EQUAL_UINT8(5, cfg.coding_rate);
+        TEST_ASSERT_EQUAL_UINT(0, (unsigned)capturingService->messages.size());
+    }
+
+    service = mockMeshService;
+    delete capturingService;
+    capturingService = nullptr;
+}
+
+// Under test: RadioInterface::validateConfigLora() purity and fail-closed clamp backstop (src/mesh/RadioInterface.cpp)
+// Pins:
+//   - validateConfigLora() (clamp == false) does not mutate RadioInterface::uses_default_frequency_slot or
+//     RadioInterface::uses_custom_channel_name when inspecting a different config.
+//   - clampConfigLora() disables TX (tx_enabled = false) and records INVALID_RADIO_SETTING once if a malformed
+//     JP Giteki limit set admits no legal frequency/bandwidth at all, preventing uncertified TX.
+static void test_jpGiteki_validatePurity_and_failClosedWhenNoSettingFits()
+{
+    CapturingMockMeshService *capturingService = new CapturingMockMeshService();
+    service = capturingService;
+
+    // 1. validateConfigLora() must preserve static slot/channel-name flags.
+    RadioInterface::uses_default_frequency_slot = false;
+    RadioInterface::uses_custom_channel_name = true;
+
+    meshtastic_Config_LoRaConfig probe = meshtastic_Config_LoRaConfig_init_zero;
+    probe.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    probe.use_preset = true;
+    probe.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    probe.channel_num = 0;
+    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(probe));
+    TEST_ASSERT_FALSE_MESSAGE(RadioInterface::uses_default_frequency_slot,
+                              "validateConfigLora() must not overwrite uses_default_frequency_slot");
+    TEST_ASSERT_TRUE_MESSAGE(RadioInterface::uses_custom_channel_name,
+                             "validateConfigLora() must not overwrite uses_custom_channel_name");
+
+    // 2. Impossible runtime Giteki window narrower than 125 kHz -> fail-closed tx_enabled = false.
+    const JapanRegulatory::GitekiLimits impossible = {922.95f, 923.00f, 0.0f, 125.0f, 0u, 1u, 0u};
+    JapanRegulatory::ScopedTestGitekiLimits scope(impossible);
+    capturingService->clearCaptured();
+
+    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    cfg.use_preset = true;
+    cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+    cfg.tx_enabled = true;
+    RadioInterface::clampConfigLora(cfg);
+    TEST_ASSERT_FALSE_MESSAGE(cfg.tx_enabled, "impossible JP limits must disable TX fail-closed");
+
+    auto countErrorNotifications = [&]() {
+        size_t n = 0;
+        for (auto lvl : capturingService->levels) {
+            if (lvl == meshtastic_LogRecord_Level_ERROR)
+                n++;
+        }
+        return n;
+    };
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1, countErrorNotifications(), "first fail-closed clamp must emit one ERROR notification");
+    RadioInterface::clampConfigLora(cfg);
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1, countErrorNotifications(),
+                                   "subsequent re-clamp with tx_enabled already false must not re-fire fail-closed error");
+
+    service = mockMeshService;
+    delete capturingService;
+    capturingService = nullptr;
+}
+
 void setup()
 {
     delay(10);
@@ -1842,6 +2302,12 @@ void setup()
     RUN_TEST(test_preambleHoldPeekable_onlyOnceTheHeaderWasDue);
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);
     RUN_TEST(test_preambleHoldPeekable_aNewHoldForgetsTheOldHeader);
+    RUN_TEST(test_jpGiteki_customModeBootClampPersistsToDisk);
+    RUN_TEST(test_jpGiteki_custom500kHzPreservedAndClampsUnpinnedSlotToSlot4);
+    RUN_TEST(test_jpGiteki_initDefaultLoraConfig_and_regionPresetMap);
+    RUN_TEST(test_jpGiteki_rdefSplitCalculationsInvariantAcrossLimits);
+    RUN_TEST(test_jpGiteki_customSub62_5kHz_maskVsBwMax_and_notifications);
+    RUN_TEST(test_jpGiteki_validatePurity_and_failClosedWhenNoSettingFits);
     exit(UNITY_END());
 }
 

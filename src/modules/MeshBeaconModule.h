@@ -119,8 +119,10 @@ class MeshBeaconModule
     static uint16_t originalLoraChannel;
     static meshtastic_Config_LoRaConfig_RegionCode originalRegion;
     static float originalOverrideFrequency;
+    static float originalFrequencyOffset;
     static int8_t originalTxPower;
     static uint32_t originalBandwidth;
+    static uint32_t originalCodingRate;
     static bool originalUsePreset;
 };
 
