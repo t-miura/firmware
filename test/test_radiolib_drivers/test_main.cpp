@@ -32,10 +32,29 @@
 //
 // Anything that decodes a chip reply (begin(), readData(), getRSSI(), updateFirmware()) needs replies
 // scripted per opcode; each family's header lists those under "Grows here".
+//
+// Carrier-sense G/FSK LBT mode switching (carrier_sense_tests.h) is also pinned per chip family
+// (SX126xInterface, LR11x0Interface, LR20x0Interface, RF95Interface, SX128xInterface) plus the
+// shared RadioLibInterface::enterCarrierSense()/exitCarrierSense() state machine:
+//   - G/FSK SetPacketType (or REG_OP_MODE FSK_OOK on SX127x), exact discrete RX BW register bytes
+//     for 200 kHz and 400 kHz bonded targets (234.3/467.0 kHz on SX126x/LR11x0, 238.1/476.2 kHz
+//     on LR2021, 100.0/200.0 kHz SSB on SX127x, 300.0/600.0 kHz on SX128x), DIO IRQ masking/clear,
+//     and modem Rx boost / LNA boost / high-sensitivity disable.
+//   - LoRa SetPacketType / REG_OP_MODE restore, LoRa params + CRC + IQ + SX126x 0x08B5 patch,
+//     Rx boost / LNA boost / gain-mode restore, and RX re-arm.
+//   - standbyForCarrierSense() non-reentrant notification safety and startReceive() recovery when
+//     standbyForCarrierSense() or beginGfskCarrierSense() fails.
+//   - preambleHoldPeekable() bypass vs non-peekable active-RX bailout, and RF95 getCurrentRSSI()
+//     skipReceive = inCarrierSense vs skipReceive = true preserved on LR11x0/LR20x0.
+// Regressions guarded: midpoint RX BW rounding narrower than 200 kHz * n, leaving Rx boost or LNA
+// boost active during G/FSK LBT or un-restored afterward, stranding the chip in G/FSK or deaf
+// standby on error paths, or breaking the #11933 bare-preamble peek during active holds.
 #include "TestUtil.h"
+#include "UptimeClock.h"
 #include <RadioLib.h>
 #include <unity.h>
 
+#include "carrier_sense_tests.h"
 #include "lr11x0_tests.h"
 #include "lr2021_tests.h"
 #include "lr20x0_interface_tests.h"
@@ -44,7 +63,10 @@
 #include "sx128x_tests.h"
 
 void setUp(void) {}
-void tearDown(void) {}
+void tearDown(void)
+{
+    Time::useRealClock();
+}
 
 void setup()
 {
@@ -54,8 +76,10 @@ void setup()
     runSx127xTests();
     runSx128xTests();
     runLr11x0Tests();
+    runCarrierSenseDriverTests();
     runLr2021Tests();          // after the rest: its DC-DC tests abort under ASan on a RadioLib with the #1864 overrun
     runLr20x0InterfaceTests(); // its setSpreadingFactor() runs that same DC-DC workaround
+    runLr20x0CarrierSenseDriverTests();
     exit(UNITY_END());
 }
 
