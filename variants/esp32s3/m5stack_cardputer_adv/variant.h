@@ -59,11 +59,12 @@
 #define SX126X_DIO3_TCXO_VOLTAGE 1.8
 #define TCXO_OPTIONAL
 
-// JP Giteki limits (Cap LoRa-1262, MIC 211-251216: 922.0-923.4 MHz, conservative 1-unit without separate test report)
+// JP Giteki limits (Cap LoRa-1262, MIC 211-251216: 922.0-923.4 MHz, <=125 kHz, 5.0mW->6dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 921.9f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.5f
 #define JP_GITEKI_BW_MAX_KHZ 125.0f
 #define JP_GITEKI_MAX_BONDED_UNITS 1u
+#define JP_GITEKI_MAX_TX_POWER_DBM 6
 
 #undef GPS_RX_PIN
 #undef GPS_TX_PIN

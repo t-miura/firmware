@@ -32,10 +32,11 @@ Do not expect a working Meshtastic device with this target.
 #define GPS_TX_PIN PC1
 #define GPS_RX_PIN PC0
 
-// JP Giteki limits (Seeed LoRa-E5-HF, MIC 201-230184: n=1 <= 125 kHz in 920.5-923.5 MHz)
+// JP Giteki limits (Seeed LoRa-E5-HF, MIC 201-230184: n=1 <= 125 kHz in 920.5-923.5 MHz, 16.00mW->12dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 920.5f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.5f
 #define JP_GITEKI_BW_MAX_KHZ 125.0f
 #define JP_GITEKI_MAX_BONDED_UNITS 1u
+#define JP_GITEKI_MAX_TX_POWER_DBM 12
 
 #endif
