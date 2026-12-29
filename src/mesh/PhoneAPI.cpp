@@ -573,7 +573,7 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
         case meshtastic_ToRadio_mqttClientProxyMessage_tag:
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
             if (!getAdminAuthorized()) {
-                LOG_INFO("Lockdown: Drop MqttClientProxy message from unauthorized client");
+                LOG_INFO("Lockdown: drop MQTT proxy msg");
                 break;
             }
 #endif
@@ -602,7 +602,7 @@ bool PhoneAPI::handleToRadio(const uint8_t *buf, size_t bufLength)
             if (toRadioScratch.heartbeat.nonce == 1) {
 #ifdef MESHTASTIC_PHONEAPI_ACCESS_CONTROL
                 if (!getAdminAuthorized()) {
-                    LOG_INFO("Lockdown: Drop nodeinfo ping heartbeat from unauthorized client");
+                    LOG_INFO("Lockdown: drop heartbeat");
                     break;
                 }
 #endif
