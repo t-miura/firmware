@@ -804,6 +804,7 @@ static meshtastic_DeviceState savedDeviceState;
 static meshtastic_User savedOwner;
 static meshtastic_LocalConfig savedConfig;
 static meshtastic_ChannelFile savedChannelFile;
+static meshtastic_NodeDatabase savedNodeDatabase;
 static meshtastic_CriticalErrorCode savedErrorCode;
 static bool restorePrefsOnDisk = false;
 // Only the ham dispatcher test installs a router (allocErrorResponse() allocates through it).
@@ -823,8 +824,14 @@ static void replaceAdminRadioGlobals()
     savedOwner = owner;
     savedConfig = config;
     savedChannelFile = channelFile;
+    savedNodeDatabase = nodeDatabase;
     savedErrorCode = error_code;
     error_code = meshtastic_CriticalErrorCode_NONE;
+    // Clear global nodeDatabase and on-disk node/warm stores so node metadata persisted by an earlier
+    // test (e.g. test_toggleMutedNode_skipsRadioReload_butPersists) cannot leak into the next test.
+    nodeDatabase = {};
+    FSCom.remove(nodeDatabaseFileName);
+    FSCom.remove("/prefs/warm.dat");
     replacementNodeDB = new NodeDB();
     nodeDB = replacementNodeDB;
 }
@@ -840,6 +847,7 @@ static void restoreAdminRadioGlobals()
     owner = savedOwner;
     config = savedConfig;
     channelFile = savedChannelFile;
+    nodeDatabase = savedNodeDatabase;
     error_code = savedErrorCode;
     if (restorePrefsOnDisk) {
         restorePrefsOnDisk = false;
@@ -848,6 +856,8 @@ static void restoreAdminRadioGlobals()
         else if (savedNodeDB)
             savedNodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS);
     }
+    FSCom.remove(nodeDatabaseFileName);
+    FSCom.remove("/prefs/warm.dat");
     nodeInfoModule = savedNodeInfoModule;
     nodeDB = savedNodeDB;
     router = savedRouter;
