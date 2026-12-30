@@ -55,6 +55,15 @@ class TestLr2021Interface : public LR2021Interface
     bool getInCarrierSense() const { return inCarrierSense; }
     using LR20x0Interface<LR2021>::startReceive;
 
+    void resetForTest()
+    {
+        // Drop any notification a prior test's startReceive() left queued (e.g. missed RX_DONE)
+        // and return the shared singleton to clean standby without running onNotify().
+        (void)notify(ISR_NONE, true);
+        (void)concurrency::OSThread::disable();
+        (void)standbyForCarrierSense();
+    }
+
     // The plain chip command: setStandbyXOSC() would also latch XOSC standby into the suite's shared driver.
     int16_t chipStandby(uint8_t mode) { return lora.standby(mode); }
     int16_t setCrc() { return lora.setCRC(2); }
@@ -84,6 +93,7 @@ static TestLr2021Interface &lr20x0Interface(RecordingHal &hal)
     hal.reply(op16(RADIOLIB_LR2021_CMD_GET_PACKET_TYPE), 0x04, {0x04, RADIOLIB_LR2021_PACKET_TYPE_LORA}, 1);
     lr2021ModelCadExitCheck(hal);
     hal.irqPin = LR20X0_TEST_IRQ_PIN;
+    iface->resetForTest();
     iface->tune(hal);
     iface->setSpreadingFactor(9);
     hal.transactions.clear();
