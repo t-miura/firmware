@@ -1,0 +1,417 @@
+name: Fork Build Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      # trunk-ignore(checkov/CKV_GHA_7): manual fork workflow inputs are validated before use
+      preset:
+        type: choice
+        description: Board preset to build (ignored if 'boards' is non-empty)
+        default: tester-matrix
+        options:
+          - tester-matrix
+          - tft-only
+          - pr
+          - custom
+      boards:
+        type: string
+        required: false
+        default: ""
+        description: Optional space- or comma-separated PlatformIO env names (overrides preset)
+      device_ui_ref:
+        type: string
+        required: false
+        default: test/jp-qzss
+        description: Branch, tag, or commit SHA in t-miura/device-ui (blank uses platformio.ini default)
+      include_elfs:
+        type: boolean
+        required: false
+        default: false
+        description: Include debug .elf/.map/.ld files in uploaded artifacts
+
+concurrency:
+  group: fork-build-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Targets & Version
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.version.outputs.long }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      device_ui_sha: ${{ steps.device-ui.outputs.sha }}
+      device_ui_subject: ${{ steps.device-ui.outputs.subject }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install PlatformIO
+        run: pip install -U platformio
+
+      - name: Get release version string
+        id: version
+        env:
+          BUILD_LOCATION: local
+        run: |
+          set -euo pipefail
+          echo "long=$(./bin/buildinfo.py long)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve device-ui ref to commit SHA
+        id: device-ui
+        shell: bash
+        env:
+          DEVICE_UI_REF: ${{ inputs.device_ui_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEVICE_UI_REF// /}" ]]; then
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "subject=platformio.ini default" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ref_clean=$(printf '%s' "$DEVICE_UI_REF" | xargs)
+          encoded_ref=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$ref_clean")
+          commit_json=$(gh api "repos/t-miura/device-ui/commits/${encoded_ref}")
+          sha=$(printf '%s' "$commit_json" | jq -r '.sha')
+          subject=$(printf '%s' "$commit_json" | jq -r '.commit.message | split("\n")[0]')
+
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to resolve t-miura/device-ui ref '$ref_clean' to a commit SHA (got '$sha')"
+            exit 1
+          fi
+
+          echo "Resolved t-miura/device-ui@${ref_clean} -> ${sha} (${subject})"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "subject=${subject}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve board matrix
+        id: matrix
+        shell: bash
+        env:
+          PRESET: ${{ inputs.preset }}
+          BOARDS_INPUT: ${{ inputs.boards }}
+          DEVICE_UI_REF: ${{ inputs.device_ui_ref }}
+          DEVICE_UI_SHA: ${{ steps.device-ui.outputs.sha }}
+          DEVICE_UI_SUBJECT: ${{ steps.device-ui.outputs.subject }}
+          VERSION: ${{ steps.version.outputs.long }}
+        run: |
+          set -euo pipefail
+          ALL_TARGETS=$(./bin/generate_ci_matrix.py all --level extra)
+          PR_TARGETS=$(./bin/generate_ci_matrix.py all --level pr)
+
+          MATRIX_JSON=$(ALL_TARGETS="$ALL_TARGETS" PR_TARGETS="$PR_TARGETS" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          # Default 15-board tester matrix (mirrors bin/build-tester-matrix.sh).
+          # Edit this list to add or swap default boards.
+          TESTER_MATRIX = [
+              # ESP32 / ESP32-S3 / ESP32-C6
+              "m5stack-unitc6l",
+              "heltec-v3",
+              "t-deck-tft",
+              "t-watch-s3",
+              "seeed-xiao-s3",
+              "heltec-vision-master-e213-inkhud",
+              "tbeam",
+              "tlora-pager",
+              # nRF52840
+              "heltec-mesh-node-t114",
+              "tracker-t1000-e",
+              "t-echo-inkhud",
+              "seeed_wio_tracker_L1",
+              "seeed_solar_node",
+              "seeed_xiao_nrf52840_kit",
+              # RP2350
+              "wiznet_5500_evb_pico2_wiosx1262",
+          ]
+
+          TFT_ONLY = [
+              "t-deck-tft",
+              "tlora-pager-tft",
+              "t-watch-ultra-tft",
+          ]
+
+          all_targets = json.loads(os.environ["ALL_TARGETS"])
+          by_board = {entry["board"]: entry["platform"] for entry in all_targets}
+
+          boards_input = os.environ.get("BOARDS_INPUT", "").strip()
+          preset = os.environ.get("PRESET", "tester-matrix")
+
+          if boards_input:
+              requested = [b for b in re.split(r"[\s,]+", boards_input) if b]
+          elif preset == "pr":
+              print(json.dumps(json.loads(os.environ["PR_TARGETS"])))
+              sys.exit(0)
+          elif preset == "tester-matrix":
+              requested = TESTER_MATRIX
+          elif preset == "tft-only":
+              requested = TFT_ONLY
+          else:
+              print("::error::preset 'custom' requires a non-empty 'boards' input.", file=sys.stderr)
+              sys.exit(1)
+
+          resolved = []
+          seen = set()
+          missing = []
+          for board in requested:
+              if board in seen:
+                  continue
+              seen.add(board)
+              platform = by_board.get(board)
+              if not platform:
+                  missing.append(board)
+              else:
+                  resolved.append({"board": board, "platform": platform})
+
+          if missing:
+              print(f"::error::Unknown board target(s): {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          if not resolved:
+              print("::error::No target boards resolved.", file=sys.stderr)
+              sys.exit(1)
+
+          print(json.dumps(resolved))
+          PY
+          )
+
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Fork Firmware Build Plan"
+            echo ""
+            echo "- **Ref:** \`${GITHUB_REF_NAME}\` (\`${GITHUB_SHA:0:9}\`)"
+            echo "- **Version:** \`${VERSION}\`"
+            if [[ -n "$DEVICE_UI_SHA" ]]; then
+              echo "- **device-ui:** \`t-miura/device-ui@${DEVICE_UI_REF}\` -> \`${DEVICE_UI_SHA:0:12}\` (${DEVICE_UI_SUBJECT})"
+            else
+              echo "- **device-ui:** \`platformio.ini\` default"
+            fi
+            echo ""
+            echo "| Platform | Board |"
+            echo "| --- | --- |"
+            printf '%s' "$MATRIX_JSON" | jq -r '.[] | "| `" + .platform + "` | `" + .board + "` |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build (${{ matrix.target.board }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Pin device-ui commit via platformio_local.ini
+        if: needs.prepare.outputs.device_ui_sha != ''
+        shell: bash
+        env:
+          DEVICE_UI_SHA: ${{ needs.prepare.outputs.device_ui_sha }}
+        run: |
+          set -euo pipefail
+          cat <<EOF > platformio_local.ini
+          [device-ui_base]
+          lib_deps =
+          	https://github.com/t-miura/device-ui/archive/${DEVICE_UI_SHA}.zip
+          EOF
+
+      - name: Build ${{ matrix.target.board }}
+        uses: meshtastic/gh-action-firmware@main
+        with:
+          pio_platform: ${{ matrix.target.platform }}
+          pio_env: ${{ matrix.target.board }}
+          pio_target: build
+
+      - name: ESP32 - Download Unified OTA firmware
+        if: matrix.target.platform == 'esp32' || matrix.target.platform == 'esp32s3'
+        env:
+          PIO_PLATFORM: ${{ matrix.target.platform }}
+          OTA_URL: https://github.com/meshtastic/esp32-unified-ota/releases/latest/download/mt-${{ matrix.target.platform }}-ota.bin
+        working-directory: release
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "mt-${PIO_PLATFORM}-ota.bin" "$OTA_URL"
+
+      - name: ESP32-C* - Download BLE-Only OTA firmware
+        if: matrix.target.platform == 'esp32c3' || matrix.target.platform == 'esp32c6'
+        env:
+          OTA_URL: https://github.com/meshtastic/firmware-ota/releases/latest/download/firmware-c3.bin
+        working-directory: release
+        run: |
+          set -euo pipefail
+          curl -fsSL -o bleota-c3.bin "$OTA_URL"
+
+      - name: Update manifest with OTA file
+        if: >-
+          matrix.target.platform == 'esp32' || matrix.target.platform == 'esp32s3' ||
+          matrix.target.platform == 'esp32c3' || matrix.target.platform == 'esp32c6'
+        working-directory: release
+        env:
+          PIO_PLATFORM: ${{ matrix.target.platform }}
+        run: |
+          set -euo pipefail
+          if [[ "$PIO_PLATFORM" == "esp32" || "$PIO_PLATFORM" == "esp32s3" ]]; then
+            OTA_FILE="mt-${PIO_PLATFORM}-ota.bin"
+          else
+            OTA_FILE="bleota-c3.bin"
+          fi
+
+          if [[ ! -f "$OTA_FILE" ]]; then
+            echo "OTA file $OTA_FILE not found, skipping manifest update"
+            exit 0
+          fi
+
+          OTA_MD5=$(md5sum "$OTA_FILE" | cut -d' ' -f1)
+          OTA_SIZE=$(stat -c%s "$OTA_FILE")
+
+          shopt -s nullglob
+          for manifest in firmware-*.mt.json; do
+            echo "Updating $manifest with $OTA_FILE (md5: $OTA_MD5, size: $OTA_SIZE)"
+            jq --arg name "$OTA_FILE" --arg md5 "$OTA_MD5" --argjson bytes "$OTA_SIZE" --arg part "app1" \
+              'if .files | map(select(.name == $name)) | length == 0 then .files += [{"name": $name, "md5": $md5, "bytes": $bytes, "part_name": $part}] else . end' \
+              "$manifest" > "${manifest}.tmp" && mv "${manifest}.tmp" "$manifest"
+          done
+
+      - name: Prune debug files unless requested
+        if: inputs.include_elfs != true
+        working-directory: release
+        run: rm -f ./*.elf ./*.map ./*.ld
+
+      - name: Job summary
+        env:
+          PIO_ENV: ${{ matrix.target.board }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## ${PIO_ENV}"
+            echo "<details><summary><strong>Manifest</strong></summary>"
+            echo ""
+            echo '```json'
+            shopt -s nullglob
+            manifests=(release/firmware-*.mt.json)
+            if ((${#manifests[@]})); then
+              cat "${manifests[@]}"
+            else
+              echo "{}"
+            fi
+            echo ""
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload board firmware artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-${{ matrix.target.board }}-${{ needs.prepare.outputs.version }}
+          overwrite: true
+          retention-days: 7
+          path: |
+            release/*.mt.json
+            release/*.bin
+            release/*.elf
+            release/*.ld
+            release/*.map
+            release/*.uf2
+            release/*.hex
+            release/*.zip
+            release/device-*.sh
+            release/device-*.bat
+
+  bundle:
+    name: Bundle Artifacts & Summary
+    needs: [prepare, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download built board artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: firmware-*-${{ needs.prepare.outputs.version }}
+          path: ./dist
+          merge-multiple: true
+
+      - name: Set script permissions
+        run: |
+          chmod +x ./dist/device-install.sh ./dist/device-update.sh 2>/dev/null || true
+
+      - name: Upload combined firmware bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: firmware-bundle-${{ needs.prepare.outputs.version }}
+          overwrite: true
+          retention-days: 14
+          path: ./dist
+
+      - name: Build summary
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DEVICE_UI_REF: ${{ inputs.device_ui_ref }}
+          DEVICE_UI_SHA: ${{ needs.prepare.outputs.device_ui_sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Fork Firmware Bundle"
+            echo ""
+            echo "- **Build matrix result:** \`${BUILD_RESULT}\`"
+            echo "- **Version:** \`${VERSION}\`"
+            if [[ -n "$DEVICE_UI_SHA" ]]; then
+              echo "- **device-ui:** \`t-miura/device-ui@${DEVICE_UI_REF}\` (\`${DEVICE_UI_SHA:0:12}\`)"
+            fi
+            echo "- **Combined artifact:** \`firmware-bundle-${VERSION}\`"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if python3 bin/collect_sizes.py ./dist ./sizes.json; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          with open("./sizes.json") as f:
+              sizes = json.load(f)
+          if sizes:
+              print("### Firmware Sizes")
+              print("")
+              print("| Board | Flash (bytes) | RAM (bytes) |")
+              print("| --- | ---: | ---: |")
+              for board, info in sorted(sizes.items()):
+                  flash = f"{info['flash_bytes']:,}" if "flash_bytes" in info else "n/a"
+                  ram = f"{info['ram_bytes']:,}" if "ram_bytes" in info else "n/a"
+                  print(f"| `{board}` | {flash} | {ram} |")
+              print("")
+          PY
+          fi
+
+          {
+            echo "### Built Files"
+            echo ""
+            echo '```text'
+            ls -lh ./dist
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$BUILD_RESULT" != "success" ]]; then
+            echo "::error::One or more board builds failed (result: ${BUILD_RESULT}). Successful boards are still included in the bundle artifact."
+            exit 1
+          fi
