@@ -130,33 +130,23 @@ jobs:
           import re
           import sys
 
-          # Default 21-board tester matrix.
+          # Default 12-board QZSS L1S matrix (all actively supported HAS_QZSS_DCR variants).
           # Edit this list to add or swap default boards.
           TESTER_MATRIX = [
-              # ESP32 / ESP32-S3 / ESP32-C6
+              # ESP32-C6 / ESP32-S3
               "m5stack-unitc6l",
               "m5stack-cardputer-adv",
               "seeed-xiao-s3",
+              "t-deck",
               "t-deck-tft",
-              "t-watch-s3",
-              "tbeam",
+              "t-deck-pro",
+              "t-deck-pro-inkhud",
+              "t-watch-ultra",
+              "t-watch-ultra-tft",
               "tlora-pager",
-              "heltec-v3",
-              "heltec-v4",
-              "heltec-v4-r8-oled",
-              "heltec-vision-master-e213-inkhud",
+              "tlora-pager-tft",
               # nRF52840
               "tracker-t1000-e",
-              "seeed_mesh_tracker_X1",
-              "seeed_wio_tracker_L1",
-              "seeed_xiao_nrf52840_kit",
-              "seeed_solar_node",
-              "heltec-mesh-node-t114",
-              "t-echo",
-              "t-echo-inkhud",
-              "t-echo-lite",
-              # RP2350
-              "wiznet_5500_evb_pico2_wiosx1262",
           ]
 
           TFT_ONLY = [
