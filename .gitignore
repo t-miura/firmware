@@ -2,6 +2,7 @@
 pio
 .pio-docker
 pio.tar
+platformio_local.ini
 web
 web.tar
 
