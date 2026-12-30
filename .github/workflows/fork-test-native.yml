@@ -1,0 +1,561 @@
+name: Fork Native Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      # trunk-ignore(checkov/CKV_GHA_7): manual fork test tuning inputs passed via env only
+      max_suites_per_shard:
+        description: Largest shard in suites (10 -> ~17 shards; fits within 20 free concurrent jobs)
+        type: number
+        required: false
+        default: 10
+      suite_order_seed:
+        description: Optional numeric seed to replay a specific shard grouping (blank = SHA-derived)
+        type: string
+        required: false
+        default: ""
+      save_cache:
+        description: Save ccache and PlatformIO caches for faster subsequent runs
+        type: boolean
+        required: false
+        default: true
+      skip_coverage:
+        description: Skip lcov/genhtml coverage capture to finish slightly faster
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: fork-test-native-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  SAVE_CACHE: ${{ inputs.save_cache }}
+  SKIP_COVERAGE: ${{ inputs.skip_coverage }}
+  LCOV_CAPTURE_FLAGS: >-
+    --quiet --capture --ignore-errors inconsistent
+    --include "${PWD}/src/*" --exclude '*/src/mesh/generated/*'
+    --base-directory "${PWD}"
+
+jobs:
+  millis-deadline-check:
+    name: Naive millis() Deadline Compare
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Reject 32-bit uptime clocks used directly in a deadline comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          allowlist=".github/millis-deadline-allowlist.txt"
+
+          find src -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.ino' \) \
+               ! -path 'src/mesh/generated/*' -print0 |
+            xargs -0 awk '
+              {
+                line = $0
+                sub(/\/\/.*/, "", line)
+                if (line ~ /((millis|getMillis)\(\)[ \t]*[<>]=?)|([<>]=?[ \t]*(millis|getMillis)\(\))/) {
+                  code = line
+                  sub(/^[ \t]+/, "", code); sub(/[ \t]+$/, "", code)
+                  printf "%s\t%s\t%s\n", FILENAME, FNR, code
+                }
+              }' > /tmp/millis-hits.tsv
+
+          : > /tmp/millis-allowed.tsv
+          if [[ -f $allowlist ]]; then
+            grep -vE '^[[:space:]]*(#|$)' "$allowlist" > /tmp/millis-allowed.tsv || true
+          fi
+
+          violations=0
+          while IFS=$'\t' read -r file line code; do
+            [[ -n ${file:-} ]] || continue
+            if grep -qxF "$(printf '%s\t%s' "$file" "$code")" /tmp/millis-allowed.tsv; then
+              continue
+            fi
+            echo "$file:$line: $code"
+            violations=$((violations + 1))
+          done < /tmp/millis-hits.tsv
+
+          if [[ $violations -gt 0 ]]; then
+            echo "::error title=Naive uptime deadline compare::$violations line(s) compare a 32-bit uptime clock directly. Use Throttle::deadlinePassed() or Throttle::hasElapsed()."
+            exit 1
+          fi
+          echo "No naive 32-bit uptime deadline comparisons in src/ (allowlist: $(wc -l < /tmp/millis-allowed.tsv) entr(y/ies))."
+
+  simulator-tests:
+    name: Native Simulator Tests
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup native build
+        uses: ./.github/actions/setup-native
+
+      - name: Install simulator dependencies
+        run: pip install -U dotmap
+
+      - name: Restore PlatformIO cache
+        id: pio-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.platformio/.cache
+          key: pio-simulator-tests-${{ hashFiles('platformio.ini', 'variants/native/portduino.ini', 'variants/native/portduino/platformio.ini') }}
+          restore-keys: |
+            pio-simulator-tests-
+
+      - name: Build for native/coverage
+        run: platformio run -e coverage
+
+      - name: Save PlatformIO cache
+        if: env.SAVE_CACHE == 'true' && steps.pio-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.platformio/.cache
+          key: pio-simulator-tests-${{ hashFiles('platformio.ini', 'variants/native/portduino.ini', 'variants/native/portduino/platformio.ini') }}
+
+      - name: Capture initial coverage information
+        if: env.SKIP_COVERAGE != 'true'
+        shell: bash
+        run: |
+          sudo apt-get install -y lcov
+          lcov ${{ env.LCOV_CAPTURE_FLAGS }} --directory .pio/build/coverage/src --initial --output-file coverage_base.info
+          sed -i -e "s#${PWD}#.#" coverage_base.info
+
+      - name: Config check tests
+        timeout-minutes: 5
+        run: ./bin/test-config-check.sh .pio/build/coverage/meshtasticd
+
+      - name: Shared-state checker self-test
+        timeout-minutes: 5
+        run: ./bin/test-state-check.sh
+
+      - name: Integration test
+        timeout-minutes: 5
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          .pio/build/coverage/meshtasticd -s >simulator.log 2>&1 &
+          PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
+          timeout 20 bash -c "until ls -al /proc/$PID/fd | grep socket; do sleep 1; done"
+          echo "Simulator started, launching python test..."
+          python3 -c 'from meshtastic.test import testSimulator; testSimulator()'
+          for _ in $(seq 1 10); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$PID" 2>/dev/null; then
+            echo "::error title=Simulator did not exit::meshtasticd ignored exit_simulator and is still running."
+            kill -9 "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            cat simulator.log
+            exit 1
+          fi
+          rc=0
+          wait "$PID" || rc=$?
+          cat simulator.log
+          ./bin/check-sanitizer-log.sh simulator.log "the native simulator"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Simulator exited $rc::meshtasticd exited non-zero after the integration test."
+            exit 1
+          fi
+
+      - name: Capture coverage information
+        if: always() && env.SKIP_COVERAGE != 'true'
+        run: |
+          lcov ${{ env.LCOV_CAPTURE_FLAGS }} --directory .pio/build/coverage/src --test-name integration --output-file coverage_integration.info
+          sed -i -e "s#${PWD}#.#" coverage_integration.info
+
+      - name: Get release version string
+        if: always()
+        run: echo "long=$(./bin/buildinfo.py long)" >> "$GITHUB_OUTPUT"
+        id: version
+
+      - name: Save coverage information
+        uses: actions/upload-artifact@v7
+        if: always() && env.SKIP_COVERAGE != 'true'
+        with:
+          name: fork-lcov-coverage-info-native-simulator-test-${{ steps.version.outputs.long }}
+          overwrite: true
+          retention-days: 1
+          path: ./coverage_*.info
+
+      - name: Save simulator output
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: fork-simulator-log-${{ steps.version.outputs.long }}
+          overwrite: true
+          retention-days: 7
+          path: ./simulator.log
+          if-no-files-found: warn
+
+  discover:
+    name: Native Test Shards
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+      suites: ${{ steps.shards.outputs.suites }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build the shard matrix
+        id: shards
+        shell: bash
+        env:
+          SUITE_ORDER_SEED: ${{ inputs.suite_order_seed }}
+          MAX_SUITES: ${{ inputs.max_suites_per_shard || 10 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SUITE_ORDER_SEED:-}" ]; then
+            seed="$SUITE_ORDER_SEED"
+            echo "shard arrangement: shuffled with explicit seed $seed"
+          else
+            seed=$((16#${GITHUB_SHA:0:8}))
+            echo "shard arrangement: shuffled with seed $seed (from ${GITHUB_SHA:0:8})"
+          fi
+
+          matrix=$(./bin/test-shards.py --max-suites "$MAX_SUITES" --seed "$seed" --summary)
+          suites=$(find test -maxdepth 1 -type d -name 'test_*' -printf '%f\n' | sort | tr '\n' ' ')
+
+          for value in "$matrix" "$suites"; do
+            if [ "$value" != "${value%%$'\n'*}" ]; then
+              echo "::error title=Multi-line step output::bin/test-shards.py or the suite walk produced a multi-line value."
+              exit 1
+            fi
+          done
+          [ -n "$matrix" ] && [ -n "$suites" ] || {
+            echo "::error title=Empty shard matrix::the matrix or suite list came out empty."
+            exit 1
+          }
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "suites=$suites" >> "$GITHUB_OUTPUT"
+
+  platformio-tests:
+    name: Suites (${{ matrix.shard }})
+    needs: discover
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup native test build
+        uses: ./.github/actions/setup-native-test
+
+      - name: Get release version string
+        run: echo "long=$(./bin/buildinfo.py long)" >> "$GITHUB_OUTPUT"
+        id: version
+
+      - name: Disable BUILD_EPOCH
+        run: sed -i 's/-DBUILD_EPOCH=$UNIX_TIME/#-DBUILD_EPOCH=$UNIX_TIME/' platformio.ini
+
+      - name: Restore PlatformIO cache
+        id: pio-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.platformio/.cache
+          key: pio-coverage-tests-${{ hashFiles('platformio.ini', 'variants/native/portduino.ini', 'variants/native/portduino/platformio.ini') }}
+          restore-keys: |
+            pio-coverage-tests-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.ccache
+          key: ccache-native-tests-${{ github.run_id }}
+          restore-keys: |
+            ccache-native-tests-
+
+      - name: Run this shard's suites
+        shell: bash
+        env:
+          PIO_ENV: ${{ matrix.env }}
+          SHARD: ${{ matrix.shard }}
+          SUITES: ${{ matrix.suites }}
+        run: |
+          set -uo pipefail
+          read -ra suites <<<"$SUITES"
+          filters=()
+          for suite in "${suites[@]}"; do filters+=(-f "$suite"); done
+          echo "shard $SHARD: ${#suites[@]} suite(s) under [env:$PIO_ENV] -> $SUITES"
+
+          rc=0
+          platformio test -e "$PIO_ENV" -v "${filters[@]}" \
+            --junit-output-path "testreport-$SHARD.xml" > shard.log 2>&1 || rc=$?
+          grep -v "[[:space:]]SKIPPED$" shard.log || true
+          exit $rc
+
+      - name: Verify this shard ran its own tests
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+          SUITES: ${{ matrix.suites }}
+        run: ./bin/check-test-attribution.py --label "shard $SHARD" --expect "$SUITES" "testreport-$SHARD.xml"
+
+      - name: Capture coverage information
+        if: always() && env.SKIP_COVERAGE != 'true'
+        env:
+          PIO_ENV: ${{ matrix.env }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          sudo apt-get install -y lcov
+          lcov ${{ env.LCOV_CAPTURE_FLAGS }} --directory ".pio/build/$PIO_ENV/src" \
+            --test-name "$SHARD" --output-file "coverage_tests_$SHARD.info"
+          sed -i -e "s#${PWD}#.#" "coverage_tests_$SHARD.info"
+
+      - name: ccache statistics
+        if: always()
+        run: ccache --show-stats || true
+
+      - name: Save ccache
+        if: always() && env.SAVE_CACHE == 'true' && matrix.cache_writer
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.ccache
+          key: ccache-native-tests-${{ github.run_id }}
+
+      - name: Save PlatformIO cache
+        if: env.SAVE_CACHE == 'true' && matrix.cache_writer && steps.pio-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.platformio/.cache
+          key: pio-coverage-tests-${{ hashFiles('platformio.ini', 'variants/native/portduino.ini', 'variants/native/portduino/platformio.ini') }}
+
+      - name: Save test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fork-platformio-test-report-${{ matrix.shard }}-${{ steps.version.outputs.long }}
+          overwrite: true
+          retention-days: 1
+          path: ./testreport-${{ matrix.shard }}.xml
+
+      - name: Save coverage information
+        if: always() && env.SKIP_COVERAGE != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fork-lcov-coverage-info-native-shard-${{ matrix.shard }}-${{ steps.version.outputs.long }}
+          overwrite: true
+          retention-days: 1
+          path: ./coverage_tests_${{ matrix.shard }}.info
+
+  attribution-canary:
+    name: Attribution Canary
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup native test build
+        uses: ./.github/actions/setup-native-test
+
+      - name: Disable BUILD_EPOCH
+        run: sed -i 's/-DBUILD_EPOCH=$UNIX_TIME/#-DBUILD_EPOCH=$UNIX_TIME/' platformio.ini
+
+      - name: Restore PlatformIO cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.platformio/.cache
+          key: pio-coverage-tests-${{ hashFiles('platformio.ini', 'variants/native/portduino.ini', 'variants/native/portduino/platformio.ini') }}
+          restore-keys: |
+            pio-coverage-tests-
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.ccache
+          key: ccache-native-tests-${{ github.run_id }}
+          restore-keys: |
+            ccache-native-tests-
+
+      - name: Attribution canary
+        timeout-minutes: 15
+        run: ./bin/test-attribution-canary.sh -e coverage
+
+  generate-reports:
+    name: Generate Test Reports
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    needs:
+      - discover
+      - simulator-tests
+      - platformio-tests
+      - attribution-canary
+      - millis-deadline-check
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get release version string
+        run: echo "long=$(./bin/buildinfo.py long)" >> "$GITHUB_OUTPUT"
+        id: version
+
+      - name: Download per-shard test artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: fork-platformio-test-report-*-${{ steps.version.outputs.long }}
+          merge-multiple: true
+
+      - name: Merge the shard reports into testreport.xml
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          out = ET.Element('testsuites')
+          files = sorted(glob.glob('testreport-*.xml'))
+          for f in files:
+              try:
+                  root = ET.parse(f).getroot()
+              except ET.ParseError:
+                  print(f"WARNING: {f} is not parseable, skipping")
+                  continue
+              out.extend(root.findall('testsuite') if root.tag == 'testsuites' else [root])
+          ET.ElementTree(out).write('testreport.xml', encoding='utf-8', xml_declaration=True)
+          print(f"merged {len(files)} shard report(s) into testreport.xml")
+          PY
+
+      - name: Verdict - every suite ran, and ran its own tests
+        if: always()
+        env:
+          SUITES: ${{ needs.discover.outputs.suites }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUITES// /}" ]; then
+            echo "::error title=No expected suite set::the discover job produced no suite list."
+            exit 1
+          fi
+          ./bin/check-test-attribution.py --label "all shards" --expect "$SUITES" testreport.xml
+
+      - name: Save merged test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fork-platformio-test-report-${{ steps.version.outputs.long }}
+          overwrite: true
+          retention-days: 7
+          path: ./testreport.xml
+
+      - name: Drop no-status testsuites from the report
+        if: always()
+        run: sed -i -E 's#<testsuite [^>]*tests="0"[^>]*/>##g' testreport.xml
+
+      - name: Test Report
+        if: always()
+        uses: dorny/test-reporter@v3
+        with:
+          name: Fork PlatformIO Tests
+          path: testreport.xml
+          reporter: java-junit
+
+      - name: Download coverage artifacts
+        if: always() && env.SKIP_COVERAGE != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: fork-lcov-coverage-info-native-*-${{ steps.version.outputs.long }}
+          path: code-coverage-report
+          merge-multiple: true
+
+      - name: Generate Code Coverage Report
+        if: always() && env.SKIP_COVERAGE != 'true'
+        run: |
+          sudo apt-get install -y lcov
+          args=()
+          for f in code-coverage-report/coverage_*.info; do
+            args+=(--add-tracefile "$f")
+          done
+          lcov --quiet --ignore-errors inconsistent "${args[@]}" \
+            --output-file code-coverage-report/coverage_src.info
+          genhtml --quiet --ignore-errors inconsistent --legend --prefix "${PWD}" \
+            code-coverage-report/coverage_src.info --output-directory code-coverage-report
+
+      - name: Save Code Coverage Report
+        if: always() && env.SKIP_COVERAGE != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fork-code-coverage-report-${{ steps.version.outputs.long }}
+          overwrite: true
+          retention-days: 7
+          path: code-coverage-report
+
+      - name: Final verdict
+        if: always()
+        env:
+          SHARDS: ${{ needs.platformio-tests.result }}
+          SIMULATOR: ${{ needs.simulator-tests.result }}
+          CANARY: ${{ needs.attribution-canary.result }}
+          MILLIS: ${{ needs.millis-deadline-check.result }}
+        run: |
+          set -uo pipefail
+          {
+            echo "## Fork Native Tests"
+            echo ""
+            echo "| Part | Result |"
+            echo "| --- | --- |"
+            echo "| Suite shards | \`$SHARDS\` |"
+            echo "| Simulator | \`$SIMULATOR\` |"
+            echo "| Attribution canary | \`$CANARY\` |"
+            echo "| millis() deadline check | \`$MILLIS\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+          cases = fails = skips = 0
+          failed = []
+          for suite in ET.parse('testreport.xml').getroot().iter('testsuite'):
+              n = int(suite.get('tests', '0'))
+              bad = int(suite.get('failures', '0')) + int(suite.get('errors', '0'))
+              cases += n
+              fails += bad
+              skips += int(suite.get('skipped', '0'))
+              if bad:
+                  failed.append(f"{suite.get('name', '?')} ({bad})")
+          print("")
+          print(f"{cases} test case(s), {fails} failed, {skips} skipped.")
+          if failed:
+              print("")
+              print("Failing suites: " + ", ".join(sorted(failed)))
+          PY
+
+          for result in "$SHARDS" "$SIMULATOR" "$CANARY" "$MILLIS"; do
+            [ "$result" = "success" ] || {
+              echo "::error title=Native tests failed::shards=$SHARDS simulator=$SIMULATOR canary=$CANARY millis=$MILLIS - see the job summary."
+              exit 1
+            }
+          done
+          echo "RESULT: GREEN - every shard, the simulator, the canary, and millis() check passed."
