@@ -1972,24 +1972,25 @@ uint32_t RadioInterface::computeSlotTimeMsec()
  */
 void RadioInterface::limitPower(int8_t loraMaxPower)
 {
-    power = config.lora.tx_power; // applyModemConfig() writes non-zero resolved values back; JP keeps 0 as "device max"
+    // Work in int: subtracting PA gain from a very negative request would wrap int8_t to a high drive.
+    int txPower = config.lora.tx_power; // applyModemConfig() writes non-zero resolved values back; JP keeps 0 as "device max"
     const bool isJP = myRegion && (myRegion->code == meshtastic_Config_LoRaConfig_RegionCode_JP);
     const bool allowLicensedBypass = !isJP && devicestate.owner.is_licensed;
     const int16_t maxPower = isJP ? JapanRegulatory::getEffectiveMaxTxPowerDbm(myRegion, bw, JapanRegulatory::getGitekiLimits())
                                   : (myRegion && myRegion->powerLimit ? myRegion->powerLimit : 255);
 
-    if (isJP && power == 0) {
-        power = static_cast<int8_t>(maxPower);
-    } else if (isJP && power < JapanRegulatory::JP_MIN_TX_POWER_DBM) {
-        power = JapanRegulatory::JP_MIN_TX_POWER_DBM;
-    } else if ((power > maxPower) && !allowLicensedBypass) {
+    if (isJP && txPower == 0) {
+        txPower = maxPower;
+    } else if (isJP && txPower < JapanRegulatory::JP_MIN_TX_POWER_DBM) {
+        txPower = JapanRegulatory::JP_MIN_TX_POWER_DBM;
+    } else if ((txPower > maxPower) && !allowLicensedBypass) {
         LOG_INFO("Lower Tx power: regulatory limits");
-        power = static_cast<int8_t>(maxPower);
+        txPower = maxPower;
     }
 
 #if HAS_LORA_FEM
     if (!allowLicensedBypass) {
-        power = loraFEMInterface.powerConversion(power);
+        txPower = loraFEMInterface.powerConversion(txPower);
     }
 #else
 // todo:All entries containing "lora fem" are grouped together above.
@@ -2003,25 +2004,27 @@ void RadioInterface::limitPower(int8_t loraMaxPower)
 
     if (num_pa_points == 1) {
         if (tx_gain[0] > 0 && !allowLicensedBypass) {
-            LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", power, tx_gain[0]);
-            power = static_cast<int8_t>(std::max<int16_t>(-128, static_cast<int16_t>(power) - static_cast<int16_t>(tx_gain[0])));
+            LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", txPower, tx_gain[0]);
+            txPower -= tx_gain[0];
         }
     } else if (!allowLicensedBypass) {
         // we have an array of PA gain values.  Find the highest power setting that works.
         for (int radio_dbm = 0; radio_dbm < (int)num_pa_points; radio_dbm++) {
-            if (((radio_dbm + tx_gain[radio_dbm]) > power) ||
-                ((radio_dbm == (int)(num_pa_points - 1)) && ((radio_dbm + tx_gain[radio_dbm]) <= power))) {
+            if (((radio_dbm + tx_gain[radio_dbm]) > txPower) ||
+                ((radio_dbm == (int)(num_pa_points - 1)) && ((radio_dbm + tx_gain[radio_dbm]) <= txPower))) {
                 // we've exceeded the power limit, or hit the max we can do
-                LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", power, tx_gain[radio_dbm]);
-                power = static_cast<int8_t>(
-                    std::max<int16_t>(-128, static_cast<int16_t>(power) - static_cast<int16_t>(tx_gain[radio_dbm])));
+                LOG_INFO("Requested Tx power: %d dBm; Device LoRa Tx gain: %d dB", txPower, tx_gain[radio_dbm]);
+                txPower -= tx_gain[radio_dbm];
                 break;
             }
         }
     }
 #endif
-    if (power > loraMaxPower) // Clamp power to maximum defined level
-        power = loraMaxPower;
+    if (txPower > loraMaxPower) // Clamp power to maximum defined level
+        txPower = loraMaxPower;
+    if (txPower < INT8_MIN) // The driver raises this to its own floor
+        txPower = INT8_MIN;
+    power = (int8_t)txPower;
 
     LOG_INFO("Final Tx power: %d dBm", power);
 }
