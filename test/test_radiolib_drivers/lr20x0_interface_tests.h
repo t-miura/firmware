@@ -60,7 +60,7 @@ class TestLr2021Interface : public LR2021Interface
         // Drop any notification a prior test's startReceive() left queued (e.g. missed RX_DONE)
         // and return the shared singleton to clean standby without running onNotify().
         (void)notify(ISR_NONE, true);
-        (void)disable();
+        (void)concurrency::OSThread::disable();
         (void)standbyForCarrierSense();
     }
 
