@@ -21,8 +21,8 @@ on:
       device_ui_ref:
         type: string
         required: false
-        default: test/jp-qzss
-        description: Branch, tag, or commit SHA in t-miura/device-ui (blank uses platformio.ini default)
+        default: ""
+        description: Optional t-miura/device-ui branch/tag/SHA override (blank auto-resolves platformio.ini)
       include_elfs:
         type: boolean
         required: false
@@ -43,6 +43,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.long }}
       matrix: ${{ steps.matrix.outputs.matrix }}
+      device_ui_ref: ${{ steps.device-ui.outputs.ref }}
       device_ui_sha: ${{ steps.device-ui.outputs.sha }}
       device_ui_subject: ${{ steps.device-ui.outputs.subject }}
     steps:
@@ -74,13 +75,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ -z "${DEVICE_UI_REF// /}" ]]; then
+          ref_clean=$(printf '%s' "$DEVICE_UI_REF" | xargs)
+          if [[ -z "$ref_clean" ]]; then
+            ref_clean=$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          text = Path("platformio.ini").read_text()
+          m = re.search(r"^\s*https://github\.com/t-miura/device-ui\.git#([^\s#]+)", text, re.MULTILINE)
+          print(m.group(1) if m else "")
+          PY
+            )
+          fi
+
+          if [[ -z "$ref_clean" ]]; then
+            echo "ref=" >> "$GITHUB_OUTPUT"
             echo "sha=" >> "$GITHUB_OUTPUT"
             echo "subject=platformio.ini default" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          ref_clean=$(printf '%s' "$DEVICE_UI_REF" | xargs)
           encoded_ref=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$ref_clean")
           commit_json=$(gh api "repos/t-miura/device-ui/commits/${encoded_ref}")
           sha=$(printf '%s' "$commit_json" | jq -r '.sha')
@@ -92,6 +105,7 @@ jobs:
           fi
 
           echo "Resolved t-miura/device-ui@${ref_clean} -> ${sha} (${subject})"
+          echo "ref=${ref_clean}" >> "$GITHUB_OUTPUT"
           echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           echo "subject=${subject}" >> "$GITHUB_OUTPUT"
 
@@ -101,7 +115,7 @@ jobs:
         env:
           PRESET: ${{ inputs.preset }}
           BOARDS_INPUT: ${{ inputs.boards }}
-          DEVICE_UI_REF: ${{ inputs.device_ui_ref }}
+          DEVICE_UI_REF: ${{ steps.device-ui.outputs.ref }}
           DEVICE_UI_SHA: ${{ steps.device-ui.outputs.sha }}
           DEVICE_UI_SUBJECT: ${{ steps.device-ui.outputs.subject }}
           VERSION: ${{ steps.version.outputs.long }}
@@ -116,25 +130,31 @@ jobs:
           import re
           import sys
 
-          # Default 15-board tester matrix (mirrors bin/build-tester-matrix.sh).
+          # Default 21-board tester matrix.
           # Edit this list to add or swap default boards.
           TESTER_MATRIX = [
               # ESP32 / ESP32-S3 / ESP32-C6
               "m5stack-unitc6l",
-              "heltec-v3",
+              "m5stack-cardputer-adv",
+              "seeed-xiao-s3",
               "t-deck-tft",
               "t-watch-s3",
-              "seeed-xiao-s3",
-              "heltec-vision-master-e213-inkhud",
               "tbeam",
               "tlora-pager",
+              "heltec-v3",
+              "heltec-v4",
+              "heltec-v4-r8-oled",
+              "heltec-vision-master-e213-inkhud",
               # nRF52840
-              "heltec-mesh-node-t114",
               "tracker-t1000-e",
-              "t-echo-inkhud",
+              "seeed_mesh_tracker_X1",
               "seeed_wio_tracker_L1",
-              "seeed_solar_node",
               "seeed_xiao_nrf52840_kit",
+              "seeed_solar_node",
+              "heltec-mesh-node-t114",
+              "t-echo",
+              "t-echo-inkhud",
+              "t-echo-lite",
               # RP2350
               "wiznet_5500_evb_pico2_wiosx1262",
           ]
@@ -369,7 +389,7 @@ jobs:
         env:
           BUILD_RESULT: ${{ needs.build.result }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          DEVICE_UI_REF: ${{ inputs.device_ui_ref }}
+          DEVICE_UI_REF: ${{ needs.prepare.outputs.device_ui_ref }}
           DEVICE_UI_SHA: ${{ needs.prepare.outputs.device_ui_sha }}
         run: |
           set -euo pipefail
