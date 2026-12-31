@@ -24,8 +24,8 @@ class LoRaFEMInterface
     void setLnaMode(meshtastic_Config_LoRaConfig_FEM_LNA_Mode mode);
     bool isLnaEnabled(void) { return lna_enabled; }
     bool isLnaAuto(void) { return lna_auto; }
-    /** Switch the RX path while already receiving; only call with the radio idle in RX */
-    void setRxLnaPath(bool lnaOn);
+    /** Switch the RX path while already receiving; returns false if the hardware write failed */
+    bool setRxLnaPath(bool lnaOn);
     /** Time for the RX path to settle after setRxLnaPath() before RSSI reflects it */
     uint32_t getLnaSettleUs(void) { return lna_settle_us; }
     /** Feed one paired noise reading in AUTO mode; returns true when it completed a decision window */

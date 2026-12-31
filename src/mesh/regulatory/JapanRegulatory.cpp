@@ -1,4 +1,5 @@
 #include "JapanRegulatory.h"
+#include "GfskCarrierSenseBw.h"
 #include "JapanTxHook.h"
 #include <cmath>
 
@@ -200,6 +201,8 @@ bool isBeaconTargetAllowed(const RegionInfo *jpRegion, const meshtastic_Config_L
         bwKHz = modemPresetToBwKHz(loraConfig.modem_preset, jpRegion->wideLora);
     } else {
         bwKHz = clampBandwidthKHz(bwCodeToKHz(loraConfig.bandwidth));
+        if (bwKHz > JapanTxHook::MAX_TX_BW_KHZ + 0.1f)
+            return false;
         if (!isBandwidthAllowedForDevice(jpRegion, bwKHz, limits))
             return false;
         const uint8_t sf = clampSpreadFactor(loraConfig.spread_factor);
@@ -212,7 +215,10 @@ bool isBeaconTargetAllowed(const RegionInfo *jpRegion, const meshtastic_Config_L
     const RegionInfo::SlotPlan plan = jpRegion->getSlotPlan(bwKHz);
     if (resolvedSlot < 1 || resolvedSlot > plan.count)
         return false;
-    return isFrequencyRangeAllowed(plan.centerFreq(resolvedSlot - 1) + freqOffsetMHz, bwKHz, limits, jpRegion->bandSplitMHz);
+    const float targetCenter = plan.centerFreq(resolvedSlot - 1) + freqOffsetMHz;
+    if (!computeAribCarrierSenseWindow(targetCenter, bwKHz, JapanTxHook::MAX_CARRIER_SENSE_UNITS).valid)
+        return false;
+    return isFrequencyRangeAllowed(targetCenter, bwKHz, limits, jpRegion->bandSplitMHz);
 }
 
 int8_t getEffectiveMaxTxPowerDbm(const RegionInfo *jpRegion, float bwKHz, const GitekiLimits &limits)

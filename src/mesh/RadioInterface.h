@@ -290,12 +290,13 @@ class RadioInterface
     float getBandwidthKHz() const { return bw; }
 
     /**
-     * Prepare radio for broadband carrier-sense RSSI sampling over targetDscBwKHz (DSB kHz).
+     * Prepare radio for broadband carrier-sense RSSI sampling centered at centerFreqMHz over targetDscBwKHz (DSB kHz).
      * Non-RadioLib interfaces default to a no-op returning true; false means state and locks are already restored.
      * When returning false, *outFault (if non-null) distinguishes a hardware/SPI fault (true) from normal contention (false).
      */
-    virtual bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr)
+    virtual bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr)
     {
+        (void)centerFreqMHz;
         (void)targetDscBwKHz;
         if (outFault)
             *outFault = false;

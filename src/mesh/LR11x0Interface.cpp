@@ -402,7 +402,7 @@ template <typename T> int16_t LR11x0Interface<T>::applyOutputPower()
 #endif
 }
 
-template <typename T> int16_t LR11x0Interface<T>::programModemParams()
+template <typename T> int16_t LR11x0Interface<T>::programModemParams(bool strictRxGain)
 {
     // configure publicly accessible settings
     int16_t err = lora.setSpreadingFactor(sf);
@@ -455,8 +455,13 @@ template <typename T> int16_t LR11x0Interface<T>::programModemParams()
 
     // Apply RX gain mode - valid in STDBY, matches resetAGC() pattern
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
-    if (err != RADIOLIB_ERR_NONE)
+    if (err != RADIOLIB_ERR_NONE) {
+        if (strictRxGain) {
+            LOG_ERROR("LR11x0 setRxBoostedGainMode %s%d", radioLibErr, err);
+            return err;
+        }
         LOG_WARN("LR11x0 setRxBoostedGainMode %s%d", radioLibErr, err);
+    }
 
     return RADIOLIB_ERR_NONE;
 }
@@ -610,11 +615,13 @@ template <typename T> int16_t LR11x0Interface<T>::standbyForCarrierSense()
     return err;
 }
 
-template <typename T> bool LR11x0Interface<T>::beginGfskCarrierSense(float targetDscBwKHz)
+template <typename T> bool LR11x0Interface<T>::beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectLr11x0GfskRxBw(targetDscBwKHz);
-    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
-        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to LR11x0 max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    if (bwSel.clamped || !std::isfinite(centerFreqMHz) || centerFreqMHz <= 0.0f) {
+        LOG_WARN("JP LBT: LR11x0 cannot cover carrier-sense window (freq=%.3f MHz, bw=%.1f kHz > max %.1f kHz)", centerFreqMHz,
+                 targetDscBwKHz, bwSel.selectedKHz);
+        return false;
     }
 
     int16_t err = Lr11x0Cmds<T>::cmdSetDioIrqParams(lora, RADIOLIB_LR11X0_IRQ_NONE);
@@ -632,7 +639,7 @@ template <typename T> bool LR11x0Interface<T>::beginGfskCarrierSense(float targe
             RADIOLIB_LR11X0_GFSK_PACKET_LENGTH_VARIABLE, RADIOLIB_LR11X0_MAX_PACKET_LENGTH, RADIOLIB_LR11X0_GFSK_CRC_DISABLED,
             RADIOLIB_LR11X0_GFSK_WHITENING_DISABLED);
     if (err == RADIOLIB_ERR_NONE)
-        err = lora.setFrequency(getFreq());
+        err = lora.setFrequency(centerFreqMHz);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setRxBoostedGainMode(false);
     if (err == RADIOLIB_ERR_NONE) {
@@ -655,7 +662,7 @@ template <typename T> bool LR11x0Interface<T>::endGfskCarrierSense()
     if (err == RADIOLIB_ERR_NONE)
         err = Lr11x0Cmds<T>::cmdSetPacketType(lora, RADIOLIB_LR11X0_PACKET_TYPE_LORA);
     if (err == RADIOLIB_ERR_NONE)
-        err = programModemParams();
+        err = programModemParams(/*strictRxGain=*/true);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setCRC(2);
     if (err == RADIOLIB_ERR_NONE)

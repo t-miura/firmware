@@ -403,18 +403,19 @@ void LoRaFEMInterface::setLnaControl(uint8_t pin, uint8_t onLevel, int16_t gainD
     lna_auto_selector = LnaAutoSelector(gainDb);
 }
 
-void LoRaFEMInterface::setRxLnaPath(bool lnaOn)
+bool LoRaFEMInterface::setRxLnaPath(bool lnaOn)
 {
-    if (lna_can_control) {
+    if (!lna_can_control)
+        return true;
 #if defined(M5STACK_UNITC6L)
-        c6l_set_lna_en(lnaOn);
+    return c6l_set_lna_en(lnaOn);
 #else
 #if defined(ARCH_ESP32)
-        releasePinHold(lna_pin);
+    releasePinHold(lna_pin);
 #endif
-        digitalWrite(lna_pin, lnaOn ? lna_on_level : !lna_on_level);
+    digitalWrite(lna_pin, lnaOn ? lna_on_level : !lna_on_level);
+    return true;
 #endif
-    }
 }
 
 bool LoRaFEMInterface::addLnaAutoSample(int16_t rssiLnaOn, int16_t rssiLnaOff)

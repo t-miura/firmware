@@ -76,7 +76,7 @@ class RF95Interface : public RadioLibInterface
     virtual void setStandby() override;
 
     int16_t standbyForCarrierSense() override;
-    bool beginGfskCarrierSense(float targetDscBwKHz) override;
+    bool beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz) override;
     bool endGfskCarrierSense() override;
 
     /**

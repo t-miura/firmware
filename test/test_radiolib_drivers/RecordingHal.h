@@ -39,10 +39,12 @@ class RecordingHal : public RadioLibHal
         checks.clear();
         irqPin = RADIOLIB_NC;
         nowUs = 0;
+        delayMsAfterLastSpi = 0;
     }
 
     std::vector<std::vector<uint8_t>> transactions;
     std::vector<Reply> replies;
+    uint32_t delayMsAfterLastSpi = 0;
 
     // SX127x mode: no status byte, and with RADIOLIB_SPI_PARANOID RadioLib reads every register write
     // back, so writes are stored and reads answered from the store.
@@ -96,7 +98,11 @@ class RecordingHal : public RadioLibHal
     uint32_t digitalRead(uint32_t pin) override { return irqPin != RADIOLIB_NC && pin == irqPin; } // BUSY low, irqPin high
     void attachInterrupt(uint32_t, void (*)(void), uint32_t) override {}
     void detachInterrupt(uint32_t) override {}
-    void delay(RadioLibTime_t ms) override { nowUs += ms * 1000; }
+    void delay(RadioLibTime_t ms) override
+    {
+        nowUs += ms * 1000;
+        delayMsAfterLastSpi += ms;
+    }
     void delayMicroseconds(RadioLibTime_t us) override { nowUs += us; }
     // Advances on every read, so a RadioLib wait loop always reaches its timeout instead of spinning.
     RadioLibTime_t millis() override { return (nowUs += 1000) / 1000; }
@@ -110,6 +116,7 @@ class RecordingHal : public RadioLibHal
     void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override
     {
         transactions.emplace_back(out, out + len);
+        delayMsAfterLastSpi = 0;
         if (registerEcho) {
             echoRegisters(out, len, in);
             return;

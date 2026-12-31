@@ -1,11 +1,16 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 inline constexpr float UNIT_CHANNEL_BW_KHZ = 200.0f;
+inline constexpr float ARIB_T108_BAND_START_MHZ = 920.5f;
+inline constexpr float ARIB_T108_BAND_END_MHZ = 923.5f;
+inline constexpr float ARIB_T108_UNIT_BW_MHZ = 0.2f;
+inline constexpr uint8_t ARIB_T108_TOTAL_UNITS = 15; // ARIB STD-T108 unit channels 24..38 (920.5-923.5 MHz)
 
-// Matches RegionInfo::getSlotPlan() so carrier-sense width agrees with channel slot bonding.
+// ARIB STD-T108 §3.4.2(4): carrier-sense bandwidth must cover (200 * n) kHz for the bonded unit channels.
 constexpr float computeBondedCarrierSenseBwKHz(float loraBwKHz)
 {
     if (loraBwKHz <= 0.0f) {
@@ -13,6 +18,51 @@ constexpr float computeBondedCarrierSenseBwKHz(float loraBwKHz)
     }
     const uint32_t numUnits = static_cast<uint32_t>((loraBwKHz / UNIT_CHANNEL_BW_KHZ) * (1.0f - 1e-6f)) + 1;
     return static_cast<float>(numUnits) * UNIT_CHANNEL_BW_KHZ;
+}
+
+struct AribCarrierSenseWindow {
+    bool valid;
+    uint8_t firstUnit;   // 0-based index from 920.5 MHz (ARIB unit channel = 24 + firstUnit)
+    uint8_t numUnits;    // Contiguous 200 kHz unit channels overlapped by [txCenter - bw/2, txCenter + bw/2]
+    float centerFreqMHz; // Center of the contiguous ARIB unit-channel block to sense in G/FSK mode
+    float senseBwKHz;    // 200.0f * numUnits
+};
+
+// Map an arbitrary LoRa emission onto the ARIB STD-T108 §3.2.3 200 kHz unit-channel grid (920.5-923.5 MHz).
+inline AribCarrierSenseWindow computeAribCarrierSenseWindow(float txCenterMHz, float loraBwKHz, uint8_t maxUnits = 2)
+{
+    if (!std::isfinite(txCenterMHz) || !std::isfinite(loraBwKHz) || txCenterMHz <= 0.0f || loraBwKHz <= 0.0f || maxUnits == 0) {
+        return {false, 0, 0, 0.0f, 0.0f};
+    }
+    constexpr double kBandStart = 920.5;
+    constexpr double kBandEnd = 923.5;
+    constexpr double kUnitMHz = 0.2;
+    constexpr double kEdgeEpsMHz = 2e-4; // 200 Hz tolerance (>3 float ULPs at 923 MHz)
+
+    const double halfBwMHz = (static_cast<double>(loraBwKHz) / 1000.0) * 0.5;
+    const double lowEdge = static_cast<double>(txCenterMHz) - halfBwMHz;
+    const double highEdge = static_cast<double>(txCenterMHz) + halfBwMHz;
+    if (lowEdge < kBandStart - kEdgeEpsMHz || highEdge > kBandEnd + kEdgeEpsMHz) {
+        return {false, 0, 0, 0.0f, 0.0f};
+    }
+
+    int firstIdx = static_cast<int>(std::floor((lowEdge - kBandStart + kEdgeEpsMHz) / kUnitMHz));
+    int lastIdx = static_cast<int>(std::floor((highEdge - kBandStart - kEdgeEpsMHz) / kUnitMHz));
+    if (firstIdx < 0)
+        firstIdx = 0;
+    if (lastIdx < firstIdx)
+        lastIdx = firstIdx;
+    if (lastIdx >= static_cast<int>(ARIB_T108_TOTAL_UNITS)) {
+        return {false, 0, 0, 0.0f, 0.0f};
+    }
+
+    const uint8_t numUnits = static_cast<uint8_t>(lastIdx - firstIdx + 1);
+    const float centerMHz = static_cast<float>(kBandStart + 0.1 * static_cast<double>(firstIdx + lastIdx + 1));
+    const float senseBwKHz = static_cast<float>(numUnits) * UNIT_CHANNEL_BW_KHZ;
+    if (numUnits > maxUnits) {
+        return {false, static_cast<uint8_t>(firstIdx), numUnits, centerMHz, senseBwKHz};
+    }
+    return {true, static_cast<uint8_t>(firstIdx), numUnits, centerMHz, senseBwKHz};
 }
 
 struct GfskRxBwSelection {

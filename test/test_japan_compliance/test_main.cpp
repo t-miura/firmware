@@ -74,6 +74,7 @@ class MockRadioInterface : public RadioInterface
     uint32_t exitRearmTrueCount = 0;
     uint32_t exitRearmFalseCount = 0;
     uint32_t faultNotifyCount = 0;
+    float lastTargetCenterMHz = 0.0f;
     float lastTargetDscBwKHz = 0.0f;
     uint32_t samplesInCarrierSense = 0;
     uint32_t samplesOutsideCarrierSense = 0;
@@ -81,11 +82,15 @@ class MockRadioInterface : public RadioInterface
     bool reentrantCalled = false;
     bool reentrantResult = true;
 
-    void setBwForTest(float b) { bw = b; }
+    MockRadioInterface() { savedFreq = 920.625f; }
 
-    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
+    void setBwForTest(float b) { bw = b; }
+    void setFreqForTest(float f) { savedFreq = f; }
+
+    bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr) override
     {
         enterCarrierSenseCount++;
+        lastTargetCenterMHz = centerFreqMHz;
         lastTargetDscBwKHz = targetDscBwKHz;
         if (!enterCarrierSenseReturn) {
             if (outFault)
@@ -176,6 +181,7 @@ class TestSimRadio : public SimRadio
     uint32_t exitRearmFalseCount = 0;
     uint32_t channelActiveCount = 0;
     uint32_t rssiCount = 0;
+    float lastTargetCenterMHz = 0.0f;
     float lastTargetBwKHz = 0.0f;
     bool fakeChannelActive = false;
     int16_t rssiToReturn = -120;
@@ -189,13 +195,14 @@ class TestSimRadio : public SimRadio
         return fakeChannelActive || SimRadio::isChannelActive();
     }
 
-    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
+    bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr) override
     {
         enterCount++;
+        lastTargetCenterMHz = centerFreqMHz;
         lastTargetBwKHz = targetDscBwKHz;
         if (eventLog)
             eventLog->push_back("enterCarrierSense");
-        return SimRadio::enterCarrierSense(targetDscBwKHz, outFault);
+        return SimRadio::enterCarrierSense(centerFreqMHz, targetDscBwKHz, outFault);
     }
 
     bool exitCarrierSense(bool rearmRx = true) override
@@ -1314,10 +1321,10 @@ void test_carrier_sense_guard_balance_and_target_bw(void)
         TEST_ASSERT_EQUAL_UINT32(0, radio.samplesOutsideCarrierSense);
     }
 
-    // 3. No valid RSSI sample (500 kHz -> 600 kHz bonded) with rearmRxOnClear=false: must still call exitCarrierSense(true)
+    // 3. No valid RSSI sample (250 kHz -> 400 kHz bonded) with rearmRxOnClear=false: must still call exitCarrierSense(true)
     {
         MockRadioInterface radio;
-        radio.setBwForTest(500.0f);
+        radio.setBwForTest(250.0f);
         radio.rssiToReturn = -706; // RADIOLIB_ERR_INVALID_RSSI / driver error
         Time::setTestMillis(3000);
         TEST_ASSERT_FALSE(hook.performCarrierSense(&radio, false));
@@ -1326,8 +1333,22 @@ void test_carrier_sense_guard_balance_and_target_bw(void)
         TEST_ASSERT_EQUAL_UINT32(1, radio.exitRearmTrueCount);
         TEST_ASSERT_EQUAL_UINT32(0, radio.exitRearmFalseCount);
         TEST_ASSERT_TRUE(radio.lastExitRearmRx);
-        TEST_ASSERT_FLOAT_WITHIN(0.01f, 600.0f, radio.lastTargetDscBwKHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 400.0f, radio.lastTargetDscBwKHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.700f, radio.lastTargetCenterMHz);
         TEST_ASSERT_FALSE(radio.inCarrierSenseMode);
+    }
+
+    // 3b. >250 kHz (500 kHz -> 3 ARIB unit channels) must fail closed before entering carrier sense
+    {
+        MockRadioInterface radio;
+        radio.setFreqForTest(922.6f);
+        radio.setBwForTest(500.0f);
+        radio.rssiToReturn = -100;
+        Time::setTestMillis(3500);
+        TEST_ASSERT_FALSE(hook.performCarrierSense(&radio, false));
+        TEST_ASSERT_EQUAL_UINT32(0, radio.enterCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(0, radio.exitCarrierSenseCount);
+        TEST_ASSERT_EQUAL_UINT32(0, radio.sampleCount);
     }
 
     // 4. enterCarrierSense() failure: beforeTransmit() does not touch RF; checkCarrierSense() skips exitCarrierSense(),
@@ -1559,11 +1580,11 @@ void test_deterministic_tail_hook_ordering(void)
     {
       public:
         std::vector<std::string> *trace = nullptr;
-        bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
+        bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr) override
         {
             if (trace)
                 trace->push_back("japan:enterCS");
-            return MockRadioInterface::enterCarrierSense(targetDscBwKHz, outFault);
+            return MockRadioInterface::enterCarrierSense(centerFreqMHz, targetDscBwKHz, outFault);
         }
     };
 
@@ -1828,6 +1849,174 @@ void test_carrier_sense_fault_escalation_and_double_failure_abort(void)
         }
         TEST_ASSERT_EQUAL_UINT32(1, radio.faultNotifyCount);
     }
+
+    // 5. Failed exitCarrierSense(true) on a BUSY scan must NOT reset consecutiveCsFaults; 3 consecutive restore failures
+    //    must escalate to notifyCarrierSenseFault().
+    {
+        hook.reset();
+        MockRadioInterface radio;
+        radio.rssiToReturn = -70; // busy (>= -80 dBm)
+        radio.exitCarrierSenseReturn = false;
+        for (uint8_t i = 0; i < JapanTxHook::MAX_CONSECUTIVE_CS_FAULTS - 1; ++i) {
+            Time::setTestMillis(80000 + i * 5000);
+            TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+            TEST_ASSERT_EQUAL_UINT8(i + 1, hook.getConsecutiveCsFaults());
+            TEST_ASSERT_EQUAL_UINT32(0, radio.faultNotifyCount);
+        }
+        Time::setTestMillis(95000);
+        TEST_ASSERT_EQUAL_INT(RadioTxHook::PRETX_DEFER, hook.checkCarrierSense(&radio, &pkt));
+        TEST_ASSERT_EQUAL_UINT32(1, radio.faultNotifyCount);
+        TEST_ASSERT_EQUAL_UINT8(0, hook.getConsecutiveCsFaults());
+    }
+}
+
+// ARIB STD-T108 §3.2.3/§3.4.2 200 kHz unit-channel carrier-sense window mapping and JP <=250 kHz / <=2-unit enforcement.
+void test_arib_carrier_sense_window_and_jp_config_caps(void)
+{
+    // 1. Pre-#11559 unrastered 125 kHz slot 1 (920.5625 MHz -> [920.5000, 920.6250]): unit 0, center 920.600 MHz, 200 kHz.
+    {
+        const AribCarrierSenseWindow w = computeAribCarrierSenseWindow(920.5625f, 125.0f, 2);
+        TEST_ASSERT_TRUE(w.valid);
+        TEST_ASSERT_EQUAL_UINT8(0, w.firstUnit);
+        TEST_ASSERT_EQUAL_UINT8(1, w.numUnits);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, 920.600f, w.centerFreqMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 200.0f, w.senseBwKHz);
+    }
+
+    // 2. Pre-#11559 unrastered 125 kHz slot 2 (920.6875 MHz -> [920.6250, 920.7500]): straddles units 0+1 -> 920.700 MHz, 400
+    // kHz.
+    {
+        const AribCarrierSenseWindow w = computeAribCarrierSenseWindow(920.6875f, 125.0f, 2);
+        TEST_ASSERT_TRUE(w.valid);
+        TEST_ASSERT_EQUAL_UINT8(0, w.firstUnit);
+        TEST_ASSERT_EQUAL_UINT8(2, w.numUnits);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, 920.700f, w.centerFreqMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 400.0f, w.senseBwKHz);
+    }
+
+    // 3. Pre-#11559 250 kHz slot 1 (920.625 MHz -> [920.500, 920.750]): units 0+1 -> 920.700 MHz, 400 kHz.
+    {
+        const AribCarrierSenseWindow w = computeAribCarrierSenseWindow(920.625f, 250.0f, 2);
+        TEST_ASSERT_TRUE(w.valid);
+        TEST_ASSERT_EQUAL_UINT8(0, w.firstUnit);
+        TEST_ASSERT_EQUAL_UINT8(2, w.numUnits);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, 920.700f, w.centerFreqMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 400.0f, w.senseBwKHz);
+    }
+
+    // 4. Aligned 125 kHz at 923.0 MHz (unit 12 / ARIB ch 36): 1 unit, center 923.000 MHz, 200 kHz.
+    {
+        const AribCarrierSenseWindow w = computeAribCarrierSenseWindow(923.0f, 125.0f, 2);
+        TEST_ASSERT_TRUE(w.valid);
+        TEST_ASSERT_EQUAL_UINT8(12, w.firstUnit);
+        TEST_ASSERT_EQUAL_UINT8(1, w.numUnits);
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, 923.000f, w.centerFreqMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 200.0f, w.senseBwKHz);
+    }
+
+    // 5. Off-grid 250 kHz at 923.0 MHz ([922.875, 923.125]) spans 3 units (11..13) -> rejected.
+    {
+        const AribCarrierSenseWindow w = computeAribCarrierSenseWindow(923.0f, 250.0f, 2);
+        TEST_ASSERT_FALSE(w.valid);
+        TEST_ASSERT_EQUAL_UINT8(3, w.numUnits);
+    }
+
+    // 6. 500 kHz emission (3 units) and out-of-band frequencies -> rejected.
+    TEST_ASSERT_FALSE(computeAribCarrierSenseWindow(922.6f, 500.0f, 2).valid);
+    TEST_ASSERT_FALSE(computeAribCarrierSenseWindow(920.45f, 125.0f, 2).valid);
+    TEST_ASSERT_FALSE(computeAribCarrierSenseWindow(923.48f, 125.0f, 2).valid);
+
+    // 7. JapanTxHook passes unit-channel center (920.600 MHz, 200 kHz) even when LoRa is tuned to 920.5625 MHz.
+    {
+        setRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+        JapanTxHook hook;
+        MockRadioInterface radio;
+        radio.setFreqForTest(920.5625f);
+        radio.setBwForTest(125.0f);
+        radio.rssiToReturn = -95;
+        Time::setTestMillis(100000);
+        TEST_ASSERT_TRUE(hook.performCarrierSense(&radio, false));
+        TEST_ASSERT_FLOAT_WITHIN(0.0005f, 920.600f, radio.lastTargetCenterMHz);
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 200.0f, radio.lastTargetDscBwKHz);
+    }
+
+    // 8. JP disallows *_TURBO (500 kHz) presets and custom >250 kHz, and rejects 3-unit override_frequency.
+    for (auto turbo : {meshtastic_Config_LoRaConfig_ModemPreset_SHORT_TURBO, meshtastic_Config_LoRaConfig_ModemPreset_LONG_TURBO,
+                       meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_TURBO}) {
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = turbo;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
+    }
+    {
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = false;
+        cfg.bandwidth = 500;
+        cfg.spread_factor = 7;
+        cfg.coding_rate = 5;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_TRUE(cfg.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
+    }
+    {
+        // 923.0 MHz @ 250 kHz (SHORT_FAST) spans 3 units -> rejected & override cleared.
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_SHORT_FAST;
+        cfg.override_frequency = 923.0f;
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+        RadioInterface::clampConfigLora(cfg);
+        TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, cfg.override_frequency);
+    }
+    {
+        // 923.0 MHz @ 125 kHz (LITE_FAST) sits cleanly inside unit 12 -> accepted.
+        meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+        cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        cfg.use_preset = true;
+        cfg.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
+        cfg.override_frequency = 923.0f;
+        TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+    }
+}
+
+// #12446: Static JapanTxHook storage with link/unlink must stay safe when a Head hook unlinks JP during packetReleased().
+void test_static_japan_hook_unlink_during_packet_released_traversal(void)
+{
+    class RegionSwitchingHeadHook : public RadioTxHook
+    {
+      public:
+        bool switched = false;
+        RegionSwitchingHeadHook() : RadioTxHook(HookOrder::Head) {}
+        void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *) override
+        {
+            if (iface) {
+                config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+                iface->reconfigure();
+                switched = true;
+            }
+        }
+    };
+
+    MockRadioInterface radio;
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+    radio.reconfigure();
+    TEST_ASSERT_NOT_NULL(japanTxHook);
+    TEST_ASSERT_EQUAL_UINT8(1, RadioTxHooks::getCarrierSenseHookCount());
+
+    RegionSwitchingHeadHook headHook;
+    meshtastic_MeshPacket pkt = meshtastic_MeshPacket_init_zero;
+    pkt.id = 0xA399;
+    RadioTxHooks::packetReleased(&radio, &pkt);
+
+    TEST_ASSERT_TRUE(headHook.switched);
+    TEST_ASSERT_NULL(japanTxHook);
+    TEST_ASSERT_EQUAL_UINT8(0, RadioTxHooks::getCarrierSenseHookCount());
 }
 
 #if ARCH_PORTDUINO
@@ -2241,7 +2430,8 @@ void test_giteki_m5stack_1unit_and_non_contiguous_bacl_mask(void)
         TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(3), 500.0f, m5Bacl, jp->bandSplitMHz));
         TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(4), 500.0f, m5Bacl, jp->bandSplitMHz));
 
-        // 500 kHz override_frequency: ONLY 922.6, 922.8, 923.0, 923.2 MHz allowed
+        // 500 kHz Giteki range check still matches BACL table (922.6/922.8/923.0/923.2),
+        // while RadioInterface rejects and clamps >250 kHz to LITE_FAST under the single-window LBT cap.
         for (float okFreq : {922.6f, 922.8f, 923.0f, 923.2f}) {
             TEST_ASSERT_TRUE(JapanRegulatory::isFrequencyRangeAllowed(okFreq, 500.0f, m5Bacl, jp->bandSplitMHz));
             meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
@@ -2251,7 +2441,10 @@ void test_giteki_m5stack_1unit_and_non_contiguous_bacl_mask(void)
             cfg.spread_factor = 7;
             cfg.coding_rate = 5;
             cfg.override_frequency = okFreq;
-            TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+            TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+            RadioInterface::clampConfigLora(cfg);
+            TEST_ASSERT_TRUE(cfg.use_preset);
+            TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
         }
 
         // Reject 922.0 (spills below 921.9), 922.2 & 922.4 (straddle 922.3 split), 923.4 (spills above 923.5),
@@ -2268,30 +2461,19 @@ void test_giteki_m5stack_1unit_and_non_contiguous_bacl_mask(void)
             TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
         }
 
-        // 500 kHz slot clamping: Slots 1..3 clamp to Slot 4 (922.6 MHz), Slots 4 & 5 stay pinned
-        for (uint32_t badSlot = 1; badSlot <= 3; badSlot++) {
+        // Custom 500 kHz clamps back to LITE_FAST regardless of slot (single-window LBT <= 250 kHz).
+        for (uint32_t slot = 1; slot <= 5; slot++) {
             meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
             cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
             cfg.use_preset = false;
             cfg.bandwidth = 500;
             cfg.spread_factor = 7;
             cfg.coding_rate = 5;
-            cfg.channel_num = badSlot;
+            cfg.channel_num = slot;
             TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
             RadioInterface::clampConfigLora(cfg);
-            TEST_ASSERT_FALSE(cfg.use_preset);
-            TEST_ASSERT_EQUAL_UINT16(500, cfg.bandwidth);
-            TEST_ASSERT_EQUAL_UINT32(4, cfg.channel_num);
-        }
-        for (uint32_t okSlot : {uint32_t(4), uint32_t(5)}) {
-            meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
-            cfg.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
-            cfg.use_preset = false;
-            cfg.bandwidth = 500;
-            cfg.spread_factor = 7;
-            cfg.coding_rate = 5;
-            cfg.channel_num = okSlot;
-            TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+            TEST_ASSERT_TRUE(cfg.use_preset);
+            TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, cfg.modem_preset);
         }
     }
 }
@@ -2760,36 +2942,28 @@ void test_giteki_tx_power_apply_modem_and_limit_power(void)
         radio.limitPowerPublic(22);
         TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
 
-        // Switching to custom 500 kHz (Slot 4 = 922.6 MHz) dynamically resolves tx_power=0 -> 1 dBm
+        // Custom 500 kHz is clamped back to LITE_FAST (125 kHz -> 6 dBm) under the single-window LBT <= 250 kHz cap.
         config.lora.use_preset = false;
         config.lora.bandwidth = 500;
         config.lora.spread_factor = 7;
         config.lora.coding_rate = 5;
         config.lora.channel_num = 4;
         radio.reconfigure();
+        TEST_ASSERT_TRUE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
         TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
-        TEST_ASSERT_EQUAL_INT8(1, radio.getPower());
+        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
         radio.limitPowerPublic(22);
-        TEST_ASSERT_EQUAL_INT8(1, radio.getPower());
+        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
 
-        // Switching back to 125 kHz LITE_FAST restores 6 dBm automatically without sticking at 1 dBm
+        // Explicit tx_power = 10 on LITE_FAST clamps down to 1-unit limit (6 dBm)
         config.lora.use_preset = true;
         config.lora.modem_preset = meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST;
         config.lora.channel_num = 0;
+        config.lora.tx_power = 10;
         radio.reconfigure();
-        TEST_ASSERT_EQUAL_INT8(0, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
         TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
-        radio.limitPowerPublic(22);
-        TEST_ASSERT_EQUAL_INT8(6, radio.getPower());
-
-        // Explicit tx_power = 6 on custom 500 kHz clamps down to 1 dBm
-        config.lora.use_preset = false;
-        config.lora.bandwidth = 500;
-        config.lora.channel_num = 4;
-        config.lora.tx_power = 6;
-        radio.reconfigure();
-        TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
-        TEST_ASSERT_EQUAL_INT8(1, radio.getPower());
     }
 
     // 2. Wio-LR2021 round trip (125 <-> 250 <-> 125 <-> 250 kHz) with tx_power = 0 tracks 2 <-> 10 dBm cleanly
@@ -3047,6 +3221,8 @@ void setup()
     RUN_TEST(test_persistent_pause_across_mesh_beacon_region_switches);
     RUN_TEST(test_persistent_pause_and_backoff_half_range_wrap_no_multiday_stall);
     RUN_TEST(test_carrier_sense_fault_escalation_and_double_failure_abort);
+    RUN_TEST(test_arib_carrier_sense_window_and_jp_config_caps);
+    RUN_TEST(test_static_japan_hook_unlink_during_packet_released_traversal);
 #if ARCH_PORTDUINO
     RUN_TEST(test_simradio_non_jp_isolation);
     RUN_TEST(test_simradio_jp_tx_pipeline_ordering);

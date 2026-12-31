@@ -575,7 +575,18 @@ static void test_applyModemConfig_JP_aribUnitChannelGrid()
         TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, testRadio->getFreq());
     }
 
-    // Custom 500 kHz (500 kHz presets are retired on JP): 3 lower slots (920.8, 921.4, 922.0) + 2 upper slots (922.6, 923.2).
+    // 500 kHz SlotPlan math keeps 3 lower slots (920.8, 921.4, 922.0) + 2 upper slots (922.6, 923.2),
+    // while applyModemConfig() clamps custom 500 kHz to LITE_FAST (125 kHz) under the <=250 kHz LBT cap.
+    {
+        const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+        TEST_ASSERT_NOT_NULL(jp);
+        const RegionInfo::SlotPlan plan500 = jp->getSlotPlan(500.0f);
+        TEST_ASSERT_EQUAL_UINT32(5, plan500.count);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, plan500.centerFreq(0));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.000f, plan500.centerFreq(2));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.600f, plan500.centerFreq(3));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.200f, plan500.centerFreq(4));
+    }
     config.lora = meshtastic_Config_LoRaConfig_init_zero;
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
     config.lora.use_preset = false;
@@ -584,19 +595,10 @@ static void test_applyModemConfig_JP_aribUnitChannelGrid()
     config.lora.coding_rate = 5;
     config.lora.channel_num = 1;
     testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, testRadio->getFreq());
-
-    config.lora.channel_num = 3;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.000f, testRadio->getFreq());
-
-    config.lora.channel_num = 4;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.600f, testRadio->getFreq());
-
-    config.lora.channel_num = 5;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.200f, testRadio->getFreq());
+    TEST_ASSERT_TRUE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 125.0f, testRadio->getBw());
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, testRadio->getFreq());
 
     // Retired SHORT_TURBO clamps to LITE_FAST (125 kHz), so slot 1 tunes 920.600 MHz rather than 500 kHz's 920.800 MHz.
     config.lora = meshtastic_Config_LoRaConfig_init_zero;
@@ -2434,7 +2436,7 @@ static void test_jpGiteki_customModeBootClampPersistsToDisk()
     TEST_ASSERT_TRUE(diskCfg.lora.use_preset);
 }
 
-static void test_jpGiteki_custom500kHzPreservedAndClampsUnpinnedSlotToSlot4()
+static void test_jpGiteki_custom500kHzClampedAndCustom250kHzPinsToSlot5()
 {
     const JapanRegulatory::GitekiLimits m5Bacl = {
         921.9f,
@@ -2466,19 +2468,40 @@ static void test_jpGiteki_custom500kHzPreservedAndClampsUnpinnedSlotToSlot4()
     TEST_ASSERT_FALSE(
         JapanRegulatory::isFrequencyRangeAllowed(plan500.centerFreq(unpinnedSlot - 1), 500.0f, m5Bacl, jp->bandSplitMHz));
 
+    // 1. Custom 500 kHz exceeds the <=250 kHz single-window LBT cap and clamps to LITE_FAST even on m5Bacl.
     TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(probe));
     RadioInterface::clampConfigLora(probe);
+    TEST_ASSERT_TRUE(probe.use_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, probe.modem_preset);
 
-    TEST_ASSERT_FALSE_MESSAGE(probe.use_preset, "custom 500 kHz mode must be preserved when valid slot exists");
-    TEST_ASSERT_EQUAL_UINT16(500, probe.bandwidth);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(4, probe.channel_num, "unpinned 500 kHz must pin to first valid Slot 4 (922.6 MHz)");
-    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(probe));
+    // 2. On a partial-band 250 kHz Giteki limit ([922.3, 923.5], Slots 5..7 valid), custom 250 kHz unpinned mode
+    //    is preserved and pinned to Slot 5 (922.5 MHz).
+    {
+        const JapanRegulatory::GitekiLimits upper250 = {922.3f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+        JapanRegulatory::ScopedTestGitekiLimits upperScope(upper250);
 
-    testRadio->reconfigure();
-    config.lora = probe;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.600f, testRadio->getFreq());
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 500.0f, testRadio->getBw());
+        meshtastic_Config_LoRaConfig custom250 = meshtastic_Config_LoRaConfig_init_zero;
+        custom250.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
+        custom250.use_preset = false;
+        custom250.bandwidth = 250;
+        custom250.spread_factor = 7;
+        custom250.coding_rate = 5;
+        custom250.channel_num = 0;
+
+        TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(custom250));
+        RadioInterface::clampConfigLora(custom250);
+
+        TEST_ASSERT_FALSE_MESSAGE(custom250.use_preset, "custom 250 kHz mode must be preserved when valid slot exists");
+        TEST_ASSERT_EQUAL_UINT16(250, custom250.bandwidth);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(5, custom250.channel_num, "unpinned 250 kHz must pin to first valid Slot 5 (922.5 MHz)");
+        TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(custom250));
+
+        testRadio->reconfigure();
+        config.lora = custom250;
+        testRadio->reconfigure();
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.500f, testRadio->getFreq());
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 250.0f, testRadio->getBw());
+    }
 }
 
 static void test_jpGiteki_initDefaultLoraConfig_and_regionPresetMap()
@@ -2795,26 +2818,48 @@ static void test_jpGiteki_txPowerBootClampPersistsToDisk()
         TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
     }
 
-    // 3. Bandwidth switch from 125 kHz @ tx_power=6 to custom 500 kHz (1 dBm limit on C6L): clamps tx_power 6 -> 1.
+    // 3a. Persisted custom 500 kHz clamps back to LITE_FAST on boot under the <=250 kHz LBT cap.
     config.lora.use_preset = false;
     config.lora.bandwidth = 500;
     config.lora.spread_factor = 7;
     config.lora.coding_rate = 5;
-    config.lora.channel_num = 4; // 922.6 MHz, valid 500 kHz slot on C6L
+    config.lora.channel_num = 4;
     config.lora.tx_power = 6;
     TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
 
     dbScope.reboot();
-    TEST_ASSERT_FALSE_MESSAGE(config.lora.use_preset, "valid custom 500 kHz mode must be preserved");
-    TEST_ASSERT_EQUAL_UINT16(500, config.lora.bandwidth);
-    TEST_ASSERT_EQUAL_UINT32(4, config.lora.channel_num);
-    TEST_ASSERT_EQUAL_INT8_MESSAGE(1, config.lora.tx_power, "500 kHz (3-unit) limit must clamp tx_power from 6 down to 1 dBm");
+    TEST_ASSERT_TRUE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_EQUAL_INT8(6, config.lora.tx_power);
 
-    meshtastic_LocalConfig diskCfg = meshtastic_LocalConfig_init_zero;
-    TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
-                      nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
-                                        &meshtastic_LocalConfig_msg, &diskCfg));
-    TEST_ASSERT_EQUAL_INT8(1, diskCfg.lora.tx_power);
+    // 3b. Bandwidth switch from 125 kHz @ tx_power=6 to custom 250 kHz (1 dBm 2-unit cap): clamps tx_power 6 -> 1 on boot.
+    {
+        JapanRegulatory::GitekiLimits twoUnit = {920.5f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+        twoUnit.maxTxPower1UnitDbm = 6;
+        twoUnit.maxTxPower2UnitDbm = 1;
+        JapanRegulatory::ScopedTestGitekiLimits twoUnitScope(twoUnit);
+
+        config.lora.use_preset = false;
+        config.lora.bandwidth = 250;
+        config.lora.spread_factor = 7;
+        config.lora.coding_rate = 5;
+        config.lora.channel_num = 6; // 922.6 MHz, valid 250 kHz slot
+        config.lora.tx_power = 6;
+        TEST_ASSERT_TRUE(nodeDB->saveToDisk(SEGMENT_CONFIG));
+
+        dbScope.reboot();
+        TEST_ASSERT_FALSE_MESSAGE(config.lora.use_preset, "valid custom 250 kHz mode must be preserved");
+        TEST_ASSERT_EQUAL_UINT16(250, config.lora.bandwidth);
+        TEST_ASSERT_EQUAL_UINT32(6, config.lora.channel_num);
+        TEST_ASSERT_EQUAL_INT8_MESSAGE(1, config.lora.tx_power,
+                                       "250 kHz (2-unit) limit must clamp tx_power from 6 down to 1 dBm");
+
+        meshtastic_LocalConfig diskCfg = meshtastic_LocalConfig_init_zero;
+        TEST_ASSERT_EQUAL(LoadFileResult::LOAD_SUCCESS,
+                          nodeDB->loadProto(configFileName, meshtastic_LocalConfig_size, sizeof(meshtastic_LocalConfig),
+                                            &meshtastic_LocalConfig_msg, &diskCfg));
+        TEST_ASSERT_EQUAL_INT8(1, diskCfg.lora.tx_power);
+    }
 }
 
 static void test_jpGiteki_txPowerInitDefaultAndRdefPowerLimitUnmodified()
@@ -3044,7 +3089,7 @@ void setup()
     RUN_TEST(test_preambleHoldPeekable_aHeaderEndsThePeekForTheWholeHold);
     RUN_TEST(test_preambleHoldPeekable_aNewHoldForgetsTheOldHeader);
     RUN_TEST(test_jpGiteki_customModeBootClampPersistsToDisk);
-    RUN_TEST(test_jpGiteki_custom500kHzPreservedAndClampsUnpinnedSlotToSlot4);
+    RUN_TEST(test_jpGiteki_custom500kHzClampedAndCustom250kHzPinsToSlot5);
     RUN_TEST(test_jpGiteki_initDefaultLoraConfig_and_regionPresetMap);
     RUN_TEST(test_jpGiteki_rdefSplitCalculationsInvariantAcrossLimits);
     RUN_TEST(test_jpGiteki_customSub62_5kHz_maskVsBwMax_and_notifications);
