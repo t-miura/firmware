@@ -548,7 +548,18 @@ static void test_applyModemConfig_JP_aribUnitChannelGrid()
         TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, testRadio->getFreq());
     }
 
-    // Custom 500 kHz (500 kHz presets are retired on JP): 3 lower slots (920.8, 921.4, 922.0) + 2 upper slots (922.6, 923.2).
+    // 500 kHz SlotPlan math keeps 3 lower slots (920.8, 921.4, 922.0) + 2 upper slots (922.6, 923.2),
+    // while applyModemConfig() clamps custom 500 kHz to LITE_FAST (125 kHz) under the <=250 kHz LBT cap.
+    {
+        const RegionInfo *jp = getRegion(meshtastic_Config_LoRaConfig_RegionCode_JP);
+        TEST_ASSERT_NOT_NULL(jp);
+        const RegionInfo::SlotPlan plan500 = jp->getSlotPlan(500.0f);
+        TEST_ASSERT_EQUAL_UINT32(5, plan500.count);
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, plan500.centerFreq(0));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.000f, plan500.centerFreq(2));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.600f, plan500.centerFreq(3));
+        TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.200f, plan500.centerFreq(4));
+    }
     config.lora = meshtastic_Config_LoRaConfig_init_zero;
     config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_JP;
     config.lora.use_preset = false;
@@ -557,19 +568,10 @@ static void test_applyModemConfig_JP_aribUnitChannelGrid()
     config.lora.coding_rate = 5;
     config.lora.channel_num = 1;
     testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 920.800f, testRadio->getFreq());
-
-    config.lora.channel_num = 3;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.000f, testRadio->getFreq());
-
-    config.lora.channel_num = 4;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 922.600f, testRadio->getFreq());
-
-    config.lora.channel_num = 5;
-    testRadio->reconfigure();
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.200f, testRadio->getFreq());
+    TEST_ASSERT_TRUE(config.lora.use_preset);
+    TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST, config.lora.modem_preset);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 125.0f, testRadio->getBw());
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 923.000f, testRadio->getFreq());
 
     // Retired SHORT_TURBO clamps to LITE_FAST (125 kHz), so slot 1 tunes 920.600 MHz rather than 500 kHz's 920.800 MHz.
     config.lora = meshtastic_Config_LoRaConfig_init_zero;

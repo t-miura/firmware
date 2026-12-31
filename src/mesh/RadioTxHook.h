@@ -15,14 +15,18 @@ class RadioTxHook
 {
     friend class RadioTxHooks;
 
+  public:
+    enum class HookOrder : uint8_t { Head, Tail };
+
+  private:
     RadioTxHook *nextHook = nullptr;
+    const HookOrder hookOrder;
     const bool carrierSenseHook;
+    bool linked = false;
     static RadioTxHook *hookList;
     static uint8_t carrierSenseHookCount;
 
   public:
-    enum class HookOrder : uint8_t { Head, Tail };
-
     /// What the driver should do with the packet at the head of the TX queue.
     enum PreTxAction {
         PRETX_SEND,  ///< nothing pending, transmit as usual
@@ -32,6 +36,10 @@ class RadioTxHook
 
     explicit RadioTxHook(HookOrder order = HookOrder::Head, bool isCarrierSense = false);
     virtual ~RadioTxHook();
+
+    void linkHook();
+    void unlinkHook();
+    bool isLinked() const { return linked; }
 
     /// The driver is about to transmit p (NULL when the queue is empty): set up any state it needs.
     virtual PreTxAction beforeTransmit(RadioInterface *iface, meshtastic_MeshPacket *p) { return PRETX_SEND; }

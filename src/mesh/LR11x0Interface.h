@@ -116,7 +116,7 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     virtual void setStandby() override;
 
     int16_t standbyForCarrierSense() override;
-    bool beginGfskCarrierSense(float targetDscBwKHz) override;
+    bool beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz) override;
     bool endGfskCarrierSense() override;
 
     uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
@@ -133,7 +133,7 @@ template <class T> class LR11x0Interface : public RadioLibInterface
 
   private:
     /** Program all modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
-    int16_t programModemParams();
+    int16_t programModemParams(bool strictRxGain = false);
     /// setOutputPower() on the PA the board needs; LR11X0_FORCE_HP_PA forces the sub-GHz high-power PA.
     int16_t applyOutputPower();
 

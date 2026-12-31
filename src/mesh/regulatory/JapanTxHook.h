@@ -22,6 +22,9 @@ class JapanTxHook : public RadioTxHook
     static constexpr int16_t RSSI_VALID_MIN = -192;
     static constexpr int16_t RSSI_INVALID_DRIVER_ERROR = -706;
     static constexpr uint8_t MAX_CONSECUTIVE_CS_FAULTS = 3;
+    // ARIB STD-T108 §3.4.2(4) simultaneous carrier sense caps JP TX at <=250 kHz (<=2 unit channels / <=400 kHz).
+    static constexpr float MAX_TX_BW_KHZ = 250.0f;
+    static constexpr uint8_t MAX_CARRIER_SENSE_UNITS = 2;
 
     JapanTxHook();
     virtual ~JapanTxHook();
@@ -52,6 +55,8 @@ class JapanTxHook : public RadioTxHook
     uint32_t getBusyCount() const { return busyCount; }
     uint8_t getConsecutiveCsFaults() const { return consecutiveCsFaults; }
     void resetBusyCount() { busyCount = 0; }
+    void onAttach();
+    void resetTransientState();
     void reset();
 
   private:

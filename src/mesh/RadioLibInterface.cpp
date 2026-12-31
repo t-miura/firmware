@@ -1726,20 +1726,7 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
 
 bool RadioLibInterface::reconfigure()
 {
-    lastLoggedClampedCsBwKHz = 0.0f;
     return RadioInterface::reconfigure();
-}
-
-bool RadioLibInterface::shouldLogCarrierSenseBwClamp(bool clamped, float targetDscBwKHz)
-{
-    if (!clamped) {
-        lastLoggedClampedCsBwKHz = 0.0f;
-        return false;
-    }
-    if (lastLoggedClampedCsBwKHz == targetDscBwKHz)
-        return false;
-    lastLoggedClampedCsBwKHz = targetDscBwKHz;
-    return true;
 }
 
 void RadioLibInterface::notifyCarrierSenseFault()
@@ -1751,7 +1738,7 @@ void RadioLibInterface::notifyCarrierSenseFault()
     }
 }
 
-bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz, bool *outFault)
+bool RadioLibInterface::enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault)
 {
     if (outFault)
         *outFault = false;
@@ -1798,13 +1785,15 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz, bool *outFault)
     }
 
     inCarrierSense = true;
-    if (!beginGfskCarrierSense(targetDscBwKHz)) {
+    auto abortCarrierSenseEntry = [&]() {
         if (outFault)
             *outFault = true;
         const bool restored = endGfskCarrierSense();
 #if HAS_LORA_FEM
         if (loraFEMInterface.isLnaCanControl()) {
-            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+            if (!loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+                LOG_WARN("JP LBT: failed to restore FEM LNA after carrier-sense abort");
+            }
         }
         femLnaBypassedForCs = false;
 #endif
@@ -1822,13 +1811,20 @@ bool RadioLibInterface::enterCarrierSense(float targetDscBwKHz, bool *outFault)
             carrierSenseSeqHeld = false;
         }
         return false;
+    };
+
+    if (!beginGfskCarrierSense(centerFreqMHz, targetDscBwKHz)) {
+        return abortCarrierSenseEntry();
     }
 
     uint32_t lnaSettleUs = 0;
 #if HAS_LORA_FEM
     if (loraFEMInterface.isLnaCanControl()) {
         // Bypass FEM LNA after beginGfskCarrierSense() because setTransmitEnable(false) re-enables LNA via setRxModeEnable().
-        loraFEMInterface.setRxLnaPath(false);
+        if (!loraFEMInterface.setRxLnaPath(false)) {
+            LOG_WARN("JP LBT: failed to bypass FEM LNA for carrier sense");
+            return abortCarrierSenseEntry();
+        }
         femLnaBypassedForCs = true;
         lnaSettleUs = loraFEMInterface.getLnaSettleUs();
     }
@@ -1849,7 +1845,9 @@ bool RadioLibInterface::exitCarrierSense(bool rearmRx)
     if (!restored) {
 #if HAS_LORA_FEM
         if (loraFEMInterface.isLnaCanControl()) {
-            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+            if (!loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+                LOG_WARN("JP LBT: failed to restore FEM LNA after carrier-sense failure");
+            }
         }
         femLnaBypassedForCs = false;
 #endif
@@ -1866,7 +1864,9 @@ bool RadioLibInterface::exitCarrierSense(bool rearmRx)
 #if HAS_LORA_FEM
     if (rearmRx || loraFEMInterface.isLnaI2cControlled()) {
         if (loraFEMInterface.isLnaCanControl()) {
-            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+            if (!loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+                LOG_WARN("JP LBT: failed to restore FEM LNA after carrier sense");
+            }
         }
         femLnaBypassedForCs = false;
     }

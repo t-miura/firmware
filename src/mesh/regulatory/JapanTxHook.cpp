@@ -8,31 +8,52 @@
 #include <cstdint>
 
 JapanTxHook *japanTxHook = nullptr;
-// Persist mandatory 50ms post-TX pause across dynamic hook recreations (e.g. MeshBeacon region switches).
+// Persist mandatory 50ms post-TX pause across region switches (e.g. MeshBeacon).
 static uint32_t lastTxEndTime = 0;
 static bool pauseArmed = false;
 
 void initJapanTxHook()
 {
-    bool shouldBeActive = JapanTxHook::isJapanRegion();
-    if (shouldBeActive && !japanTxHook)
-        japanTxHook = new JapanTxHook();
-    else if (!shouldBeActive && japanTxHook) {
-        delete japanTxHook;
+    if (JapanTxHook::isJapanRegion()) {
+        static JapanTxHook instance;
+        if (!japanTxHook) {
+            instance.onAttach();
+            instance.linkHook();
+            japanTxHook = &instance;
+        }
+    } else if (japanTxHook) {
+        japanTxHook->unlinkHook();
+        japanTxHook->resetTransientState();
         japanTxHook = nullptr;
     }
 }
 
 JapanTxHook::JapanTxHook() : RadioTxHook(HookOrder::Tail, /*isCarrierSense=*/true)
 {
-    if (pauseArmed && Throttle::hasElapsed(lastTxEndTime, INTER_TX_PAUSE_MS))
-        pauseArmed = false;
+    onAttach();
 }
 
 JapanTxHook::~JapanTxHook()
 {
     if (japanTxHook == this)
         japanTxHook = nullptr;
+}
+
+void JapanTxHook::onAttach()
+{
+    if (pauseArmed && Throttle::hasElapsed(lastTxEndTime, INTER_TX_PAUSE_MS))
+        pauseArmed = false;
+}
+
+void JapanTxHook::resetTransientState()
+{
+    backoffStartMs = 0;
+    backoffDurationMs = 0;
+    backoffArmed = false;
+    busyCount = 0;
+    consecutiveCsFaults = 0;
+    backoffPacket = nullptr;
+    inCarrierSense = false;
 }
 
 void JapanTxHook::resetPauseState()
@@ -55,12 +76,7 @@ void JapanTxHook::setLastTxEndTime(uint32_t t)
 void JapanTxHook::reset()
 {
     resetPauseState();
-    backoffStartMs = 0;
-    backoffDurationMs = 0;
-    backoffArmed = false;
-    busyCount = 0;
-    consecutiveCsFaults = 0;
-    backoffPacket = nullptr;
+    resetTransientState();
 }
 
 bool JapanTxHook::isJapanRegion()
@@ -118,8 +134,8 @@ bool JapanTxHook::performCarrierSense(RadioInterface *iface, bool rearmRxOnClear
         bool entryFault = false;
         bool entered = false;
         bool exited = false;
-        CarrierSenseGuard(RadioInterface *i, float targetBwKHz)
-            : iface(i), entered(i && i->enterCarrierSense(targetBwKHz, &entryFault))
+        CarrierSenseGuard(RadioInterface *i, float centerFreqMHz, float targetBwKHz)
+            : iface(i), entered(i && i->enterCarrierSense(centerFreqMHz, targetBwKHz, &entryFault))
         {
         }
         bool exit(bool rearmRx)
@@ -141,11 +157,18 @@ bool JapanTxHook::performCarrierSense(RadioInterface *iface, bool rearmRxOnClear
         }
     };
 
-    const float targetBwKHz = computeBondedCarrierSenseBwKHz(iface->getBandwidthKHz());
+    const AribCarrierSenseWindow win =
+        computeAribCarrierSenseWindow(iface->getFreq(), iface->getBandwidthKHz(), MAX_CARRIER_SENSE_UNITS);
+    if (!win.valid) {
+        LOG_WARN("JP LBT: invalid carrier-sense window (freq=%.4fMHz, bw=%.1fkHz, units=%u), blocking TX", iface->getFreq(),
+                 iface->getBandwidthKHz(), (unsigned)win.numUnits);
+        return false;
+    }
+
     int16_t maxRssi = INT16_MIN;
     uint32_t sampleCount = 0;
     {
-        CarrierSenseGuard guard(iface, targetBwKHz);
+        CarrierSenseGuard guard(iface, win.centerFreqMHz, win.senseBwKHz);
         if (!guard.entered) {
             if (guard.entryFault) {
                 LOG_WARN("JP LBT: failed to enter carrier sense mode");
@@ -163,13 +186,15 @@ bool JapanTxHook::performCarrierSense(RadioInterface *iface, bool rearmRxOnClear
                 sampleCount++;
                 maxRssi = std::max(maxRssi, rssi);
                 if (rssi >= CARRIER_SENSE_THRESHOLD_DBM) {
-                    consecutiveCsFaults = 0;
-                    LOG_INFO("JP LBT: carrier sensed during 5ms window (RSSI %d dBm >= %d dBm)", rssi,
-                             CARRIER_SENSE_THRESHOLD_DBM);
-                    if (!guard.exit(true)) {
+                    const bool restored = guard.exit(true);
+                    if (!restored) {
                         LOG_ERROR("JP LBT: failed to restore LoRa after busy carrier sense");
                         recordCsFault();
+                    } else {
+                        consecutiveCsFaults = 0;
                     }
+                    LOG_DEBUG_RADIO("JP LBT: carrier sensed during 5ms window (freq=%.3fMHz, bw=%dkHz, RSSI %d dBm >= %d dBm)",
+                                    win.centerFreqMHz, static_cast<int>(win.senseBwKHz), rssi, CARRIER_SENSE_THRESHOLD_DBM);
                     return false;
                 }
             }
@@ -190,8 +215,8 @@ bool JapanTxHook::performCarrierSense(RadioInterface *iface, bool rearmRxOnClear
         }
     }
     consecutiveCsFaults = 0;
-    LOG_DEBUG_RADIO("JP LBT: G/FSK sense clear (bw=%dkHz, max=%ddBm < %ddBm, n=%u)", static_cast<int>(targetBwKHz), maxRssi,
-                    CARRIER_SENSE_THRESHOLD_DBM, (unsigned)sampleCount);
+    LOG_DEBUG_RADIO("JP LBT: G/FSK sense clear (freq=%.3fMHz, bw=%dkHz, max=%ddBm < %ddBm, n=%u)", win.centerFreqMHz,
+                    static_cast<int>(win.senseBwKHz), maxRssi, CARRIER_SENSE_THRESHOLD_DBM, (unsigned)sampleCount);
     return true;
 }
 
