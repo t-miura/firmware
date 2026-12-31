@@ -426,11 +426,12 @@ void RadioLibInterface::updateNoiseFloor()
         // Pair the reading with one on the other RX path; the lock keeps a transmit from starting while the LNA is switched
         if (loraFEMInterface.isLnaAuto()) {
             lnaWasOn = loraFEMInterface.isLnaEnabled();
-            loraFEMInterface.setRxLnaPath(!lnaWasOn);
-            delayMicroseconds(loraFEMInterface.getLnaSettleUs());
-            rssiOther = getCurrentRSSI();
-            if (isValidNoiseRssi(rssi) && isValidNoiseRssi(rssiOther)) {
-                lnaWindowDone = loraFEMInterface.addLnaAutoSample(lnaWasOn ? rssi : rssiOther, lnaWasOn ? rssiOther : rssi);
+            if (loraFEMInterface.setRxLnaPath(!lnaWasOn)) {
+                delayMicroseconds(loraFEMInterface.getLnaSettleUs());
+                rssiOther = getCurrentRSSI();
+                if (isValidNoiseRssi(rssi) && isValidNoiseRssi(rssiOther)) {
+                    lnaWindowDone = loraFEMInterface.addLnaAutoSample(lnaWasOn ? rssi : rssiOther, lnaWasOn ? rssiOther : rssi);
+                }
             }
             loraFEMInterface.setRxLnaPath(loraFEMInterface.isLnaEnabled());
         }
@@ -441,7 +442,7 @@ void RadioLibInterface::updateNoiseFloor()
         return;
     }
 #if HAS_LORA_FEM
-    if (loraFEMInterface.isLnaAuto()) {
+    if (loraFEMInterface.isLnaAuto() && isValidNoiseRssi(rssiOther)) {
         LOG_DEBUG_RADIO("FEM LNA auto pair: %d dBm on, %d dBm bypassed", lnaWasOn ? rssi : rssiOther,
                         lnaWasOn ? rssiOther : rssi);
     }
@@ -1152,9 +1153,8 @@ void RadioLibInterface::startReceive()
 #endif
 #if HAS_LORA_FEM
     if (femLnaBypassedForCs) {
-        femLnaBypassedForCs = false;
-        if (loraFEMInterface.isLnaCanControl()) {
-            loraFEMInterface.setRxLnaPath(savedFemLnaEnabled);
+        if (!loraFEMInterface.isLnaCanControl() || loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+            femLnaBypassedForCs = false;
         }
     }
 #endif
@@ -1344,6 +1344,18 @@ void RadioLibInterface::periodicRadioMaintenance()
             startReceive();
         return; // a chip just re-inited (or still dead) has no use for an AGC reset this tick
     }
+#if HAS_LORA_FEM
+    if (isReceiving) {
+        if (femLnaBypassedForCs) {
+            RadioSequence seq(this);
+            if (!loraFEMInterface.isLnaCanControl() || loraFEMInterface.setRxLnaPath(savedFemLnaEnabled))
+                femLnaBypassedForCs = false;
+        } else if (loraFEMInterface.hasLnaHwFault()) {
+            RadioSequence seq(this);
+            loraFEMInterface.setRxLnaPath(loraFEMInterface.isLnaEnabled());
+        }
+    }
+#endif
     // resetAGC() ends in startReceive(), whose standby would run a queued packet's TX delay, start it and cut it off.
     if (hasQueuedTx())
         return;
@@ -1366,14 +1378,18 @@ void RadioLibInterface::periodicRadioMaintenance()
     }
 }
 
-bool RadioLibInterface::maybeRecoverChipStateLoss()
+bool RadioLibInterface::maybeRecoverChipStateLoss(bool *outAttempted)
 {
+    if (outAttempted)
+        *outAttempted = false;
     // One attempt per window: the transient resets this recovers from need a single re-init, and a
     // chip that stays dead must not stall the TX/RX paths with a begin() attempt on every call
     if (lastChipRecoveryMs && Throttle::isWithinTimespanMs(lastChipRecoveryMs, 30 * 1000UL)) {
         LOG_DEBUG("Radio recovery suppressed, %us since the last attempt", (Time::getMillis() - lastChipRecoveryMs) / 1000);
         return false;
     }
+    if (outAttempted)
+        *outAttempted = true;
 
     // The ladder counts re-arms, not re-inits: only RadioLibInterface::startReceive() clears the count, and
     // only once the chip really accepted RX. Judging the previous attempt here - a throttle window later,
@@ -1732,9 +1748,13 @@ bool RadioLibInterface::reconfigure()
 void RadioLibInterface::notifyCarrierSenseFault()
 {
     RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_RADIO_SPI_BUG);
-    if (maybeRecoverChipStateLoss()) {
+    bool attempted = false;
+    if (maybeRecoverChipStateLoss(&attempted)) {
         RadioSequence seq(this);
         startReceive();
+    } else if (attempted) {
+        isReceiving = false;
+        rxOffline = true;
     }
 }
 
@@ -1768,7 +1788,7 @@ bool RadioLibInterface::enterCarrierSense(float centerFreqMHz, float targetDscBw
     }
 
 #if HAS_LORA_FEM
-    if (loraFEMInterface.isLnaCanControl()) {
+    if (loraFEMInterface.isLnaCanControl() && !femLnaBypassedForCs) {
         savedFemLnaEnabled = loraFEMInterface.isLnaEnabled();
     }
 #endif
@@ -1790,12 +1810,13 @@ bool RadioLibInterface::enterCarrierSense(float centerFreqMHz, float targetDscBw
             *outFault = true;
         const bool restored = endGfskCarrierSense();
 #if HAS_LORA_FEM
-        if (loraFEMInterface.isLnaCanControl()) {
-            if (!loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+        if (femLnaBypassedForCs) {
+            if (!loraFEMInterface.isLnaCanControl() || loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+                femLnaBypassedForCs = false;
+            } else {
                 LOG_WARN("JP LBT: failed to restore FEM LNA after carrier-sense abort");
             }
         }
-        femLnaBypassedForCs = false;
 #endif
         if (restored) {
             startReceive();
@@ -1844,12 +1865,13 @@ bool RadioLibInterface::exitCarrierSense(bool rearmRx)
     inCarrierSense = false;
     if (!restored) {
 #if HAS_LORA_FEM
-        if (loraFEMInterface.isLnaCanControl()) {
-            if (!loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+        if (femLnaBypassedForCs) {
+            if (!loraFEMInterface.isLnaCanControl() || loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+                femLnaBypassedForCs = false;
+            } else {
                 LOG_WARN("JP LBT: failed to restore FEM LNA after carrier-sense failure");
             }
         }
-        femLnaBypassedForCs = false;
 #endif
         isReceiving = false;
         rxOffline = true;
@@ -1861,22 +1883,29 @@ bool RadioLibInterface::exitCarrierSense(bool rearmRx)
         }
         return false;
     }
+    bool femRestoreFailed = false;
 #if HAS_LORA_FEM
-    if (rearmRx || loraFEMInterface.isLnaI2cControlled()) {
-        if (loraFEMInterface.isLnaCanControl()) {
-            if (!loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
-                LOG_WARN("JP LBT: failed to restore FEM LNA after carrier sense");
-            }
+    if (femLnaBypassedForCs && (rearmRx || loraFEMInterface.isLnaI2cControlled())) {
+        if (!loraFEMInterface.isLnaCanControl() || loraFEMInterface.setRxLnaPath(savedFemLnaEnabled)) {
+            femLnaBypassedForCs = false;
+        } else {
+            LOG_WARN("JP LBT: failed to restore FEM LNA after carrier sense");
+            femRestoreFailed = true;
         }
-        femLnaBypassedForCs = false;
     }
 #endif
-    if (rearmRx) {
+    if (rearmRx || femRestoreFailed) {
         startReceive();
+#if HAS_LORA_FEM
+        femRestoreFailed = femLnaBypassedForCs;
+#endif
     }
     if (carrierSenseSeqHeld) {
         carrierSenseSeqHeld = false;
         unlockRadioSequence();
+    }
+    if (femRestoreFailed) {
+        return false;
     }
 #if HAS_LORA_FEM
     LOG_DEBUG_RADIO("Carrier sense done: G/FSK restored LoRa %s (femLna=%d, rxBoost=%d)", rearmRx ? "RX" : "Standby",

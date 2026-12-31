@@ -162,7 +162,7 @@ template <class T> class LR11x0Interface : public RadioLibInterface
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
     bool recoverChipStateLoss() override
     {
-        chipSetupIncomplete = !(reinitChip() && programModemParams() == RADIOLIB_ERR_NONE);
+        chipSetupIncomplete = !(reinitChip() && programModemParams(/*strictRxGain=*/inCarrierSense) == RADIOLIB_ERR_NONE);
         return !chipSetupIncomplete;
     }
 

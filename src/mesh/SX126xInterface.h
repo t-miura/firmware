@@ -192,6 +192,9 @@ class SX126xInterface : public RadioLibInterface
 #endif
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
-    bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+    bool recoverChipStateLoss() override
+    {
+        return reinitChip() && programModemParams(/*strictRxGain=*/inCarrierSense) == RADIOLIB_ERR_NONE;
+    }
 };
 #endif

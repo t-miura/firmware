@@ -178,7 +178,7 @@ void LoRaFEMInterface::init(void)
 #elif defined(M5STACK_UNITC6L)
     fem_type = M5STACK_UNITC6L_FEM;
     LOG_INFO("Using M5Stack Unit C6L SGM13005L4 LNA");
-    c6l_set_lna_en(true);
+    lna_hw_fault = !c6l_set_lna_en(true);
     setLnaControl(0xFF, HIGH, UNITC6L_LNA_GAIN_DB, UNITC6L_LNA_SETTLE_US);
 #endif
 }
@@ -217,7 +217,7 @@ void LoRaFEMInterface::setSleepModeEnable(void)
         digitalWrite(LORA_STATION_G3_LNA_EN, HIGH);
     }
 #elif defined(M5STACK_UNITC6L)
-    c6l_set_lna_en(false);
+    lna_hw_fault = !c6l_set_lna_en(false);
 #endif
 }
 
@@ -332,7 +332,7 @@ void LoRaFEMInterface::setRxModeEnableWhenMCUSleep(void)
     }
 #elif defined(M5STACK_UNITC6L)
     // PI4IO retains output state while ESP32-C6 is in deep sleep.
-    c6l_set_lna_en(lna_enabled);
+    lna_hw_fault = !c6l_set_lna_en(lna_enabled);
 #endif
 }
 
@@ -408,7 +408,9 @@ bool LoRaFEMInterface::setRxLnaPath(bool lnaOn)
     if (!lna_can_control)
         return true;
 #if defined(M5STACK_UNITC6L)
-    return c6l_set_lna_en(lnaOn);
+    const bool ok = c6l_set_lna_en(lnaOn);
+    lna_hw_fault = !ok;
+    return ok;
 #else
 #if defined(ARCH_ESP32)
     releasePinHold(lna_pin);
