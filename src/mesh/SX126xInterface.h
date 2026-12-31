@@ -93,6 +93,9 @@ class SX126xInterface : public RadioLibInterface
     virtual void addReceiveMetadata(meshtastic_MeshPacket *mp) override;
 
     virtual void setStandby() override;
+    int16_t standbyForCarrierSense() override;
+    bool beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz) override;
+    bool endGfskCarrierSense() override;
 
     uint32_t getPacketTime(uint32_t pl, bool received) override { return computePacketTime(lora, pl, received); }
 
@@ -163,7 +166,7 @@ class SX126xInterface : public RadioLibInterface
     int16_t scanChannelForTx(const ChannelScanConfig_t &cfg);
 
     /** Program all modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
-    int16_t programModemParams();
+    int16_t programModemParams(bool strictRxGain = false);
 
     /** begin() and chip-side setup, shared by init() and by reconfigure()'s recovery of a chip that lost its state */
     bool reinitChip();
@@ -189,6 +192,9 @@ class SX126xInterface : public RadioLibInterface
 #endif
 
     /** Recover a chip that lost its runtime state: hardware-reset via begin() and reprogram */
-    bool recoverChipStateLoss() override { return reinitChip() && programModemParams() == RADIOLIB_ERR_NONE; }
+    bool recoverChipStateLoss() override
+    {
+        return reinitChip() && programModemParams(/*strictRxGain=*/inCarrierSense) == RADIOLIB_ERR_NONE;
+    }
 };
 #endif

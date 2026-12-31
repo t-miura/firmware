@@ -39,15 +39,19 @@ class RecordingHal : public RadioLibHal
         checks.clear();
         irqPin = RADIOLIB_NC;
         nowUs = 0;
+        delayMsAfterLastSpi = 0;
+        acceptRegWrite = nullptr;
     }
 
     std::vector<std::vector<uint8_t>> transactions;
     std::vector<Reply> replies;
+    uint32_t delayMsAfterLastSpi = 0;
 
     // SX127x mode: no status byte, and with RADIOLIB_SPI_PARANOID RadioLib reads every register write
     // back, so writes are stored and reads answered from the store.
     bool registerEcho = false;
     uint8_t registers[128] = {};
+    std::function<bool(uint8_t reg, uint8_t val)> acceptRegWrite;
 
     void reply(std::vector<uint8_t> prefix, uint8_t fill, std::vector<uint8_t> head = {}, uint8_t after = 0)
     {
@@ -96,7 +100,11 @@ class RecordingHal : public RadioLibHal
     uint32_t digitalRead(uint32_t pin) override { return irqPin != RADIOLIB_NC && pin == irqPin; } // BUSY low, irqPin high
     void attachInterrupt(uint32_t, void (*)(void), uint32_t) override {}
     void detachInterrupt(uint32_t) override {}
-    void delay(RadioLibTime_t ms) override { nowUs += ms * 1000; }
+    void delay(RadioLibTime_t ms) override
+    {
+        nowUs += ms * 1000;
+        delayMsAfterLastSpi += ms;
+    }
     void delayMicroseconds(RadioLibTime_t us) override { nowUs += us; }
     // Advances on every read, so a RadioLib wait loop always reaches its timeout instead of spinning.
     RadioLibTime_t millis() override { return (nowUs += 1000) / 1000; }
@@ -110,6 +118,8 @@ class RecordingHal : public RadioLibHal
     void spiTransfer(uint8_t *out, size_t len, uint8_t *in) override
     {
         transactions.emplace_back(out, out + len);
+        if (!registerEcho || (len > 0 && (out[0] & 0x80) != 0))
+            delayMsAfterLastSpi = 0;
         if (registerEcho) {
             echoRegisters(out, len, in);
             return;
@@ -164,11 +174,15 @@ class RecordingHal : public RadioLibHal
         const uint8_t addr = out[0] & 0x7F;
         in[0] = 0;
         for (size_t i = 1; i < len; i++) {
-            uint8_t &reg = registers[(addr + i - 1) & 0x7F];
-            if (out[0] & 0x80)
-                reg = out[i], in[i] = 0;
-            else
+            const uint8_t regAddr = static_cast<uint8_t>((addr + i - 1) & 0x7F);
+            uint8_t &reg = registers[regAddr];
+            if (out[0] & 0x80) {
+                if (!acceptRegWrite || acceptRegWrite(regAddr, out[i]))
+                    reg = out[i];
+                in[i] = 0;
+            } else {
                 in[i] = reg;
+            }
         }
     }
 };

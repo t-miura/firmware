@@ -21,9 +21,9 @@ i2cButtonThread *i2cButton;
 
 using namespace concurrency;
 
-extern void i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value);
+extern bool i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value);
 
-extern void i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value);
+extern bool i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value);
 
 #define PI4IO_M_ADDR 0x43
 #define getbit(x, y) ((x) >> (y) & 0x01)
@@ -41,46 +41,58 @@ i2cButtonThread::i2cButtonThread(const char *name) : OSThread(name)
 int32_t i2cButtonThread::runOnce()
 {
     static bool btn1_pressed = false;
+    static bool pending_input_read = false;
+    static uint32_t pending_irq_time = 0;
     static uint32_t press_start_time = 0;
     const uint32_t LONG_PRESS_TIME = 1000;
     static bool long_press_triggered = false;
 
-    uint8_t in_data;
-    i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_IRQ_STA, &in_data);
-    i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_IRQ_STA, in_data);
-    if (getbit(in_data, 0)) {
-        uint8_t input_state;
-        i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_IN_STA, &input_state);
-
-        if (!getbit(input_state, 0)) {
-            if (!btn1_pressed) {
-                btn1_pressed = true;
-                press_start_time = millis();
-                long_press_triggered = false;
+    uint8_t in_data = 0;
+    if (i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_IRQ_STA, &in_data)) {
+        i2c_write_byte(PI4IO_M_ADDR, PI4IO_REG_IRQ_STA, in_data);
+        if (getbit(in_data, 0)) {
+            if (!pending_input_read) {
+                pending_irq_time = millis();
             }
-        } else {
-            if (btn1_pressed) {
-                btn1_pressed = false;
-                uint32_t press_duration = millis() - press_start_time;
-                if (long_press_triggered) {
-                    long_press_triggered = false;
-                    return 50;
-                }
+            pending_input_read = true;
+        }
+    }
 
-                if (press_duration < LONG_PRESS_TIME) {
-                    InputEvent evt;
-                    evt.source = "UserButton";
-                    evt.inputEvent = INPUT_BROKER_USER_PRESS;
-                    evt.kbchar = 0;
-                    evt.touchX = 0;
-                    evt.touchY = 0;
-                    this->notifyObservers(&evt);
+    if (pending_input_read) {
+        uint8_t input_state = 0xFF;
+        if (i2c_read_byte(PI4IO_M_ADDR, PI4IO_REG_IN_STA, &input_state)) {
+            const uint32_t edge_time = pending_irq_time;
+            pending_input_read = false;
+            if (!getbit(input_state, 0)) {
+                if (!btn1_pressed) {
+                    btn1_pressed = true;
+                    press_start_time = edge_time;
+                    long_press_triggered = false;
+                }
+            } else {
+                if (btn1_pressed) {
+                    btn1_pressed = false;
+                    uint32_t press_duration = edge_time - press_start_time;
+                    if (long_press_triggered) {
+                        long_press_triggered = false;
+                        return 50;
+                    }
+
+                    if (press_duration < LONG_PRESS_TIME) {
+                        InputEvent evt;
+                        evt.source = "UserButton";
+                        evt.inputEvent = INPUT_BROKER_USER_PRESS;
+                        evt.kbchar = 0;
+                        evt.touchX = 0;
+                        evt.touchY = 0;
+                        this->notifyObservers(&evt);
+                    }
                 }
             }
         }
     }
 
-    if (btn1_pressed && !long_press_triggered && (millis() - press_start_time >= LONG_PRESS_TIME)) {
+    if (!pending_input_read && btn1_pressed && !long_press_triggered && (millis() - press_start_time >= LONG_PRESS_TIME)) {
         long_press_triggered = true;
         InputEvent evt;
         evt.source = "UserButton";

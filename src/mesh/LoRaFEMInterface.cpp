@@ -23,12 +23,16 @@ static constexpr uint32_t KCT8103L_LNA_SETTLE_US = 1000;
 static constexpr int16_t STATION_G3_LNA_GAIN_DB = 12;
 static constexpr uint32_t STATION_G3_LNA_SETTLE_US = 1000;
 
+// SGM13005L4 discrete LNA on M5Stack Unit C6L (~16 dB net gain vs bypass)
+static constexpr int16_t UNITC6L_LNA_GAIN_DB = 16;
+static constexpr uint32_t UNITC6L_LNA_SETTLE_US = 1000;
+
 struct PersistedLnaAuto {
     uint32_t magic;
     uint32_t lnaOn;
 };
 
-static void enableFEMPower()
+[[maybe_unused]] static void enableFEMPower()
 {
 #if defined(LORA_PA_POWER)
     bool wasOff = digitalRead(LORA_PA_POWER) != HIGH;
@@ -40,7 +44,7 @@ static void enableFEMPower()
 }
 
 #if defined(ARCH_ESP32)
-static void releasePinHold(int pin)
+[[maybe_unused]] static void releasePinHold(int pin)
 {
     if (pin < 0) {
         return;
@@ -171,6 +175,11 @@ void LoRaFEMInterface::init(void)
         digitalWrite(LORA_STATION_G3_LNA_EN, LOW); // LNA enabled by default (Active LOW)
         setLnaControl(LORA_STATION_G3_LNA_EN, LOW, STATION_G3_LNA_GAIN_DB, STATION_G3_LNA_SETTLE_US);
     }
+#elif defined(M5STACK_UNITC6L)
+    fem_type = M5STACK_UNITC6L_FEM;
+    LOG_INFO("Using M5Stack Unit C6L SGM13005L4 LNA");
+    lna_hw_fault = !c6l_set_lna_en(true);
+    setLnaControl(0xFF, HIGH, UNITC6L_LNA_GAIN_DB, UNITC6L_LNA_SETTLE_US);
 #endif
 }
 
@@ -207,6 +216,8 @@ void LoRaFEMInterface::setSleepModeEnable(void)
     if (lna_can_control) {
         digitalWrite(LORA_STATION_G3_LNA_EN, HIGH);
     }
+#elif defined(M5STACK_UNITC6L)
+    lna_hw_fault = !c6l_set_lna_en(false);
 #endif
 }
 
@@ -239,6 +250,8 @@ void LoRaFEMInterface::setTxModeEnable(void)
     if (lna_can_control) {
         digitalWrite(LORA_STATION_G3_LNA_EN, HIGH);
     }
+#elif defined(M5STACK_UNITC6L)
+    // M5STACK_UNITC6L: DIO2 SPDT isolates SGM13005L4 RX LNA during TX; skip I2C on TX path.
 #endif
 }
 
@@ -317,6 +330,9 @@ void LoRaFEMInterface::setRxModeEnableWhenMCUSleep(void)
         rtc_gpio_hold_en((gpio_num_t)LORA_STATION_G3_LNA_EN);
 #endif
     }
+#elif defined(M5STACK_UNITC6L)
+    // PI4IO retains output state while ESP32-C6 is in deep sleep.
+    lna_hw_fault = !c6l_set_lna_en(lna_enabled);
 #endif
 }
 
@@ -387,14 +403,21 @@ void LoRaFEMInterface::setLnaControl(uint8_t pin, uint8_t onLevel, int16_t gainD
     lna_auto_selector = LnaAutoSelector(gainDb);
 }
 
-void LoRaFEMInterface::setRxLnaPath(bool lnaOn)
+bool LoRaFEMInterface::setRxLnaPath(bool lnaOn)
 {
-    if (lna_can_control) {
+    if (!lna_can_control)
+        return true;
+#if defined(M5STACK_UNITC6L)
+    const bool ok = c6l_set_lna_en(lnaOn);
+    lna_hw_fault = !ok;
+    return ok;
+#else
 #if defined(ARCH_ESP32)
-        releasePinHold(lna_pin);
+    releasePinHold(lna_pin);
 #endif
-        digitalWrite(lna_pin, lnaOn ? lna_on_level : !lna_on_level);
-    }
+    digitalWrite(lna_pin, lnaOn ? lna_on_level : !lna_on_level);
+    return true;
+#endif
 }
 
 bool LoRaFEMInterface::addLnaAutoSample(int16_t rssiLnaOn, int16_t rssiLnaOff)
@@ -411,6 +434,9 @@ int LoRaFEMInterface::powerConversion(int loraOutputPower)
         return loraOutputPower;
     }
 #endif
+#if defined(M5STACK_UNITC6L)
+    return loraOutputPower;
+#else
 #ifdef HELTEC_V4
     const uint16_t gc1109_tx_gain[] = {11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 9, 9, 8, 7};
     const uint16_t kct8103l_tx_gain[] = {13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 12, 12, 11, 11, 10, 9, 8, 7};
@@ -444,6 +470,7 @@ int LoRaFEMInterface::powerConversion(int loraOutputPower)
         }
     }
     return loraOutputPower;
+#endif
 }
 
 #endif

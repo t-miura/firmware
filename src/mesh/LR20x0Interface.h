@@ -78,6 +78,10 @@ template <class T> class LR20x0Interface : public RadioLibInterface
 
     virtual void setStandby() override;
 
+    int16_t standbyForCarrierSense() override;
+    bool beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz) override;
+    bool endGfskCarrierSense() override;
+
     // GetLoraPacketStatus's coding rate accumulates the bitwise OR of every received header's rate since reset,
     // so one frame at another rate corrupts it for the session - it even reports values DS Table 9-4 does not define.
     // The frame was already decoded on its own header's rate, so time received frames on the configured one.
@@ -106,6 +110,9 @@ template <class T> class LR20x0Interface : public RadioLibInterface
 
     /** Chip-side re-init shared by the band-hop and recovery paths: front-end GPIOs, begin(), CRC, RF switch, RX gain */
     bool fullBegin(float freq);
+
+    /** Program LoRa modem parameters into the chip; returns the first RadioLib error, or RADIOLIB_ERR_NONE */
+    int16_t programModemParams(float freq, bool strictRxGain = false);
 
     /** Board LF PA table after begin(); HF keeps RadioLib default. Warn-only on setOutputPower miss. */
     void applyCustomLfPaTable(float freq);

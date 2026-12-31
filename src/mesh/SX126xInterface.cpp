@@ -13,6 +13,35 @@
 
 #include "Throttle.h"
 #include "UptimeClock.h"
+#include "regulatory/GfskCarrierSenseBw.h"
+
+namespace
+{
+// RadioLib marks SX126x packet/modulation/IRQ helpers protected; call them directly without a chip reset.
+template <class R> struct Sx126xCmds : R {
+    static int16_t callSetDioIrqParams(R &r, uint16_t irqMask, uint16_t dio1Mask, uint16_t dio2Mask = RADIOLIB_SX126X_IRQ_NONE,
+                                       uint16_t dio3Mask = RADIOLIB_SX126X_IRQ_NONE)
+    {
+        return (r.*&Sx126xCmds::setDioIrqParams)(irqMask, dio1Mask, dio2Mask, dio3Mask);
+    }
+    static int16_t callClearIrqStatus(R &r, uint16_t clearIrqParams = RADIOLIB_SX126X_IRQ_ALL)
+    {
+        return (r.*&Sx126xCmds::clearIrqStatus)(clearIrqParams);
+    }
+    static int16_t callSetModulationParamsFSK(R &r, uint32_t br, uint8_t sh, uint8_t rxBw, uint32_t freqDev)
+    {
+        return (r.*&Sx126xCmds::setModulationParamsFSK)(br, sh, rxBw, freqDev);
+    }
+    static int16_t callSetPacketParamsFSK(R &r, uint16_t preambleLen, uint8_t preambleDetectorLen, uint8_t crcType,
+                                          uint8_t syncWordLen, uint8_t addrCmp, uint8_t whiten, uint8_t packType,
+                                          uint8_t payloadLen)
+    {
+        return (r.*&Sx126xCmds::setPacketParamsFSK)(preambleLen, preambleDetectorLen, crcType, syncWordLen, addrCmp, whiten,
+                                                    packType, payloadLen);
+    }
+    static int16_t callSetRx(R &r, uint32_t timeout) { return (r.*&Sx126xCmds::setRx)(timeout); }
+};
+} // namespace
 
 // Particular boards might define a different max power based on what their hardware can do, default to max power output if not
 // specified (may be dangerous if using external PA and SX126x power config forgotten)
@@ -58,8 +87,11 @@ bool SX126xInterface::init()
 
 #if HAS_LORA_FEM
     loraFEMInterface.init();
-    // Apply saved FEM LNA mode from config
+    // Apply saved FEM LNA mode from config; normalize pre-FEM NOT_PRESENT upgrades to the board's default mode.
     if (loraFEMInterface.isLnaCanControl()) {
+        if (config.lora.fem_lna_mode == meshtastic_Config_LoRaConfig_FEM_LNA_Mode_NOT_PRESENT) {
+            config.lora.fem_lna_mode = DEFAULT_FEM_LNA_MODE;
+        }
         loraFEMInterface.setLnaMode(config.lora.fem_lna_mode);
     }
 #endif
@@ -264,7 +296,7 @@ bool SX126xInterface::reinitChip()
     return res == RADIOLIB_ERR_NONE;
 }
 
-int16_t SX126xInterface::programModemParams()
+int16_t SX126xInterface::programModemParams(bool strictRxGain)
 {
     // configure publicly accessible settings
     int16_t err = lora.setSpreadingFactor(sf);
@@ -326,10 +358,24 @@ int16_t SX126xInterface::programModemParams()
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     }
 
-    // Apply RX gain mode - valid in STDBY (datasheet §9.6), matches resetAGC() pattern
+    // Apply RX gain mode - valid in STDBY (datasheet §9.6). SX126x::writeRegister() drops SPItransferStream's status,
+    // so carrier-sense restore (strictRxGain) follows with a status-checked SPIwriteStream on REG_RX_GAIN (0x08AC).
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
-    if (err != RADIOLIB_ERR_NONE)
+    if (strictRxGain && err == RADIOLIB_ERR_NONE) {
+        const uint8_t rxGain =
+            config.lora.sx126x_rx_boosted_gain ? RADIOLIB_SX126X_RX_GAIN_BOOSTED : RADIOLIB_SX126X_RX_GAIN_POWER_SAVING;
+        const uint8_t regCmd[3] = {RADIOLIB_SX126X_CMD_WRITE_REGISTER,
+                                   static_cast<uint8_t>((RADIOLIB_SX126X_REG_RX_GAIN >> 8) & 0xFF),
+                                   static_cast<uint8_t>(RADIOLIB_SX126X_REG_RX_GAIN & 0xFF)};
+        err = module.SPIwriteStream(regCmd, sizeof(regCmd), &rxGain, 1);
+    }
+    if (err != RADIOLIB_ERR_NONE) {
+        if (strictRxGain) {
+            LOG_ERROR("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);
+            return err;
+        }
         LOG_WARN("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);
+    }
 
     return RADIOLIB_ERR_NONE;
 }
@@ -481,6 +527,114 @@ void SX126xInterface::setStandby()
 #endif
 }
 
+int16_t SX126xInterface::standbyForCarrierSense()
+{
+#ifdef MESHTASTIC_RX_READOUT_TASK
+    // Void any TX_DONE re-arm from the readout task before entering or leaving carrier sense.
+    rearmState = REARM_NONE;
+    rxArmedBeforeTxDone = false;
+#endif
+    int16_t err = lora.standby();
+    if (err == RADIOLIB_ERR_SPI_CMD_TIMEOUT) {
+        err = lora.standby();
+        LOG_DEBUG("SX126x carrier-sense standby reported a stale command timeout, retry %s%d", radioLibErr, err);
+    }
+    if (err != RADIOLIB_ERR_NONE)
+        LOG_DEBUG_RADIO("SX126x carrier-sense standby %s%d", radioLibErr, err);
+#ifdef ARCH_PORTDUINO
+    if (err != RADIOLIB_ERR_NONE)
+        portduino_status.LoRa_in_error = true;
+#endif
+    isReceiving = false;
+    activeReceiveStart = 0;
+    rxArmedContinuous = false;
+    disableInterrupt();
+    completeSending();
+    RadioLibInterface::setStandby();
+    return err;
+}
+
+bool SX126xInterface::beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
+{
+    const GfskRxBwSelection bwSel = selectSx126xGfskRxBw(targetDscBwKHz);
+    if (bwSel.clamped || !std::isfinite(centerFreqMHz) || centerFreqMHz <= 0.0f) {
+        LOG_WARN("JP LBT: SX126x cannot cover carrier-sense window (freq=%.3f MHz, bw=%.1f kHz > max %.1f kHz)", centerFreqMHz,
+                 targetDscBwKHz, bwSel.selectedKHz);
+        return false;
+    }
+
+    int16_t err = Sx126xCmds<SX126x>::callSetDioIrqParams(lora, RADIOLIB_SX126X_IRQ_NONE, RADIOLIB_SX126X_IRQ_NONE);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx126xCmds<SX126x>::callClearIrqStatus(lora, RADIOLIB_SX126X_IRQ_ALL);
+
+    uint8_t type = RADIOLIB_SX126X_PACKET_TYPE_GFSK;
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_TYPE, &type, 1);
+
+    // 50 kbps (20480), no Gaussian shaping, nearest DSB RX BW >= target, 25 kHz deviation (26214).
+    if (err == RADIOLIB_ERR_NONE)
+        err =
+            Sx126xCmds<SX126x>::callSetModulationParamsFSK(lora, 20480, RADIOLIB_SX126X_GFSK_FILTER_NONE, bwSel.regValue, 26214);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx126xCmds<SX126x>::callSetPacketParamsFSK(lora, 8, RADIOLIB_SX126X_GFSK_PREAMBLE_DETECT_OFF,
+                                                         RADIOLIB_SX126X_GFSK_CRC_OFF, 0, RADIOLIB_SX126X_GFSK_ADDRESS_FILT_OFF,
+                                                         RADIOLIB_SX126X_GFSK_WHITENING_OFF, RADIOLIB_SX126X_GFSK_PACKET_VARIABLE,
+                                                         RADIOLIB_SX126X_MAX_PACKET_LENGTH);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setFrequency(centerFreqMHz);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setRxBoostedGainMode(false, false);
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("JP LBT: SX126x GFSK setup failed %s%d", radioLibErr, err);
+        return false;
+    }
+
+    setTransmitEnable(false);
+    module.setRfSwitchState(Module::MODE_RX);
+    err = Sx126xCmds<SX126x>::callSetRx(lora, RADIOLIB_SX126X_RX_TIMEOUT_INF);
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("JP LBT: SX126x GFSK RX start failed %s%d", radioLibErr, err);
+        return false;
+    }
+    return true;
+}
+
+bool SX126xInterface::endGfskCarrierSense()
+{
+    (void)standbyForCarrierSense();
+
+    int16_t err = Sx126xCmds<SX126x>::callClearIrqStatus(lora, RADIOLIB_SX126X_IRQ_ALL);
+    if (err == RADIOLIB_ERR_NONE)
+        err = Sx126xCmds<SX126x>::callSetDioIrqParams(lora, RADIOLIB_SX126X_IRQ_NONE, RADIOLIB_SX126X_IRQ_NONE);
+
+    uint8_t type = RADIOLIB_SX126X_PACKET_TYPE_LORA;
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_TYPE, &type, 1);
+
+    if (err == RADIOLIB_ERR_NONE)
+        err = programModemParams(/*strictRxGain=*/true);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
+    if (err == RADIOLIB_ERR_NONE)
+        err = lora.invertIQ(false);
+    if (err == RADIOLIB_ERR_NONE)
+        err = module.SPIsetRegValue(0x8B5, 0x01, 0, 0);
+
+    cadParamsValid = false;
+#ifdef ARCH_PORTDUINO
+    txStagedByRadioLib = false;
+    prestagedLen = 0;
+    earlyStagedLen = 0;
+#endif
+
+    if (err != RADIOLIB_ERR_NONE) {
+        LOG_WARN("JP LBT: SX126x LoRa restore failed %s%d, recovering chip", radioLibErr, err);
+        return recoverChipStateLoss();
+    }
+    return true;
+}
+
 /**
  * Add SNR data to received messages
  */
@@ -620,7 +774,10 @@ void SX126xInterface::rearmReceiveFromTask()
     if (rearmState != REARM_PENDING)
         return;
     // What startReceive() sends, less the standby: after TX_DONE the chip has already fallen back to standby.
-    setTransmitEnable(false);
+#if HAS_LORA_FEM
+    if (!loraFEMInterface.isLnaI2cControlled())
+#endif
+        setTransmitEnable(false);
     const int16_t err = startRxCommand();
     rearmErr = err;
     if (err != RADIOLIB_ERR_NONE) {
@@ -645,6 +802,10 @@ bool SX126xInterface::adoptReceiveArmedFromIsr()
         LOG_WARN("SX126X RX re-arm at TX_DONE failed %s%d, restarting RX", radioLibErr, rearmErr);
     if (state != REARM_ARMED)
         return false;
+#if HAS_LORA_FEM
+    if (loraFEMInterface.isLnaI2cControlled())
+        setTransmitEnable(false);
+#endif
     RadioLibInterface::startReceive();
     rxArmedContinuous = true;
     enableInterrupt(isrRxLevel0);
@@ -1100,8 +1261,14 @@ void SX126xInterface::setTransmitEnable(bool txon)
 #if HAS_LORA_FEM
     if (txon) {
         loraFEMInterface.setTxModeEnable();
+        if (!loraFEMInterface.isLnaI2cControlled()) {
+            femLnaBypassedForCs = false;
+        }
     } else {
         loraFEMInterface.setRxModeEnable();
+        if (!loraFEMInterface.hasLnaHwFault() && loraFEMInterface.isLnaEnabled() == savedFemLnaEnabled) {
+            femLnaBypassedForCs = false;
+        }
     }
 #endif
 }
