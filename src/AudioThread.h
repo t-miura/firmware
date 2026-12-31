@@ -30,6 +30,8 @@ extern PCA95X5_CLS io;
 #include "platform/esp32/ExtensionIOMCP23017.h"
 #endif
 
+#define AUDIO_THREAD_INTERVAL_MS 100
+
 #ifndef AUDIO_OUTPUT_GAIN
 #define AUDIO_OUTPUT_GAIN 0.2f
 #endif
@@ -81,6 +83,14 @@ class AudioThread
         concurrency::LockGuard guard(&playbackLock);
         stopRttl();
     }
+
+#ifdef BOARD_AUDIO_SERVICE
+    void setIntervalFromNow(uint32_t)
+    {
+        if (task)
+            xTaskNotifyGive(task);
+    }
+#endif
 
     void readAloud(const char *text)
     {
@@ -191,12 +201,23 @@ class AudioThread
         for (;;) {
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             for (;;) {
+                TickType_t delayTicks = 1;
                 {
                     concurrency::LockGuard guard(&audio.playbackLock);
-                    if (!audio.serviceRttl())
+                    const bool rttlActive = audio.serviceRttl();
+#ifdef BOARD_AUDIO_SERVICE
+                    const int32_t boardDelayMs = rttlActive ? 1 : BOARD_AUDIO_SERVICE(audio.audioOut);
+                    if (!rttlActive && boardDelayMs >= AUDIO_THREAD_INTERVAL_MS)
                         break;
+                    delayTicks = pdMS_TO_TICKS(boardDelayMs > 1 ? boardDelayMs : 1);
+                    if (delayTicks == 0)
+                        delayTicks = 1;
+#else
+                    if (!rttlActive)
+                        break;
+#endif
                 }
-                vTaskDelay(1);
+                vTaskDelay(delayTicks);
             }
         }
     }
