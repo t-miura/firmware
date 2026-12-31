@@ -123,6 +123,7 @@ class TestSx1262Interface : public SX1262Interface
     bool getIsReceiving() const { return isReceiving; }
     bool getInCarrierSense() const { return inCarrierSense; }
     bool getRxOffline() const { return rxOffline; }
+    void setSavedFreqForTest(float f) { savedFreq = f; }
     meshtastic_MeshPacket *getSendingPacket() const { return sendingPacket; }
     void schedulePendingNotify() { notify(TRANSMIT_DELAY_COMPLETED, true); }
     void clearPendingNotify() { checkNotification(); }
@@ -156,7 +157,7 @@ inline void test_sx126x_carrier_sense_enter_and_exit_spi()
     auto &iface = sx126xInterface(hal);
     config.lora.sx126x_rx_boosted_gain = true;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
 
     // PacketType -> GFSK (0x00)
@@ -220,7 +221,7 @@ inline void test_sx126x_carrier_sense_400khz_rxbw()
     auto &iface = sx126xInterface(hal);
     config.lora.sx126x_rx_boosted_gain = false;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(400.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 400.0f));
     const auto *modParams = hal.first({RADIOLIB_SX126X_CMD_SET_MODULATION_PARAMS});
     TEST_ASSERT_NOT_NULL(modParams);
     TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX126X_GFSK_RX_BW_467_0, (*modParams)[5]);
@@ -235,13 +236,67 @@ inline void test_sx126x_carrier_sense_clamped_rxbw()
     auto &iface = sx126xInterface(hal);
     config.lora.sx126x_rx_boosted_gain = false;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(600.0f));
-    const auto *modParams = hal.first({RADIOLIB_SX126X_CMD_SET_MODULATION_PARAMS});
-    TEST_ASSERT_NOT_NULL(modParams);
-    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX126X_GFSK_RX_BW_467_0, (*modParams)[5]);
-
-    iface.exitCarrierSense();
+    // Clamped G/FSK RX BW (600 kHz > 467 kHz max) must fail closed, report hardware fault, and restore LoRa RX.
+    bool fault = false;
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 600.0f, &fault));
+    TEST_ASSERT_TRUE(fault);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    const auto *lastPktType = hal.last({RADIOLIB_SX126X_CMD_SET_PACKET_TYPE});
+    TEST_ASSERT_NOT_NULL(lastPktType);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX126X_PACKET_TYPE_LORA, (*lastPktType)[1]);
+}
+
+inline void test_sx126x_carrier_sense_offgrid_freq_and_restore_failure_recovery()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = sx126xInterface(hal);
+    config.lora.sx126x_rx_boosted_gain = true;
+
+    // 1. Off-grid LoRa freq (920.5625 MHz) tunes G/FSK to unit-channel center (920.600 MHz), then restores 920.5625 MHz.
+    iface.setSavedFreqForTest(920.5625f);
+    hal.transactions.clear();
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(920.600f, 200.0f));
+    const auto *gfskFreq = hal.last({RADIOLIB_SX126X_CMD_SET_RF_FREQUENCY});
+    TEST_ASSERT_NOT_NULL(gfskFreq);
+    TEST_ASSERT_EQUAL_UINT32(5, gfskFreq->size());
+    const uint32_t gotGfskRaw = (uint32_t((*gfskFreq)[1]) << 24) | (uint32_t((*gfskFreq)[2]) << 16) |
+                                (uint32_t((*gfskFreq)[3]) << 8) | uint32_t((*gfskFreq)[4]);
+    const uint32_t expectedGfskRaw = static_cast<uint32_t>((920.600 * (1ULL << 25)) / 32.0);
+    TEST_ASSERT_UINT32_WITHIN(128, expectedGfskRaw, gotGfskRaw);
+
+    hal.transactions.clear();
+    TEST_ASSERT_TRUE(iface.exitCarrierSense(true));
+    const auto *loraFreq = hal.last({RADIOLIB_SX126X_CMD_SET_RF_FREQUENCY});
+    TEST_ASSERT_NOT_NULL(loraFreq);
+    const uint32_t gotLoraRaw = (uint32_t((*loraFreq)[1]) << 24) | (uint32_t((*loraFreq)[2]) << 16) |
+                                (uint32_t((*loraFreq)[3]) << 8) | uint32_t((*loraFreq)[4]);
+    const uint32_t expectedLoraRaw = static_cast<uint32_t>((920.5625 * (1ULL << 25)) / 32.0);
+    TEST_ASSERT_UINT32_WITHIN(128, expectedLoraRaw, gotLoraRaw);
+    TEST_ASSERT_NOT_EQUAL(gotGfskRaw, gotLoraRaw);
+
+    // 2. Injecting a LoRa restore command failure in endGfskCarrierSense() must trigger recoverChipStateLoss().
+    struct RecoverCountingSx1262Interface : TestSx1262Interface {
+        using TestSx1262Interface::TestSx1262Interface;
+        uint32_t recoverCalls = 0;
+        bool recoverChipStateLoss() override
+        {
+            recoverCalls++;
+            return true;
+        }
+    };
+    static RecordingLockingHal recoverHal(hal);
+    static RecoverCountingSx1262Interface *recoverIface = new RecoverCountingSx1262Interface(&recoverHal);
+    recoverIface->recoverCalls = 0;
+    sx126xAnswerLora(hal);
+    hal.reply({RADIOLIB_SX126X_CMD_GET_IRQ_STATUS}, 0x00, {0x04, 0x04});
+    recoverIface->prepareForCarrierSense(hal);
+    TEST_ASSERT_TRUE(recoverIface->enterCarrierSense(920.600f, 200.0f));
+    hal.transactions.clear();
+    hal.reply({RADIOLIB_SX126X_CMD_SET_MODULATION_PARAMS}, RADIOLIB_SX126X_STATUS_CMD_FAILED);
+    TEST_ASSERT_TRUE(recoverIface->exitCarrierSense(true));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, recoverIface->recoverCalls,
+                                     "SX126x LoRa restore failure must escalate to recoverChipStateLoss()");
 }
 
 inline void test_sx126x_beginGfsk_halfway_failure_rolls_back_to_lora_rx()
@@ -254,7 +309,7 @@ inline void test_sx126x_beginGfsk_halfway_failure_rolls_back_to_lora_rx()
     // and SetModulationParamsFSK; LoRa restore uses preambleLength=16 ({0x8C, 0x00, 0x10}) so it proceeds.
     hal.reply({RADIOLIB_SX126X_CMD_SET_PACKET_PARAMS, 0x00, 0x08}, RADIOLIB_SX126X_STATUS_CMD_FAILED);
 
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
     TEST_ASSERT_TRUE(iface.getIsReceiving());
 
@@ -299,7 +354,7 @@ inline void test_sx126x_exitCarrierSense_rearmRx_false_vs_true()
     config.lora.sx126x_rx_boosted_gain = true;
 
     // 1. exitCarrierSense(false): restores LoRa mode, params, Rx boost, and 0x8B5 WITHOUT emitting SET_RX
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     hal.transactions.clear();
     iface.exitCarrierSense(false);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
@@ -321,7 +376,7 @@ inline void test_sx126x_exitCarrierSense_rearmRx_false_vs_true()
                                      "exitCarrierSense(false) must not emit throwaway SET_RX");
 
     // 2. exitCarrierSense(true): emits SET_RX and sets isReceiving == true
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     hal.transactions.clear();
     iface.exitCarrierSense(true);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
@@ -339,7 +394,7 @@ inline void test_sx126x_exitCarrierSense_no_setRx_before_startSend_spi()
     config.lora.sx126x_rx_boosted_gain = true;
     initRegion();
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     hal.transactions.clear();
 
     iface.exitCarrierSense(false);
@@ -429,7 +484,7 @@ inline void test_lr11x0_carrier_sense_enter_exit_and_rssi_skip_receive()
     auto &iface = lr11x0Interface(hal);
     config.lora.sx126x_rx_boosted_gain = true;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
 
     // PacketType -> GFSK (0x01)
@@ -488,7 +543,7 @@ inline void test_lr11x0_carrier_sense_400khz_rxbw()
     auto &iface = lr11x0Interface(hal);
     config.lora.sx126x_rx_boosted_gain = false;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(400.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 400.0f));
     const auto *modParams = hal.first(op16(RADIOLIB_LR11X0_CMD_SET_MODULATION_PARAMS));
     TEST_ASSERT_NOT_NULL(modParams);
     TEST_ASSERT_EQUAL_HEX8(RADIOLIB_LR11X0_GFSK_RX_BW_467_0, (*modParams)[7]);
@@ -503,13 +558,47 @@ inline void test_lr11x0_carrier_sense_clamped_rxbw()
     auto &iface = lr11x0Interface(hal);
     config.lora.sx126x_rx_boosted_gain = false;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(600.0f));
-    const auto *modParams = hal.first(op16(RADIOLIB_LR11X0_CMD_SET_MODULATION_PARAMS));
-    TEST_ASSERT_NOT_NULL(modParams);
-    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_LR11X0_GFSK_RX_BW_467_0, (*modParams)[7]);
-
-    iface.exitCarrierSense();
+    // Clamped G/FSK RX BW (600 kHz > 467 kHz max) must fail closed and restore LoRa RX.
+    bool fault = false;
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 600.0f, &fault));
+    TEST_ASSERT_TRUE(fault);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    const auto *lastPktType = hal.last(op16(RADIOLIB_LR11X0_CMD_SET_PACKET_TYPE));
+    TEST_ASSERT_NOT_NULL(lastPktType);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_LR11X0_PACKET_TYPE_LORA, (*lastPktType)[2]);
+}
+
+inline void test_lr11x0_carrier_sense_strict_rx_gain_triggers_recovery()
+{
+    struct StrictGainLr1121Interface : TestLr1121Interface {
+        using TestLr1121Interface::TestLr1121Interface;
+        uint32_t recoverCalls = 0;
+        bool recoverChipStateLoss() override
+        {
+            recoverCalls++;
+            return true;
+        }
+    };
+    RecordingHal &hal = freshHal();
+    static RecordingLockingHal strictHal(hal);
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    initRegion();
+    static StrictGainLr1121Interface *strictIface = new StrictGainLr1121Interface(&strictHal);
+    strictIface->recoverCalls = 0;
+    hal.reply(op16(RADIOLIB_LR11X0_CMD_GET_PACKET_TYPE), 0x04, {0x04, RADIOLIB_LR11X0_PACKET_TYPE_LORA}, 1);
+    hal.reply({0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 0x00, {0x04, 0x04});
+    strictIface->prepareForCarrierSense(hal);
+    config.lora.sx126x_rx_boosted_gain = true;
+
+    TEST_ASSERT_TRUE(strictIface->enterCarrierSense(922.8f, 200.0f));
+    hal.transactions.clear();
+    hal.reply({static_cast<uint8_t>(RADIOLIB_LR11X0_CMD_SET_RX_BOOSTED >> 8),
+               static_cast<uint8_t>(RADIOLIB_LR11X0_CMD_SET_RX_BOOSTED & 0xFF), 0x01},
+              0x02);
+    TEST_ASSERT_TRUE(strictIface->exitCarrierSense(true));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, strictIface->recoverCalls,
+                                     "LR11x0 strictRxGain restore failure must escalate to recoverChipStateLoss()");
 }
 
 // ---------------------------------------------------------------------------
@@ -524,7 +613,7 @@ inline void test_lr20x0_carrier_sense_enter_exit_and_rssi_skip_receive()
     iface.setModemForCarrierSense(922.8f, 125.0f, 9, 5);
     config.lora.sx126x_rx_boosted_gain = true;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
 
     // PacketType -> GFSK (0x02)
@@ -588,7 +677,7 @@ inline void test_lr20x0_exitCarrierSense_clears_rx_fifo_and_respects_rearmRx()
     config.lora.sx126x_rx_boosted_gain = false;
 
     // 1. exitCarrierSense(false): clears RX FIFO and restores LoRa without SET_RX
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     hal.transactions.clear();
     iface.exitCarrierSense(false);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
@@ -600,7 +689,7 @@ inline void test_lr20x0_exitCarrierSense_clears_rx_fifo_and_respects_rearmRx()
     TEST_ASSERT_EQUAL_UINT32(0, hal.count(op16(RADIOLIB_LR2021_CMD_SET_RX)));
 
     // 2. exitCarrierSense(true): clears RX FIFO, restores LoRa, and re-arms SET_RX
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     hal.transactions.clear();
     iface.exitCarrierSense(true);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
@@ -617,7 +706,7 @@ inline void test_lr20x0_carrier_sense_400khz_rxbw()
     iface.setModemForCarrierSense(922.8f, 250.0f, 11, 5);
     config.lora.sx126x_rx_boosted_gain = false;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(400.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 400.0f));
     const auto *modParams = hal.first(op16(RADIOLIB_LR2021_CMD_SET_GFSK_MODULATION_PARAMS));
     TEST_ASSERT_NOT_NULL(modParams);
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_LR2021_GFSK_OOK_RX_BW_476_2, (*modParams)[7]);
@@ -634,13 +723,14 @@ inline void test_lr20x0_carrier_sense_clamped_rxbw()
     iface.setModemForCarrierSense(922.8f, 250.0f, 11, 5);
     config.lora.sx126x_rx_boosted_gain = false;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(4000.0f));
-    const auto *modParams = hal.first(op16(RADIOLIB_LR2021_CMD_SET_GFSK_MODULATION_PARAMS));
-    TEST_ASSERT_NOT_NULL(modParams);
-    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_LR2021_GFSK_OOK_RX_BW_3076, (*modParams)[7]);
-
-    iface.exitCarrierSense();
+    bool fault = false;
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 4000.0f, &fault));
+    TEST_ASSERT_TRUE(fault);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    const auto *lastPktType = hal.last(op16(RADIOLIB_LR2021_CMD_SET_PACKET_TYPE));
+    TEST_ASSERT_NOT_NULL(lastPktType);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_LR2021_PACKET_TYPE_LORA, (*lastPktType)[2]);
 }
 
 // ---------------------------------------------------------------------------
@@ -695,18 +785,24 @@ inline void test_rf95_carrier_sense_enter_exit_lna_and_skip_receive()
 {
     RecordingHal &hal = freshHal();
     auto &iface = rf95Interface(hal);
-    // Simulate LNA boost HF active (0x23: G1 + LNA_BOOST_HF 0x03) before carrier sense.
+    // Simulate LNA boost HF active (0x23: G1 + LNA_BOOST_HF 0x03) and LowFrequencyModeOn (bit 3 = 1) before carrier sense.
     hal.registers[RADIOLIB_SX127X_REG_LNA] = 0x23;
+    hal.registers[RADIOLIB_SX127X_REG_OP_MODE] |= 0x08;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
 
-    // REG_OP_MODE switched to FSK_OOK (bit 7 = 0) and RX (bits 2:0 = 0x05)
+    // REG_OP_MODE switched to FSK_OOK (bit 7 = 0), preserved bit 3 (0x08), and RX (bits 2:0 = 0x05), followed by >=1ms settle
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_FSK_OOK, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x80);
+    TEST_ASSERT_EQUAL_UINT8(0x08, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x08);
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_RX, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x07);
+    TEST_ASSERT_GREATER_OR_EQUAL_UINT32_MESSAGE(1, hal.delayMsAfterLastSpi,
+                                                "FSK RX must delay >= 1ms after final REG_OP_MODE=RX write");
 
-    // REG_RX_BW: 200 kHz DSB -> 100.0 kHz SSB (0x0A)
+    // REG_RX_BW and REG_AFC_BW: 200 kHz DSB -> 100.0 kHz SSB (0x0A); clean REG_RX_CONFIG (continuous AGC, no AFC/trigger)
     TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX127X_RX_BW_100, hal.registers[RADIOLIB_SX127X_REG_RX_BW] & 0x1F);
+    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX127X_RX_BW_100, hal.registers[RADIOLIB_SX127X_REG_AFC_BW] & 0x1F);
+    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX127X_AGC_AUTO_ON, hal.registers[RADIOLIB_SX127X_REG_RX_CONFIG]);
 
     // LNA boost disabled & preamble detector off
     TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX127X_LNA_BOOST_OFF, hal.registers[RADIOLIB_SX127X_REG_LNA] & 0x03);
@@ -732,6 +828,7 @@ inline void test_rf95_carrier_sense_enter_exit_lna_and_skip_receive()
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
     TEST_ASSERT_TRUE(iface.getIsReceiving());
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_LORA, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x80);
+    TEST_ASSERT_EQUAL_UINT8(0x08, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x08);
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_RXCONTINUOUS, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x07);
     TEST_ASSERT_EQUAL_HEX8(0x23, hal.registers[RADIOLIB_SX127X_REG_LNA]);
 }
@@ -741,7 +838,7 @@ inline void test_rf95_carrier_sense_400khz_rxbw()
     RecordingHal &hal = freshHal();
     auto &iface = rf95Interface(hal);
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(400.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 400.0f));
     TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX127X_RX_BW_200, hal.registers[RADIOLIB_SX127X_REG_RX_BW] & 0x1F);
 
     iface.exitCarrierSense();
@@ -753,11 +850,12 @@ inline void test_rf95_carrier_sense_clamped_rxbw()
     RecordingHal &hal = freshHal();
     auto &iface = rf95Interface(hal);
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(600.0f));
-    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX127X_RX_BW_250, hal.registers[RADIOLIB_SX127X_REG_RX_BW] & 0x1F);
-
-    iface.exitCarrierSense();
+    bool fault = false;
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 600.0f, &fault));
+    TEST_ASSERT_TRUE(fault);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_LORA, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x80);
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +913,7 @@ inline void test_sx128x_carrier_sense_enter_and_exit_spi()
     RecordingHal &hal = freshHal();
     auto &iface = sx128xInterface(hal);
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(2440.0f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
 
     // High-sensitivity gain mode disabled (0xD5 & ~0xC0 == 0x15)
@@ -864,7 +962,7 @@ inline void test_sx128x_carrier_sense_400khz_rxbw()
     RecordingHal &hal = freshHal();
     auto &iface = sx128xInterface(hal);
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(400.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(2440.0f, 400.0f));
     const auto *modParams = hal.first({RADIOLIB_SX128X_CMD_SET_MODULATION_PARAMS});
     TEST_ASSERT_NOT_NULL(modParams);
     TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX128X_BLE_GFSK_BR_0_250_BW_0_6, (*modParams)[1]);
@@ -878,13 +976,14 @@ inline void test_sx128x_carrier_sense_clamped_rxbw()
     RecordingHal &hal = freshHal();
     auto &iface = sx128xInterface(hal);
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(4000.0f));
-    const auto *modParams = hal.first({RADIOLIB_SX128X_CMD_SET_MODULATION_PARAMS});
-    TEST_ASSERT_NOT_NULL(modParams);
-    TEST_ASSERT_EQUAL_HEX8(RADIOLIB_SX128X_BLE_GFSK_BR_0_800_BW_2_4, (*modParams)[1]);
-
-    iface.exitCarrierSense();
+    bool fault = false;
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(2440.0f, 4000.0f, &fault));
+    TEST_ASSERT_TRUE(fault);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    const auto *lastPktType = hal.last({RADIOLIB_SX128X_CMD_SET_PACKET_TYPE});
+    TEST_ASSERT_NOT_NULL(lastPktType);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX128X_PACKET_TYPE_LORA, (*lastPktType)[1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -967,7 +1066,6 @@ class FakeCarrierSenseInterface : public RadioLibInterface
         startReceiveCalls = 0;
         lastChipRecoveryMs = 0;
         chipRecoveryFailures = 0;
-        lastLoggedClampedCsBwKHz = 0.0f;
         isChannelActiveCalls = 0;
         startSendCalls = 0;
         launchTransmitCalls = 0;
@@ -1004,7 +1102,6 @@ class FakeCarrierSenseInterface : public RadioLibInterface
     bool getInCarrierSense() const { return inCarrierSense; }
     bool getIsReceiving() const { return isReceiving; }
     bool getRxOffline() const { return rxOffline; }
-    bool callShouldLogBwClamp(bool clamped, float target) { return shouldLogCarrierSenseBwClamp(clamped, target); }
 #if HAS_LORA_FEM
     bool getFemLnaBypassedForCs() const { return femLnaBypassedForCs; }
     void setFemLnaBypassedForCsForTest(bool val) { femLnaBypassedForCs = val; }
@@ -1029,11 +1126,11 @@ class FakeCarrierSenseInterface : public RadioLibInterface
     void setRadioIsr(void (*)()) override {}
     void clearRadioIsr() override {}
 
-    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override
+    bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr) override
     {
         if (eventLog)
             eventLog->push_back("enterCarrierSense");
-        return RadioLibInterface::enterCarrierSense(targetDscBwKHz, outFault);
+        return RadioLibInterface::enterCarrierSense(centerFreqMHz, targetDscBwKHz, outFault);
     }
 
     bool exitCarrierSense(bool rearmRx = true) override
@@ -1075,7 +1172,7 @@ class FakeCarrierSenseInterface : public RadioLibInterface
             isReceiving = false;
         return standbyReturn;
     }
-    bool beginGfskCarrierSense(float) override
+    bool beginGfskCarrierSense(float, float) override
     {
         beginGfskCalls++;
         return beginGfskReturn;
@@ -1112,7 +1209,7 @@ inline void test_radiolib_enterCarrierSense_standby_failure_recovers_rx()
     iface.standbyReturn = RADIOLIB_ERR_SPI_CMD_TIMEOUT;
     bool fault = false;
 
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f, &fault));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f, &fault));
     TEST_ASSERT_TRUE_MESSAGE(fault, "standbyForCarrierSense error must report hardware fault");
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
@@ -1126,7 +1223,7 @@ inline void test_radiolib_enterCarrierSense_beginGfsk_failure_rolls_back_and_rec
     iface.beginGfskReturn = false;
     bool fault = false;
 
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f, &fault));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f, &fault));
     TEST_ASSERT_TRUE_MESSAGE(fault, "beginGfskCarrierSense error must report hardware fault");
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.beginGfskCalls);
@@ -1143,7 +1240,7 @@ inline void test_radiolib_enterCarrierSense_non_peekable_active_rx_bails_out()
     // 1. isActivelyReceiving() == true -> bail out without leaving LoRa RX, not a hardware fault
     bool fault = true;
     iface.activeRx = true;
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f, &fault));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f, &fault));
     TEST_ASSERT_FALSE_MESSAGE(fault, "active RX contention must not report hardware fault");
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
@@ -1151,13 +1248,13 @@ inline void test_radiolib_enterCarrierSense_non_peekable_active_rx_bails_out()
     // 2. isIRQPending() == true -> bail out
     iface.resetState();
     iface.irqPending = true;
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
 
     // 3. RX_DONE latched on phy -> bail out
     iface.resetState();
     phy.irqFlags = 1UL << RADIOLIB_IRQ_RX_DONE;
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
 }
 
@@ -1175,7 +1272,7 @@ inline void test_radiolib_enterCarrierSense_preambleHoldPeekable_bypass()
     // Even with activeRx=true and irqPending=true (latched preamble), peek bypasses and enters carrier sense.
     iface.activeRx = true;
     iface.irqPending = true;
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.beginGfskCalls);
     iface.exitCarrierSense();
@@ -1186,7 +1283,7 @@ inline void test_radiolib_enterCarrierSense_preambleHoldPeekable_bypass()
     iface.activeRx = true;
     iface.setPreambleHold(1000, true);
     TEST_ASSERT_FALSE(iface.isPeekable());
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
 
     // While peekable, frame IRQs (RX_DONE, HEADER_VALID, CRC_ERR, HEADER_ERR) still block entry.
@@ -1200,7 +1297,7 @@ inline void test_radiolib_enterCarrierSense_preambleHoldPeekable_bypass()
         iface.resetState();
         iface.setPreambleHold(1000, false);
         phy.irqFlags = 1UL << irq;
-        TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+        TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
         TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
     }
 
@@ -1218,12 +1315,12 @@ inline void test_radiolib_enterCarrierSense_reentrancy_and_exit_noop()
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
 
     // 2. enterCarrierSense() when already inCarrierSense must return false without re-entering.
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.beginGfskCalls);
 
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_EQUAL_UINT32(1, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.beginGfskCalls);
 
@@ -1241,7 +1338,7 @@ inline void test_radiolib_enterCarrierSense_reentrancy_and_exit_noop()
     iface.resetState();
     meshtastic_MeshPacket txPkt = meshtastic_MeshPacket_init_zero;
     iface.setSendingPacket(&txPkt);
-    TEST_ASSERT_FALSE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_FALSE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_EQUAL_UINT32(0, iface.standbyCalls);
     TEST_ASSERT_EQUAL_UINT32(0, iface.beginGfskCalls);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
@@ -1253,7 +1350,7 @@ inline void test_radiolib_exitCarrierSense_rearmRx_false_vs_true()
     auto &iface = fakeCsInterface();
 
     // exitCarrierSense(false): restores LoRa (endGfskCalls=1) without calling startReceive()
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_TRUE(iface.getInCarrierSense());
     TEST_ASSERT_FALSE(iface.getIsReceiving());
     iface.exitCarrierSense(false);
@@ -1264,7 +1361,7 @@ inline void test_radiolib_exitCarrierSense_rearmRx_false_vs_true()
 
     // exitCarrierSense(true): restores LoRa and re-arms RX (startReceiveCalls=1, isReceiving=true)
     iface.resetState();
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     iface.exitCarrierSense(true);
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
     TEST_ASSERT_TRUE(iface.getIsReceiving());
@@ -1302,7 +1399,7 @@ class PipelineOrderTestHook : public RadioTxHook
         if (log)
             log->push_back("checkCarrierSense");
         if (enterAndExitCs && iface) {
-            if (!iface->enterCarrierSense(200.0f))
+            if (!iface->enterCarrierSense(922.8f, 200.0f))
                 return PRETX_DEFER;
             iface->exitCarrierSense(exitRearmRx);
         }
@@ -1526,7 +1623,7 @@ inline void test_sx126x_endGfsk_double_failure_aborts_tx_and_marks_rxOffline()
     auto &iface = sx126xInterface(hal);
     config.lora.sx126x_rx_boosted_gain = true;
 
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     hal.transactions.clear();
 
     // Fail SET_PACKET_TYPE(LORA) so both direct restore and recoverChipStateLoss() fail.
@@ -1541,26 +1638,17 @@ inline void test_sx126x_endGfsk_double_failure_aborts_tx_and_marks_rxOffline()
                                      "must not arm SET_RX while chip could not leave G/FSK");
 }
 
-inline void test_radiolib_bw_clamp_dedup_and_fault_recovery_escalation()
+inline void test_radiolib_fault_recovery_escalation()
 {
     auto &iface = fakeCsInterface();
 
-    // 1. BW clamp warning deduplicates per clamped target and resets on unclamped or reconfigure().
-    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 600.0f));
-    TEST_ASSERT_FALSE(iface.callShouldLogBwClamp(true, 600.0f));
-    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 800.0f));
-    TEST_ASSERT_FALSE(iface.callShouldLogBwClamp(false, 200.0f));
-    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 800.0f));
-    iface.reconfigure();
-    TEST_ASSERT_TRUE(iface.callShouldLogBwClamp(true, 800.0f));
-
-    // 2. endGfskCarrierSense() failure leaves rxOffline=true, returns false without calling startReceive(),
+    // 1. endGfskCarrierSense() failure leaves rxOffline=true, returns false without calling startReceive(),
     //    and stamps lastChipRecoveryMs so an immediate notifyCarrierSenseFault() skips a redundant second begin().
     iface.resetState();
     iface.endGfskReturn = false;
     iface.recoverReturn = true;
     Time::setTestMillis(5000);
-    TEST_ASSERT_TRUE(iface.enterCarrierSense(200.0f));
+    TEST_ASSERT_TRUE(iface.enterCarrierSense(922.8f, 200.0f));
     TEST_ASSERT_FALSE(iface.exitCarrierSense(false));
     TEST_ASSERT_TRUE(iface.getRxOffline());
     TEST_ASSERT_FALSE(iface.getIsReceiving());
@@ -1603,6 +1691,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_sx126x_carrier_sense_enter_and_exit_spi);
     RUN_TEST(test_sx126x_carrier_sense_400khz_rxbw);
     RUN_TEST(test_sx126x_carrier_sense_clamped_rxbw);
+    RUN_TEST(test_sx126x_carrier_sense_offgrid_freq_and_restore_failure_recovery);
     RUN_TEST(test_sx126x_beginGfsk_halfway_failure_rolls_back_to_lora_rx);
     RUN_TEST(test_sx126x_standbyForCarrierSense_avoids_reentrant_notify);
     RUN_TEST(test_sx126x_exitCarrierSense_rearmRx_false_vs_true);
@@ -1612,6 +1701,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_lr11x0_carrier_sense_enter_exit_and_rssi_skip_receive);
     RUN_TEST(test_lr11x0_carrier_sense_400khz_rxbw);
     RUN_TEST(test_lr11x0_carrier_sense_clamped_rxbw);
+    RUN_TEST(test_lr11x0_carrier_sense_strict_rx_gain_triggers_recovery);
 
     RUN_TEST(test_rf95_carrier_sense_enter_exit_lna_and_skip_receive);
     RUN_TEST(test_rf95_carrier_sense_400khz_rxbw);
@@ -1628,7 +1718,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_radiolib_enterCarrierSense_reentrancy_and_exit_noop);
     RUN_TEST(test_radiolib_exitCarrierSense_rearmRx_false_vs_true);
     RUN_TEST(test_radiolib_onNotify_transmit_delay_pipeline_order);
-    RUN_TEST(test_radiolib_bw_clamp_dedup_and_fault_recovery_escalation);
+    RUN_TEST(test_radiolib_fault_recovery_escalation);
 }
 
 static void runLr20x0CarrierSenseDriverTests()

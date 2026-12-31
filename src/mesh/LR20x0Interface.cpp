@@ -321,7 +321,7 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
     return reconfigureSuccess;
 }
 
-template <typename T> int16_t LR20x0Interface<T>::programModemParams(float freq)
+template <typename T> int16_t LR20x0Interface<T>::programModemParams(float freq, bool strictRxGain)
 {
     int16_t err = lora.setFrequency(freq);
     if (err != RADIOLIB_ERR_NONE) {
@@ -366,11 +366,15 @@ template <typename T> int16_t LR20x0Interface<T>::programModemParams(float freq)
         return err;
     }
 
-    // Warn-only, as in LR11x0: a rejected gain mode is cosmetic and not a lost-state signature, so
-    // it must not drag reconfigure() into a full chip reset.
+    // Warn-only during reconfigure(), strict during carrier-sense exit so gain restore failure triggers recovery.
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
-    if (err != RADIOLIB_ERR_NONE)
+    if (err != RADIOLIB_ERR_NONE) {
+        if (strictRxGain) {
+            LOG_ERROR("LR20x0 setRxBoostedGainMode %s%d", radioLibErr, err);
+            return err;
+        }
         LOG_WARN("LR20x0 setRxBoostedGainMode %s%d", radioLibErr, err);
+    }
 
     return RADIOLIB_ERR_NONE;
 }
@@ -573,11 +577,13 @@ template <typename T> int16_t LR20x0Interface<T>::standbyForCarrierSense()
     return err;
 }
 
-template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float targetDscBwKHz)
+template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectLr2021GfskRxBw(targetDscBwKHz);
-    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
-        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to LR2021 max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    if (bwSel.clamped || !std::isfinite(centerFreqMHz) || centerFreqMHz <= 0.0f) {
+        LOG_WARN("JP LBT: LR2021 cannot cover carrier-sense window (freq=%.3f MHz, bw=%.1f kHz > max %.1f kHz)", centerFreqMHz,
+                 targetDscBwKHz, bwSel.selectedKHz);
+        return false;
     }
 
     int16_t err = lora.setIrqFlags(0UL);
@@ -610,11 +616,11 @@ template <typename T> bool LR20x0Interface<T>::beginGfskCarrierSense(float targe
             module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_GFSK_PACKET_PARAMS, pktParams, sizeof(pktParams), true, true);
 
     if (err == RADIOLIB_ERR_NONE)
-        err = lora.setFrequency(getFreq(), true);
+        err = lora.setFrequency(centerFreqMHz, true);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setRxBoostedGainMode(0);
     if (err == RADIOLIB_ERR_NONE) {
-        module.setRfSwitchState(isLr20x0HighBand(getFreq()) ? LR20x0::MODE_RX_HF : LR20x0::MODE_RX);
+        module.setRfSwitchState(isLr20x0HighBand(centerFreqMHz) ? LR20x0::MODE_RX_HF : LR20x0::MODE_RX);
         const uint8_t rxTimeout[3] = {0xFF, 0xFF, 0xFF};
         err = module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_RX, rxTimeout, sizeof(rxTimeout), true, true);
     }
@@ -640,7 +646,7 @@ template <typename T> bool LR20x0Interface<T>::endGfskCarrierSense()
         err = module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_SET_PACKET_TYPE, &pktType, 1, true, true);
 
     if (err == RADIOLIB_ERR_NONE)
-        err = programModemParams(getFreq());
+        err = programModemParams(getFreq(), /*strictRxGain=*/true);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setCRC(2);
     if (err == RADIOLIB_ERR_NONE)

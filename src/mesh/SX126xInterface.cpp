@@ -296,7 +296,7 @@ bool SX126xInterface::reinitChip()
     return res == RADIOLIB_ERR_NONE;
 }
 
-int16_t SX126xInterface::programModemParams()
+int16_t SX126xInterface::programModemParams(bool strictRxGain)
 {
     // configure publicly accessible settings
     int16_t err = lora.setSpreadingFactor(sf);
@@ -358,10 +358,15 @@ int16_t SX126xInterface::programModemParams()
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     }
 
-    // Apply RX gain mode - valid in STDBY (datasheet §9.6), matches resetAGC() pattern
+    // Apply RX gain mode - valid in STDBY (datasheet §9.6); writeRegister() returns ERR_NONE, kept symmetric with LR11x0/LR20x0.
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
-    if (err != RADIOLIB_ERR_NONE)
+    if (err != RADIOLIB_ERR_NONE) {
+        if (strictRxGain) {
+            LOG_ERROR("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);
+            return err;
+        }
         LOG_WARN("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);
+    }
 
     return RADIOLIB_ERR_NONE;
 }
@@ -540,11 +545,13 @@ int16_t SX126xInterface::standbyForCarrierSense()
     return err;
 }
 
-bool SX126xInterface::beginGfskCarrierSense(float targetDscBwKHz)
+bool SX126xInterface::beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectSx126xGfskRxBw(targetDscBwKHz);
-    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
-        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to SX126x max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    if (bwSel.clamped || !std::isfinite(centerFreqMHz) || centerFreqMHz <= 0.0f) {
+        LOG_WARN("JP LBT: SX126x cannot cover carrier-sense window (freq=%.3f MHz, bw=%.1f kHz > max %.1f kHz)", centerFreqMHz,
+                 targetDscBwKHz, bwSel.selectedKHz);
+        return false;
     }
 
     int16_t err = Sx126xCmds<SX126x>::callSetDioIrqParams(lora, RADIOLIB_SX126X_IRQ_NONE, RADIOLIB_SX126X_IRQ_NONE);
@@ -565,7 +572,7 @@ bool SX126xInterface::beginGfskCarrierSense(float targetDscBwKHz)
                                                          RADIOLIB_SX126X_GFSK_WHITENING_OFF, RADIOLIB_SX126X_GFSK_PACKET_VARIABLE,
                                                          RADIOLIB_SX126X_MAX_PACKET_LENGTH);
     if (err == RADIOLIB_ERR_NONE)
-        err = lora.setFrequency(getFreq());
+        err = lora.setFrequency(centerFreqMHz);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setRxBoostedGainMode(false, false);
 
@@ -597,7 +604,7 @@ bool SX126xInterface::endGfskCarrierSense()
         err = module.SPIwriteStream(RADIOLIB_SX126X_CMD_SET_PACKET_TYPE, &type, 1);
 
     if (err == RADIOLIB_ERR_NONE)
-        err = programModemParams();
+        err = programModemParams(/*strictRxGain=*/true);
     if (err == RADIOLIB_ERR_NONE)
         err = lora.setCRC(RADIOLIB_SX126X_LORA_CRC_ON);
     if (err == RADIOLIB_ERR_NONE)

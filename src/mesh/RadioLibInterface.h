@@ -376,7 +376,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     /** Pure virtual hook for derived radio interfaces to provide instantaneous RSSI in dBm */
     int16_t getCurrentRSSI() override = 0;
 
-    bool enterCarrierSense(float targetDscBwKHz, bool *outFault = nullptr) override;
+    bool enterCarrierSense(float centerFreqMHz, float targetDscBwKHz, bool *outFault = nullptr) override;
     bool exitCarrierSense(bool rearmRx = true) override;
     void notifyCarrierSenseFault() override;
 
@@ -560,17 +560,16 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
 
     /// Standby without re-entrant onNotify() dispatch, used when entering/exiting carrier sense.
     virtual int16_t standbyForCarrierSense() { return RADIOLIB_ERR_UNSUPPORTED; }
-    virtual bool beginGfskCarrierSense(float targetDscBwKHz)
+    virtual bool beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
     {
+        (void)centerFreqMHz;
         (void)targetDscBwKHz;
         return false;
     }
     virtual bool endGfskCarrierSense() { return true; }
-    bool shouldLogCarrierSenseBwClamp(bool clamped, float targetDscBwKHz);
 
     bool inCarrierSense = false;
     bool carrierSenseSeqHeld = false;
-    float lastLoggedClampedCsBwKHz = 0.0f;
 #if HAS_LORA_FEM
     bool savedFemLnaEnabled = true;
     bool femLnaBypassedForCs = false;
