@@ -34,7 +34,9 @@ class LoRaFEMInterface
     /** Persist the AUTO decision if it differs from the saved one, so a reboot starts from it; call outside the radio lock */
     void saveLnaAutoDecision(void);
     /** Gain ahead of the radio that its RSSI includes; subtract it to refer a reading to the antenna */
-    int16_t getRxLnaGainDb(void) { return (lna_can_control && lna_enabled) ? lna_gain_db : 0; }
+    int16_t getRxLnaGainDb(void) { return (lna_can_control && lna_enabled && !lna_hw_fault) ? lna_gain_db : 0; }
+    /** True when the last hardware LNA path write failed and needs a retry */
+    bool hasLnaHwFault(void) const { return lna_hw_fault; }
     /** int, not int8_t: subtracting PA gain from a very low request would wrap to a high drive */
     int powerConversion(int loraOutputPower);
     bool isLnaCanControl(void) { return lna_can_control; }
@@ -54,6 +56,7 @@ class LoRaFEMInterface
     LnaAutoSelector lna_auto_selector;
     int8_t lna_auto_saved = -1; // decision on disk: -1 none, 0 bypassed, 1 in
     bool loadLnaAutoDecision(bool &lnaOn);
+    bool lna_hw_fault = false;
     bool high_power_pa = true;
 };
 extern LoRaFEMInterface loraFEMInterface;

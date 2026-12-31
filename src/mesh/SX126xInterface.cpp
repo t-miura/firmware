@@ -358,8 +358,17 @@ int16_t SX126xInterface::programModemParams(bool strictRxGain)
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_INVALID_RADIO_SETTING);
     }
 
-    // Apply RX gain mode - valid in STDBY (datasheet §9.6); writeRegister() returns ERR_NONE, kept symmetric with LR11x0/LR20x0.
+    // Apply RX gain mode - valid in STDBY (datasheet §9.6). SX126x::writeRegister() drops SPItransferStream's status,
+    // so carrier-sense restore (strictRxGain) follows with a status-checked SPIwriteStream on REG_RX_GAIN (0x08AC).
     err = lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain);
+    if (strictRxGain && err == RADIOLIB_ERR_NONE) {
+        const uint8_t rxGain =
+            config.lora.sx126x_rx_boosted_gain ? RADIOLIB_SX126X_RX_GAIN_BOOSTED : RADIOLIB_SX126X_RX_GAIN_POWER_SAVING;
+        const uint8_t regCmd[3] = {RADIOLIB_SX126X_CMD_WRITE_REGISTER,
+                                   static_cast<uint8_t>((RADIOLIB_SX126X_REG_RX_GAIN >> 8) & 0xFF),
+                                   static_cast<uint8_t>(RADIOLIB_SX126X_REG_RX_GAIN & 0xFF)};
+        err = module.SPIwriteStream(regCmd, sizeof(regCmd), &rxGain, 1);
+    }
     if (err != RADIOLIB_ERR_NONE) {
         if (strictRxGain) {
             LOG_ERROR("SX126X setRxBoostedGainMode %s%d", radioLibErr, err);

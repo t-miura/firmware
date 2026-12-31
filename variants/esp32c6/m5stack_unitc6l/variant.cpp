@@ -102,12 +102,18 @@ bool c6l_set_lna_en(bool enable)
         }
         return true;
     }
-    Wire.beginTransmission(PI4IO_M_ADDR);
-    Wire.write(PI4IO_REG_OUT_SET);
-    Wire.write(nextOut);
-    const uint8_t err = Wire.endTransmission();
-    if (err == 0) {
-        pi4ioOutSetShadow = nextOut;
+    uint8_t err = 4;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0)
+            delayMicroseconds(100);
+        Wire.beginTransmission(PI4IO_M_ADDR);
+        Wire.write(PI4IO_REG_OUT_SET);
+        Wire.write(nextOut);
+        err = Wire.endTransmission();
+        if (err == 0) {
+            pi4ioOutSetShadow = nextOut;
+            break;
+        }
     }
     if (mtx) {
         xSemaphoreGive(mtx);

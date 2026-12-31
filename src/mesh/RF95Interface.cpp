@@ -449,10 +449,21 @@ bool RF95Interface::beginGfskCarrierSense(float centerFreqMHz, float targetDscBw
     if (err == RADIOLIB_ERR_NONE) {
         setTransmitEnable(false);
         module.setRfSwitchState(Module::MODE_RX);
-        module.SPIwriteRegister(RADIOLIB_SX127X_REG_OP_MODE, RADIOLIB_SX127X_FSK_OOK | lfBit | RADIOLIB_SX127X_RX);
-        // Wait 1ms for PLL/AFE startup and 8-sample FSK RSSI smoother settling (Semtech SX1276IsChannelFree).
-        if (module.hal)
-            module.hal->delay(1);
+        const uint8_t targetRxMode = RADIOLIB_SX127X_FSK_OOK | RADIOLIB_SX127X_RX;
+        bool rxConfirmed = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            module.SPIwriteRegister(RADIOLIB_SX127X_REG_OP_MODE, targetRxMode | lfBit);
+            // Wait 1ms for PLL/AFE startup and 8-sample FSK RSSI smoother settling (Semtech SX1276IsChannelFree),
+            // then read back REG_OP_MODE to confirm FSK RX under -DRADIOLIB_SPI_PARANOID=0.
+            if (module.hal)
+                module.hal->delay(1);
+            if ((module.SPIreadRegister(RADIOLIB_SX127X_REG_OP_MODE) & 0x87) == targetRxMode) {
+                rxConfirmed = true;
+                break;
+            }
+        }
+        if (!rxConfirmed)
+            err = RADIOLIB_ERR_SPI_WRITE_FAILED;
     }
 
     if (err != RADIOLIB_ERR_NONE) {
