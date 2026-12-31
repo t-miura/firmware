@@ -364,11 +364,13 @@ template <typename T> int16_t SX128xInterface<T>::standbyForCarrierSense()
     return err;
 }
 
-template <typename T> bool SX128xInterface<T>::beginGfskCarrierSense(float targetDscBwKHz)
+template <typename T> bool SX128xInterface<T>::beginGfskCarrierSense(float centerFreqMHz, float targetDscBwKHz)
 {
     const GfskRxBwSelection bwSel = selectSx128xGfskBrBw(targetDscBwKHz);
-    if (shouldLogCarrierSenseBwClamp(bwSel.clamped, targetDscBwKHz)) {
-        LOG_WARN("JP LBT: requested %.1f kHz GFSK RX BW clamped to SX128x max %.1f kHz", targetDscBwKHz, bwSel.selectedKHz);
+    if (bwSel.clamped || !std::isfinite(centerFreqMHz) || centerFreqMHz <= 0.0f) {
+        LOG_WARN("JP LBT: SX128x cannot cover carrier-sense window (freq=%.3f MHz, bw=%.1f kHz > max %.1f kHz)", centerFreqMHz,
+                 targetDscBwKHz, bwSel.selectedKHz);
+        return false;
     }
 
     gainModeSaved = false;
@@ -393,7 +395,7 @@ template <typename T> bool SX128xInterface<T>::beginGfskCarrierSense(float targe
                                                     RADIOLIB_SX128X_GFSK_FLRC_PACKET_VARIABLE);
     }
     if (err == RADIOLIB_ERR_NONE)
-        err = lora.setFrequency(getFreq());
+        err = lora.setFrequency(centerFreqMHz);
     if (err == RADIOLIB_ERR_NONE) {
         setRxTxPins(true);
         module.setRfSwitchState(Module::MODE_RX);

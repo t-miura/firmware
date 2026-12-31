@@ -50,8 +50,6 @@ static bool pi4ioReadByte(uint8_t addr, uint8_t reg, uint8_t *value)
     if (txErr == 0 && Wire.requestFrom(addr, (uint8_t)1) == 1 && Wire.available()) {
         *value = Wire.read();
         ok = true;
-    } else {
-        *value = 0;
     }
     if (mtx) {
         xSemaphoreGive(mtx);
@@ -59,9 +57,9 @@ static bool pi4ioReadByte(uint8_t addr, uint8_t reg, uint8_t *value)
     return ok;
 }
 
-void i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value)
+bool i2c_read_byte(uint8_t addr, uint8_t reg, uint8_t *value)
 {
-    (void)pi4ioReadByte(addr, reg, value);
+    return pi4ioReadByte(addr, reg, value);
 }
 
 /*******************************************************************/
@@ -81,9 +79,9 @@ static bool pi4ioWriteByte(uint8_t addr, uint8_t reg, uint8_t value)
     return err == 0;
 }
 
-void i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value)
+bool i2c_write_byte(uint8_t addr, uint8_t reg, uint8_t value)
 {
-    (void)pi4ioWriteByte(addr, reg, value);
+    return pi4ioWriteByte(addr, reg, value);
 }
 
 bool c6l_set_lna_en(bool enable)

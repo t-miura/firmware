@@ -19,6 +19,7 @@
 #include "detect/LoRaRadioType.h"
 #include "main.h"
 #include "meshUtils.h" // for pow_of_2
+#include "regulatory/GfskCarrierSenseBw.h"
 #include "regulatory/JapanRegulatory.h"
 #include "regulatory/JapanTxHook.h"
 #include "sleep.h"
@@ -1521,7 +1522,28 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
             newRegion->getSlotPlan(check_bw).count > 0 ? newRegion->unrasteredSlotCount(check_bw) : 0;
         preMigrationSlots = unrasteredSlots;
         if (isJP) {
-            if (!JapanRegulatory::isBandwidthAllowedForDevice(newRegion, check_bw, jpLimits)) {
+            if (check_bw > JapanTxHook::MAX_TX_BW_KHZ + 0.1f) {
+                if (!clamp) {
+                    LOG_INFO("Custom LoRa bandwidth %.1fkHz exceeds %.0fkHz carrier-sense limit for %s, defer to clamp", check_bw,
+                             JapanTxHook::MAX_TX_BW_KHZ, newRegion->name);
+                    return false;
+                }
+                const char *defaultName = DisplayFormatters::getModemPresetDisplayName(regionDefault, false, true);
+                snprintf(err_string, sizeof(err_string),
+                         "Custom LoRa bandwidth %.1fkHz exceeds %.0fkHz carrier-sense limit for %s, clamped to %s", check_bw,
+                         JapanTxHook::MAX_TX_BW_KHZ, newRegion->name, defaultName);
+                LOG_INFO("%s", err_string);
+                sendErrorNotification(err_string, meshtastic_ClientNotification_NotificationType_LORA_BANDWIDTH_EXCEEDS_REGION,
+                                      meshtastic_LogRecord_Level_INFO);
+                const uint32_t currentSlots = frequencySlotCount(loraConfig);
+                preMigrationSlots = currentSlots > unrasteredSlots ? currentSlots : unrasteredSlots;
+                loraConfig.use_preset = true;
+                loraConfig.modem_preset = regionDefault;
+                loraConfig.coding_rate = 0;
+                loraConfig.channel_num =
+                    JapanRegulatory::getFallbackSlotForDevice(loraConfig, effectiveChannelName(loraConfig), newRegion, jpLimits);
+                check_bw = modemPresetToBwKHz(loraConfig.modem_preset, newRegion->wideLora);
+            } else if (!JapanRegulatory::isBandwidthAllowedForDevice(newRegion, check_bw, jpLimits)) {
                 if (!clamp) {
                     LOG_INFO("Custom bandwidth %.1fkHz not allowed for this device in %s, defer to clamp", check_bw,
                              newRegion->name);
@@ -1684,7 +1706,8 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
     } else {
         if (isJP) {
             const float effectiveFreq = loraConfig.override_frequency + loraConfig.frequency_offset;
-            if (!JapanRegulatory::isFrequencyRangeAllowed(effectiveFreq, check_bw, jpLimits, newRegion->bandSplitMHz)) {
+            if (!JapanRegulatory::isFrequencyRangeAllowed(effectiveFreq, check_bw, jpLimits, newRegion->bandSplitMHz) ||
+                !computeAribCarrierSenseWindow(effectiveFreq, check_bw, JapanTxHook::MAX_CARRIER_SENSE_UNITS).valid) {
                 if (!clamp) {
                     LOG_INFO("Override frequency %.3f MHz invalid for this device in %s, defer to clamp", effectiveFreq,
                              newRegion->name);
@@ -1730,7 +1753,8 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
                 postCenter = postPlan.centerFreq(postSlot - 1) + loraConfig.frequency_offset;
         }
         if (!JapanRegulatory::isBandwidthAllowed(postBw, jpLimits) ||
-            !JapanRegulatory::isFrequencyRangeAllowed(postCenter, postBw, jpLimits, newRegion->bandSplitMHz)) {
+            !JapanRegulatory::isFrequencyRangeAllowed(postCenter, postBw, jpLimits, newRegion->bandSplitMHz) ||
+            !computeAribCarrierSenseWindow(postCenter, postBw, JapanTxHook::MAX_CARRIER_SENSE_UNITS).valid) {
             if (loraConfig.tx_enabled) {
                 loraConfig.tx_enabled = false;
                 snprintf(err_string, sizeof(err_string), "No valid LoRa setting fits this device in %s; disabling TX",

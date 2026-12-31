@@ -3635,25 +3635,32 @@ static void test_handleSetConfig_jpGiteki_txPowerLocalClampsAndNotifies()
     TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
     TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
 
-    // 2. Switching to custom 500 kHz (1 dBm cap) with tx_power = 6 clamps tx_power to 1 + Level_INFO
-    resetBaseline();
+    // 2. Switching to custom 250 kHz (1 dBm 2-unit cap) with tx_power = 6 clamps tx_power to 1 + Level_INFO;
+    //    custom 500 kHz clamps locally to LITE_FAST under the <=250 kHz LBT cap.
     {
-        meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
-                                                meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
-        c.payload_variant.lora.bandwidth = 500;
-        c.payload_variant.lora.spread_factor = 7;
-        c.payload_variant.lora.coding_rate = 5;
-        c.payload_variant.lora.channel_num = 4;
-        c.payload_variant.lora.tx_power = 6;
-        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+        JapanRegulatory::GitekiLimits twoUnit = {920.5f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+        twoUnit.maxTxPower1UnitDbm = 6;
+        twoUnit.maxTxPower2UnitDbm = 1;
+        JapanRegulatory::ScopedTestGitekiLimits twoUnitScope(twoUnit);
+        resetBaseline();
+        {
+            meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
+                                                    meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+            c.payload_variant.lora.bandwidth = 250;
+            c.payload_variant.lora.spread_factor = 7;
+            c.payload_variant.lora.coding_rate = 5;
+            c.payload_variant.lora.channel_num = 6;
+            c.payload_variant.lora.tx_power = 6;
+            TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, false));
+        }
+        TEST_ASSERT_FALSE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL_UINT16(250, config.lora.bandwidth);
+        TEST_ASSERT_EQUAL_UINT32(6, config.lora.channel_num);
+        TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
+        TEST_ASSERT_FALSE(capturedLevels.empty());
+        TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
     }
-    TEST_ASSERT_FALSE(config.lora.use_preset);
-    TEST_ASSERT_EQUAL_UINT16(500, config.lora.bandwidth);
-    TEST_ASSERT_EQUAL_UINT32(4, config.lora.channel_num);
-    TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
-    TEST_ASSERT_FALSE(capturedLevels.empty());
-    TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
-    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
 
     // 3. tx_power = 0 (default max) and low negative power (-5, -9 dBm) succeed with zero notifications
     for (int8_t okPower : {int8_t(0), int8_t(-5), int8_t(-9)}) {
@@ -3749,7 +3756,7 @@ static void test_handleSetConfig_jpGiteki_txPowerRemoteClampsWhileFreqRefuses()
     TEST_ASSERT_EQUAL(meshtastic_LogRecord_Level_INFO, capturedLevels[0]);
     TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
 
-    // 2. Remote valid custom 500 kHz (1 dBm cap) carrying tx_power = 6 -> accepted, clamps tx_power to 1 dBm
+    // 2a. Remote custom 500 kHz is refused under the <=250 kHz LBT cap.
     setupActiveBaseline();
     {
         meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
@@ -3759,12 +3766,31 @@ static void test_handleSetConfig_jpGiteki_txPowerRemoteClampsWhileFreqRefuses()
         c.payload_variant.lora.coding_rate = 5;
         c.payload_variant.lora.channel_num = 4;
         c.payload_variant.lora.tx_power = 6;
-        TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+        TEST_ASSERT_FALSE(testAdmin->handleSetConfig(c, true));
     }
-    TEST_ASSERT_FALSE(config.lora.use_preset);
-    TEST_ASSERT_EQUAL_UINT16(500, config.lora.bandwidth);
-    TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
-    TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+
+    // 2b. Remote valid custom 250 kHz (1 dBm 2-unit cap) carrying tx_power = 6 -> accepted, clamps tx_power to 1 dBm
+    {
+        JapanRegulatory::GitekiLimits twoUnit = {920.5f, 923.5f, 0.0f, 250.0f, 0u, 2u, 0u};
+        twoUnit.maxTxPower1UnitDbm = 6;
+        twoUnit.maxTxPower2UnitDbm = 1;
+        JapanRegulatory::ScopedTestGitekiLimits twoUnitScope(twoUnit);
+        setupActiveBaseline();
+        {
+            meshtastic_Config c = makeLoraSetConfig(meshtastic_Config_LoRaConfig_RegionCode_JP, false,
+                                                    meshtastic_Config_LoRaConfig_ModemPreset_LITE_FAST);
+            c.payload_variant.lora.bandwidth = 250;
+            c.payload_variant.lora.spread_factor = 7;
+            c.payload_variant.lora.coding_rate = 5;
+            c.payload_variant.lora.channel_num = 6;
+            c.payload_variant.lora.tx_power = 6;
+            TEST_ASSERT_TRUE(testAdmin->handleSetConfig(c, true));
+        }
+        TEST_ASSERT_FALSE(config.lora.use_preset);
+        TEST_ASSERT_EQUAL_UINT16(250, config.lora.bandwidth);
+        TEST_ASSERT_EQUAL_INT8(1, config.lora.tx_power);
+        TEST_ASSERT_EQUAL_INT(1, warningsContaining("for this device"));
+    }
 
     // 3. Remote region switch US -> JP with valid LITE_FAST carrying tx_power = 30 -> switches to JP, clamps to 6 dBm
     channels.initDefaults();
