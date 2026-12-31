@@ -300,7 +300,7 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     virtual bool recoverChipStateLoss() { return false; }
 
     /** Throttled recoverChipStateLoss(), so a dead chip can't stall the RX/TX hot paths with repeated begin(). */
-    bool maybeRecoverChipStateLoss();
+    bool maybeRecoverChipStateLoss(bool *outAttempted = nullptr);
 
     uint32_t lastChipRecoveryMs = 0;
 

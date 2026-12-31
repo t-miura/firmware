@@ -299,6 +299,50 @@ inline void test_sx126x_carrier_sense_offgrid_freq_and_restore_failure_recovery(
                                      "SX126x LoRa restore failure must escalate to recoverChipStateLoss()");
 }
 
+inline void test_sx126x_carrier_sense_strict_rx_gain_triggers_recovery()
+{
+    struct StrictGainSx1262Interface : TestSx1262Interface {
+        using TestSx1262Interface::TestSx1262Interface;
+        uint32_t recoverCalls = 0;
+        bool recoverChipStateLoss() override
+        {
+            recoverCalls++;
+            return true;
+        }
+    };
+    RecordingHal &hal = freshHal();
+    static RecordingLockingHal strictHal(hal);
+    config.lora.region = meshtastic_Config_LoRaConfig_RegionCode_US;
+    initRegion();
+    static StrictGainSx1262Interface *strictIface = new StrictGainSx1262Interface(&strictHal);
+    strictIface->recoverCalls = 0;
+    sx126xAnswerLora(hal);
+    hal.reply({RADIOLIB_SX126X_CMD_GET_IRQ_STATUS}, 0x00, {0x04, 0x04});
+    strictIface->prepareForCarrierSense(hal);
+    config.lora.sx126x_rx_boosted_gain = true;
+
+    TEST_ASSERT_TRUE(strictIface->enterCarrierSense(922.8f, 200.0f));
+    hal.transactions.clear();
+    hal.reply({RADIOLIB_SX126X_CMD_WRITE_REGISTER, static_cast<uint8_t>((RADIOLIB_SX126X_REG_RX_GAIN >> 8) & 0xFF),
+               static_cast<uint8_t>(RADIOLIB_SX126X_REG_RX_GAIN & 0xFF)},
+              RADIOLIB_SX126X_STATUS_CMD_FAILED);
+    TEST_ASSERT_TRUE(strictIface->exitCarrierSense(true));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, strictIface->recoverCalls,
+                                     "SX126x checked REG_RX_GAIN write failure must escalate to recoverChipStateLoss()");
+
+    // Without a stubbed recovery override, persistent REG_RX_GAIN failure fails closed and marks rxOffline.
+    RecordingHal &hal2 = freshHal();
+    auto &realIface = sx126xInterface(hal2);
+    config.lora.sx126x_rx_boosted_gain = true;
+    TEST_ASSERT_TRUE(realIface.enterCarrierSense(922.8f, 200.0f));
+    hal2.transactions.clear();
+    hal2.reply({RADIOLIB_SX126X_CMD_WRITE_REGISTER, static_cast<uint8_t>((RADIOLIB_SX126X_REG_RX_GAIN >> 8) & 0xFF),
+                static_cast<uint8_t>(RADIOLIB_SX126X_REG_RX_GAIN & 0xFF)},
+               RADIOLIB_SX126X_STATUS_CMD_FAILED);
+    TEST_ASSERT_FALSE(realIface.exitCarrierSense(true));
+    TEST_ASSERT_TRUE(realIface.getRxOffline());
+}
+
 inline void test_sx126x_beginGfsk_halfway_failure_rolls_back_to_lora_rx()
 {
     RecordingHal &hal = freshHal();
@@ -856,6 +900,24 @@ inline void test_rf95_carrier_sense_clamped_rxbw()
     TEST_ASSERT_FALSE(iface.getInCarrierSense());
     TEST_ASSERT_TRUE(iface.getIsReceiving());
     TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_LORA, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x80);
+}
+
+inline void test_rf95_carrier_sense_unconfirmed_fsk_rx_aborts_to_lora()
+{
+    RecordingHal &hal = freshHal();
+    auto &iface = rf95Interface(hal);
+    hal.acceptRegWrite = [](uint8_t reg, uint8_t val) {
+        return !(reg == RADIOLIB_SX127X_REG_OP_MODE && (val & 0x87) == (RADIOLIB_SX127X_FSK_OOK | RADIOLIB_SX127X_RX));
+    };
+
+    bool fault = false;
+    TEST_ASSERT_FALSE_MESSAGE(iface.enterCarrierSense(922.8f, 200.0f, &fault),
+                              "RF95 must fail carrier-sense entry when REG_OP_MODE does not confirm FSK RX");
+    TEST_ASSERT_TRUE(fault);
+    TEST_ASSERT_FALSE(iface.getInCarrierSense());
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_LORA, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x80);
+    TEST_ASSERT_EQUAL_UINT8(RADIOLIB_SX127X_RXCONTINUOUS, hal.registers[RADIOLIB_SX127X_REG_OP_MODE] & 0x07);
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,6 +1719,18 @@ inline void test_radiolib_fault_recovery_escalation()
     iface.notifyCarrierSenseFault();
     TEST_ASSERT_EQUAL_UINT32(0, iface.recoverCalls);
 
+    // 2. Unthrottled failed recoverChipStateLoss() in notifyCarrierSenseFault() must invalidate stale RX and mark rxOffline,
+    //    whereas a throttled call within the 30s window must leave healthy RX untouched.
+    iface.resetState();
+    iface.recoverReturn = false;
+    Time::setTestMillis(8000);
+    TEST_ASSERT_TRUE(iface.getIsReceiving());
+    TEST_ASSERT_FALSE(iface.getRxOffline());
+    iface.notifyCarrierSenseFault();
+    TEST_ASSERT_EQUAL_UINT32(1, iface.recoverCalls);
+    TEST_ASSERT_FALSE_MESSAGE(iface.getIsReceiving(), "failed recovery attempt must clear stale isReceiving");
+    TEST_ASSERT_TRUE_MESSAGE(iface.getRxOffline(), "failed recovery attempt must mark rxOffline for maintenance retry");
+
     // 3. notifyCarrierSenseFault() runs throttled recovery and re-arms RX on success without triggering a boot-loop
     //    when LoRa RX remains healthy across > MAX_CHIP_RECOVERY_FAILURES throttle windows.
     iface.resetState();
@@ -1668,10 +1742,14 @@ inline void test_radiolib_fault_recovery_escalation()
     TEST_ASSERT_EQUAL_UINT32(1, iface.recoverCalls);
     TEST_ASSERT_EQUAL_UINT32(1, iface.startReceiveCalls);
 
-    // Within 30s throttle window, a second fault does not re-run begin().
+    // Within 30s throttle window, a second fault does not re-run begin() and leaves healthy RX online.
     Time::setTestMillis(15000);
+    iface.recoverReturn = false;
     iface.notifyCarrierSenseFault();
     TEST_ASSERT_EQUAL_UINT32(1, iface.recoverCalls);
+    TEST_ASSERT_TRUE_MESSAGE(iface.getIsReceiving(), "throttled recovery must not clear healthy isReceiving");
+    TEST_ASSERT_FALSE_MESSAGE(iface.getRxOffline(), "throttled recovery must not mark healthy RX offline");
+    iface.recoverReturn = true;
 
     for (uint8_t i = 1; i <= RadioLibInterface::MAX_CHIP_RECOVERY_FAILURES + 2; ++i) {
         Time::setTestMillis(10000 + i * 35000UL);
@@ -1692,6 +1770,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_sx126x_carrier_sense_400khz_rxbw);
     RUN_TEST(test_sx126x_carrier_sense_clamped_rxbw);
     RUN_TEST(test_sx126x_carrier_sense_offgrid_freq_and_restore_failure_recovery);
+    RUN_TEST(test_sx126x_carrier_sense_strict_rx_gain_triggers_recovery);
     RUN_TEST(test_sx126x_beginGfsk_halfway_failure_rolls_back_to_lora_rx);
     RUN_TEST(test_sx126x_standbyForCarrierSense_avoids_reentrant_notify);
     RUN_TEST(test_sx126x_exitCarrierSense_rearmRx_false_vs_true);
@@ -1706,6 +1785,7 @@ static void runCarrierSenseDriverTests()
     RUN_TEST(test_rf95_carrier_sense_enter_exit_lna_and_skip_receive);
     RUN_TEST(test_rf95_carrier_sense_400khz_rxbw);
     RUN_TEST(test_rf95_carrier_sense_clamped_rxbw);
+    RUN_TEST(test_rf95_carrier_sense_unconfirmed_fsk_rx_aborts_to_lora);
 
     RUN_TEST(test_sx128x_carrier_sense_enter_and_exit_spi);
     RUN_TEST(test_sx128x_carrier_sense_400khz_rxbw);
