@@ -24,6 +24,9 @@
 
 #define USE_LFXO // Board uses 32khz crystal for LF
 
+// BLE TX power in dBm. The Bluefruit default is 0; +4 is the safe maximum across regions.
+#define NRF52_BLE_TX_POWER 4
+
 /*----------------------------------------------------------------------------
  *        Headers
  *----------------------------------------------------------------------------*/
