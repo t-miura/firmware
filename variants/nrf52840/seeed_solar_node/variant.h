@@ -7,6 +7,9 @@
 #define VARIANT_MCK (64000000ul) // Master clock frequency
 #define USE_LFXO                 // 32.768kHz crystal for LFCLK
 
+// BLE TX power in dBm. The Bluefruit default is 0; +8 is the nRF52840 maximum.
+#define NRF52_BLE_TX_POWER 8
+
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  Pin Capacity Definitions
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

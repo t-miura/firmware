@@ -7,6 +7,9 @@
 #define USE_LFXO // Board uses 32khz crystal for LF
 // #define USE_LFRC    // Board uses RC for LF
 
+// BLE TX power in dBm. The Bluefruit default is 0; +8 is the nRF52840 maximum.
+#define NRF52_BLE_TX_POWER 8
+
 /*----------------------------------------------------------------------------
  *        Headers
  *----------------------------------------------------------------------------*/
