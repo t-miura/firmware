@@ -63,6 +63,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BUTTON_PIN 9 // Power/wake button (GPIO 9), active high
 #define BUTTON_ACTIVE_LOW false
 #define BUTTON_ACTIVE_PULLUP false
+#define BUTTON_WAKE_ACTIVE_HIGH
 // The default ANY_LOW wakes instantly on the idle-low button, so shutdown turns into a reboot.
 #define ESP32S3_WAKE_TYPE ESP_EXT1_WAKEUP_ANY_HIGH
 
@@ -74,7 +75,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define I2C_SCL1 48 // I2C1: SCL
 
 // I2C0 devices: TCA6424 IO expander, YSN8900E RTC
-// I2C1 devices: ES8311, ES7243E, SHT4X, LSM6DSO, BMM350
+// I2C1 devices: ES8311, ES7243E, SPA06, LSM6DSO, BMM350
 
 // IO Expander (TCA6424)
 #define HAS_IO_EXPANDER
@@ -160,6 +161,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define LR2021_DIO3_TCXO_VOLTAGE 3.0
 #define LR2021_DIO_AS_RF_SWITCH
 
+// Only the Sub-G RF port is wired; 2.4 GHz is unconnected, so LR2021Interface::wideLora() reports false.
+#define LR2021_NO_2G4
+
 // JP Giteki limits (Seeed Wio-LR2021, MIC 217-263366: n=1,2 up to 250 kHz in 920.5-923.5 MHz; 1.65mW->2dBm, 11.00mW->10dBm)
 #define JP_GITEKI_FREQ_MIN_MHZ 920.5f
 #define JP_GITEKI_FREQ_MAX_MHZ 923.5f
@@ -169,7 +173,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define JP_GITEKI_MAX_TX_POWER_1UNIT_DBM 2
 #define JP_GITEKI_MAX_TX_POWER_2UNIT_DBM 10
 
-// GPS/GNSS - L76K (UART)
+// GPS/GNSS - Airoha AG3335 (UART)
 #define HAS_GPS 1
 #define GPS_BAUDRATE 115200
 #define GPS_TX_PIN 43          // UART1 TX
@@ -195,7 +199,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define ES8311_I2C_ADDR 0x18 // I2C address for ES8311
 
 #define HAS_ES7243E
-#define ES7243E_I2C_ADDR 0x14 // I2C address for ES7243E ADC Note: May conflict with BMM350 sensor in some configs
+#define ES7243E_I2C_ADDR 0x14 // A BMM350 strapped to 0x14 would answer here too, see es7243ePowerDown()
 
 // NS4150B amp rail on the expander: powered per playback with a short off-grace; the codec idles down when unused.
 #define AUDIO_AMP_ENABLE(on) x2AudioAmpSet(on)
