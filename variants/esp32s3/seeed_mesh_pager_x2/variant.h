@@ -33,6 +33,19 @@ constexpr uint8_t EXP_PIN_GNSS_RST = 23;
 bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
 uint32_t x2TakeCodecLeadInMs();
+
+void x2SetPlaybackPower(bool on);
+bool x2AudioBusy();
+bool x2FeedbackActive();
+uint32_t x2CancelFeedback();
+struct _InputEvent;
+bool x2HandleFeedback(const _InputEvent *event);
+class AudioOutputI2S;
+int32_t x2ServiceFeedback(AudioOutputI2S &out);
+
+#define BOARD_KEY_FEEDBACK(event) x2HandleFeedback(event)
+#define BOARD_AUDIO_SERVICE(out) x2ServiceFeedback(out)
+
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
@@ -50,6 +63,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BUTTON_PIN 9 // Power/wake button (GPIO 9), active high
 #define BUTTON_ACTIVE_LOW false
 #define BUTTON_ACTIVE_PULLUP false
+#define BUTTON_WAKE_ACTIVE_HIGH
 // The default ANY_LOW wakes instantly on the idle-low button, so shutdown turns into a reboot.
 #define ESP32S3_WAKE_TYPE ESP_EXT1_WAKEUP_ANY_HIGH
 
@@ -61,7 +75,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define I2C_SCL1 48 // I2C1: SCL
 
 // I2C0 devices: TCA6424 IO expander, YSN8900E RTC
-// I2C1 devices: ES8311, ES7243E, SHT4X, LSM6DSO, BMM350
+// I2C1 devices: ES8311, ES7243E, SPA06, LSM6DSO, BMM350
 
 // IO Expander (TCA6424)
 #define HAS_IO_EXPANDER
@@ -74,6 +88,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define ADC_CHANNEL ADC_CHANNEL_0  // ADC1_GPIO1_CHANNEL
 #define ADC_MULTIPLIER 2.0 * 1.045 // 2.0 divider + 4.5% correction
 #define USB_HOST_PWR_DETECT
+
+// The last point sets the low-battery threshold.
+#define OCV_ARRAY 4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300
 
 #define USE_POWERSAVE
 #define SLEEP_TIME 120
@@ -144,7 +161,10 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define LR2021_DIO3_TCXO_VOLTAGE 3.0
 #define LR2021_DIO_AS_RF_SWITCH
 
-// GPS/GNSS - L76K (UART)
+// Only the Sub-G RF port is wired; 2.4 GHz is unconnected, so LR2021Interface::wideLora() reports false.
+#define LR2021_NO_2G4
+
+// GPS/GNSS - Airoha AG3335 (UART)
 #define HAS_GPS 1
 #define GPS_BAUDRATE 115200
 #define GPS_TX_PIN 43          // UART1 TX
@@ -170,7 +190,7 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define ES8311_I2C_ADDR 0x18 // I2C address for ES8311
 
 #define HAS_ES7243E
-#define ES7243E_I2C_ADDR 0x14 // I2C address for ES7243E ADC Note: May conflict with BMM350 sensor in some configs
+#define ES7243E_I2C_ADDR 0x14 // A BMM350 strapped to 0x14 would answer here too, see es7243ePowerDown()
 
 // NS4150B amp rail on the expander: powered per playback with a short off-grace; the codec idles down when unused.
 #define AUDIO_AMP_ENABLE(on) x2AudioAmpSet(on)
@@ -178,8 +198,11 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
-#define HAS_SHT4X   // Temperature/Humidity on I2C
+#define HAS_SPA06 1 // SPA06-003 barometer on Wire1
 #define HAS_LSM6DSO // IMU (Accel/Gyro) on I2C
+
+// The BMM350 positive Y axis points toward the bottom edge of the display.
+#define BMM350_HEADING_INVERT_Y
 
 // RTC
 #define YSN8900E_RTC 0x32

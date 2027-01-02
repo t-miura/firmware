@@ -12,6 +12,11 @@
 #include "UptimeClock.h"
 #include "airtime.h"
 #include "configuration.h"
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+#include "input/InputBroker.h"
+#endif
+#include <algorithm>
+
 #include "gps/GPSLog.h"
 #include "gps/GeoCoord.h"
 #include "gps/RTC.h"
@@ -23,6 +28,17 @@
 #include <Throttle.h>
 
 PositionModule *positionModule;
+
+// Deep sleep reboots, so wait while the user is typing or reading; recent input holds off for the screen timeout
+static bool recentInputHoldsOffSleep()
+{
+#if !MESHTASTIC_EXCLUDE_INPUTBROKER
+    return inputBroker && inputBroker->hadInputWithinMs(
+                              Default::getConfiguredOrDefaultMs(config.display.screen_on_secs, default_screen_on_secs));
+#else
+    return false;
+#endif
+}
 
 PositionModule::PositionModule()
     : ProtobufModule("position", meshtastic_PortNum_POSITION_APP, &meshtastic_Position_msg), concurrency::OSThread("Position")
@@ -115,12 +131,19 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
     }
 
     nodeDB->updatePosition(sender, p);
-    precision = getPositionPrecisionForChannel(mp.channel);
 
 #if !MESHTASTIC_EXCLUDE_WAYPOINT
-    if (geofenceModule && !isLocal)
-        geofenceModule->evaluatePosition(sender, p);
+    if (geofenceModule) {
+        // Other nodes' positions raise geofence alerts; our own decides whether a privacy zone holds our precision down.
+        if (isLocal)
+            geofenceModule->evaluateOurPosition(p.latitude_i, p.longitude_i, nodeDB->hasLocalPositionSinceBoot(),
+                                                Time::stampMillis());
+        else
+            geofenceModule->evaluatePosition(sender, p);
+    }
 #endif
+    // Read after the evaluation above, or allocReply() answers a request with the clamp this fix just replaced.
+    precision = getPositionPrecisionForChannel(mp.channel);
 
     return false; // Let others look at this message also if they want
 }
@@ -257,9 +280,19 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket(uint32_t atPrecision)
     LOG_INFO("Position packet: time=%i lat=%i lon=%i", p.time, p.latitude_i, p.longitude_i);
 
 #ifndef MESHTASTIC_EXCLUDE_ATAK
-    // TAK Tracker devices should send their position in a TAK packet over the ATAK port
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER)
-        return allocAtakPli();
+    // TAK Tracker devices should send their position in a TAK packet over the ATAK port. That packet is built from
+    // localPosition, not from p above, so a privacy zone is applied here to a copy. Channel precision has never applied
+    // to TAK and still doesn't.
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
+        const uint32_t privacyClamp = getPositionPrivacyClamp();
+        if (privacyClamp == 0)
+            return nullptr;
+        meshtastic_Position takPosition = meshtastic_Position_init_default;
+        takPosition.latitude_i = localPosition.latitude_i;
+        takPosition.longitude_i = localPosition.longitude_i;
+        applyPositionPrecision(takPosition, std::min<uint32_t>(32, privacyClamp));
+        return allocAtakPli(takPosition.latitude_i, takPosition.longitude_i);
+    }
 #endif
 
     return allocDataProtobuf(p);
@@ -267,6 +300,14 @@ meshtastic_MeshPacket *PositionModule::allocPositionPacket(uint32_t atPrecision)
 
 meshtastic_MeshPacket *PositionModule::allocReply()
 {
+#ifndef MESHTASTIC_EXCLUDE_ATAK
+    // A TAK tracker would answer with a TAK PLI, which the Meshtastic clients that send position requests drop.
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) {
+        LOG_DEBUG("Skip Position reply: TAK tracker");
+        ignoreRequest = true; // no reply and no NAK, as for the throttle below
+        return nullptr;
+    }
+#endif
     if (config.device.role != meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND && lastSentReply &&
         Throttle::isWithinTimespanMs(lastSentReply, 3 * 60 * 1000)) {
         LOG_DEBUG("Skip Position reply: sent one <3min ago");
@@ -302,7 +343,7 @@ void PositionModule::replyOnPositionChannel(const meshtastic_MeshPacket &req)
     service->sendToMesh(reply);
 }
 
-meshtastic_MeshPacket *PositionModule::allocAtakPli()
+meshtastic_MeshPacket *PositionModule::allocAtakPli(int32_t latitude_i, int32_t longitude_i)
 {
     LOG_INFO("Send TAK V2 PLI packet");
     meshtastic_MeshPacket *mp = allocDataPacket();
@@ -312,8 +353,8 @@ meshtastic_MeshPacket *PositionModule::allocAtakPli()
     meshtastic_TAKPacketV2 takPacket = meshtastic_TAKPacketV2_init_zero;
     takPacket.cot_type_id = meshtastic_CotType_CotType_a_f_G_U_C;
     AtakPluginModule::fillSender(takPacket);
-    takPacket.latitude_i = localPosition.latitude_i;
-    takPacket.longitude_i = localPosition.longitude_i;
+    takPacket.latitude_i = latitude_i;
+    takPacket.longitude_i = longitude_i;
     takPacket.altitude = localPosition.altitude_hae;
     takPacket.speed = groundSpeedKmhToCmPerSec(localPosition.ground_speed);
     // ground_track is stored as degrees * 1e5, course field expects degrees * 100
@@ -359,6 +400,7 @@ bool PositionModule::sendOurPosition()
     // If we changed channels, ask everyone else for their latest info
     uint8_t positionChannel;
     if (findPositionChannel(positionChannel)) {
+        sharingOffAnnounced = false; // callers that bypass the runOnce() gate (AdminModule) must re-arm the off notice too
         LOG_INFO("Send pos@%x:6 to mesh (wantReplies=%d)", localPosition.timestamp, requestReplies);
         if (!sendOurPosition(NODENUM_BROADCAST, requestReplies, positionChannel))
             return false;
@@ -370,7 +412,8 @@ bool PositionModule::sendOurPosition()
 }
 
 // Position broadcasts are opt-in per channel in 2.8, but our own position still plays to the
-// connected phone/UI at full precision, like telemetry does. This copy never touches the mesh.
+// connected phone/UI at full precision, like telemetry does. This copy never touches the mesh,
+// except that a privacy zone still applies: the point of a zone is that nothing leaves at full precision.
 // Returns true only when a packet was actually handed to the phone queue, so the caller can
 // hold off the cadence stamp (and retry soon) after a guard or allocation failure.
 bool PositionModule::sendOurPositionToPhone()
@@ -378,7 +421,8 @@ bool PositionModule::sendOurPositionToPhone()
     if (!config.position.fixed_position && !nodeDB->hasLocalPositionSinceBoot())
         return false; // Same stale-restored-position guard as sendOurPosition()
 
-    meshtastic_MeshPacket *p = allocPositionPacket(32);
+    const uint32_t phonePrecision = std::min<uint32_t>(32, getPositionPrivacyClamp());
+    meshtastic_MeshPacket *p = allocPositionPacket(phonePrecision);
     if (p == nullptr)
         return false;
 
@@ -402,6 +446,15 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
 
     // Set the class precision value for this particular packet.
     precision = getPositionPrecisionForChannel(channel);
+
+#ifndef MESHTASTIC_EXCLUDE_ATAK
+    // A PLI can't say its fix is coarse, so a TAK Tracker sends one only at full precision (never on a public key)
+    if (config.device.role == meshtastic_Config_DeviceConfig_Role_TAK_TRACKER && precision < 32) {
+        if (!sleepOnNextExecution) // keep an armed sleep's deadline: refusals can repeat faster than it
+            armTrackerSleep();     // nothing to send until the channel changes, so a power-saving tracker still sleeps
+        return false;
+    }
+#endif
 
     meshtastic_MeshPacket *p = allocPositionPacket(precision);
     if (p == nullptr) {
@@ -428,25 +481,38 @@ bool PositionModule::sendOurPosition(NodeNum dest, bool wantReplies, uint8_t cha
         return false;
     }
 
-    if (IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
-                  meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) &&
-        config.power.is_power_saving) {
-        meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
-        if (notification) {
-            notification->level = meshtastic_LogRecord_Level_INFO;
-            notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
-            notification->time = getValidTime(RTCQualityFromNet);
-            sprintf(notification->message, "Sending position and sleeping for %us interval in a moment",
-                    Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
-                        1000U);
-            service->sendClientNotification(notification);
-        }
-        sleepOnNextExecution = true;
-        LOG_DEBUG("Start next execution in 5s, then sleep");
-        setIntervalFromNow(FIVE_SECONDS_MS);
-    }
-
+    armTrackerSleep();
     return true;
+}
+
+void PositionModule::armTrackerSleep()
+{
+    if (!IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
+                   meshtastic_Config_DeviceConfig_Role_TAK_TRACKER) ||
+        !config.power.is_power_saving)
+        return;
+    sleepOnNextExecution = true;
+    sleepHeldOff = recentInputHoldsOffSleep();
+    if (sleepHeldOff)
+        LOG_DEBUG("Sleep held off while user input is recent");
+    else
+        announceSleep();
+    setIntervalFromNow(FIVE_SECONDS_MS);
+}
+
+void PositionModule::announceSleep()
+{
+    meshtastic_ClientNotification *notification = clientNotificationPool.allocZeroed();
+    if (notification) {
+        notification->level = meshtastic_LogRecord_Level_INFO;
+        notification->type = meshtastic_ClientNotification_NotificationType_POSITION_SENT_SLEEPING;
+        notification->time = getValidTime(RTCQualityFromNet);
+        sprintf(notification->message, "Sleeping for %us in a moment",
+                Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs, default_broadcast_interval_secs) /
+                    1000U);
+        service->sendClientNotification(notification);
+    }
+    LOG_DEBUG("Start next execution in 5s, then sleep");
 }
 
 #define RUNONCE_INTERVAL 5000;
@@ -520,15 +586,33 @@ uint32_t PositionModule::groundSpeedKmhToCmPerSec(uint32_t kmh)
 int32_t PositionModule::runOnce()
 {
     if (sleepOnNextExecution == true) {
-        sleepOnNextExecution = false;
-        uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
-        LOG_DEBUG("Sleep %ims, then wake to send position", nightyNightMs);
-        doDeepSleep(nightyNightMs, false, false);
+        if (recentInputHoldsOffSleep()) {
+            if (!sleepHeldOff)
+                LOG_DEBUG("Hold off sleep, user input is recent");
+            sleepHeldOff = true;
+        } else if (sleepHeldOff) {
+            // The phone was not told while sleep was held off: tell it now and sleep on the next run
+            sleepHeldOff = false;
+            announceSleep();
+            return FIVE_SECONDS_MS;
+        } else {
+            sleepOnNextExecution = false;
+            uint32_t nightyNightMs = Default::getConfiguredOrDefaultMs(config.position.position_broadcast_secs);
+            LOG_DEBUG("Sleep %ims, then wake to send position", nightyNightMs);
+            doDeepSleep(nightyNightMs, false, false);
+        }
     }
 
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
     if (node == nullptr)
         return RUNONCE_INTERVAL;
+
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+    // An exit dwell only ends on a later evaluation. Without GPS nothing else calls for one, so a fixed-position
+    // node that deletes its last zone would hold the tighter clamp until it rebooted.
+    if (geofenceModule && geofenceModule->privacyDwellPending())
+        geofenceModule->reevaluateOurPosition();
+#endif
 
     uint32_t now = Time::stampMillis();
 
@@ -547,6 +631,7 @@ int32_t PositionModule::runOnce()
     uint32_t intervalMs = Default::getConfiguredOrDefaultMsScaled(
         config.position.position_broadcast_secs, default_broadcast_interval_secs, numOnlineNodes, TrafficType::POSITION);
     uint32_t msSinceLastSend = now - lastGpsSend;
+    positionSharingEnabled(false); // keeps the off-notice latch current on ticks the channel-util check below cuts short
     // Only send packets if the channel util. is less than 25% utilized or we're a tracker with less than 40% utilized.
     if (!airTime->isTxAllowedChannelUtil(config.device.role != meshtastic_Config_DeviceConfig_Role_TRACKER &&
                                          config.device.role != meshtastic_Config_DeviceConfig_Role_TAK_TRACKER)) {
@@ -570,7 +655,8 @@ int32_t PositionModule::runOnce()
         effectiveBroadcastIntervalMs(intervalMs, stationary, (uint32_t)default_position_stationary_broadcast_secs * 1000UL);
 
     if (lastGpsSend == 0 || msSinceLastSend >= effectiveIntervalMs) {
-        if (nodeDB->hasValidPosition(node) && sendOurPosition()) {
+        // A policy skip leaves lastGpsSend alone: it does not advance the cadence, so a send already due goes on opt-in
+        if (nodeDB->hasValidPosition(node) && positionSharingEnabled(true) && sendOurPosition()) {
             lastGpsSend = now;
 
             meshtastic_PositionLite selfPos;
@@ -601,13 +687,21 @@ int32_t PositionModule::runOnce()
 
 void PositionModule::sendLostAndFoundText()
 {
+    // The position packet that precedes this text already honors a privacy zone, so the text has to as well -- otherwise
+    // the beacon spells out in plain language exactly what the zone just withheld.
+    const uint32_t privacyClamp = getPositionPrivacyClamp();
+    if (privacyClamp == 0)
+        return;
+    const uint32_t textPrecision = std::min<uint32_t>(32, privacyClamp);
+
     meshtastic_MeshPacket *p = allocDataPacket();
     if (!p)
         return;
     p->to = NODENUM_BROADCAST;
     char message[128];
-    int written = snprintf(message, sizeof(message), "🚨I'm lost! Lat / Lon: %f, %f\a", (lastGpsLatitude * 1e-7),
-                           (lastGpsLongitude * 1e-7));
+    int written = snprintf(message, sizeof(message), "🚨I'm lost! Lat / Lon: %f, %f\a",
+                           (truncateCoordinate(lastGpsLatitude, textPrecision) * 1e-7),
+                           (truncateCoordinate(lastGpsLongitude, textPrecision) * 1e-7));
     p->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
     p->want_ack = false;
     if (written < 0) {
@@ -674,8 +768,25 @@ struct SmartPosition PositionModule::getDistanceTraveledSinceLastSend(meshtastic
                          .hasTraveledOverThreshold = distanceTraveled >= distanceTravelThreshold};
 }
 
+bool PositionModule::positionSharingEnabled(bool announceOff)
+{
+    uint8_t channel;
+    if (findPositionChannel(channel)) {
+        sharingOffAnnounced = false;
+        return true;
+    }
+    if (announceOff && !sharingOffAnnounced) {
+        LOG_INFO("Position broadcasts off: no channel shares position");
+        sharingOffAnnounced = true;
+    }
+    return false;
+}
+
 void PositionModule::trySmartBroadcast(const meshtastic_PositionLite &selfPos, uint32_t nowMs)
 {
+    if (!positionSharingEnabled(false))
+        return; // quiet: runOnce() announces the policy skip
+
     auto smartPosition = getDistanceTraveledSinceLastSend(selfPos);
     if (!smartPosition.hasTraveledOverThreshold)
         return;
@@ -704,6 +815,11 @@ void PositionModule::handleNewPosition()
 {
     const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
     const meshtastic_NodeInfoLite *node2 = service->refreshLocalMeshNode(); // should guarantee there is now a position
+#if !MESHTASTIC_EXCLUDE_WAYPOINT
+    // Our own GPS moving is the main way we cross a privacy zone, so re-resolve the clamp before anything sends.
+    if (geofenceModule)
+        geofenceModule->reevaluateOurPosition();
+#endif
     // We limit our GPS broadcasts to a max rate
     if (nodeDB->hasValidPosition(node2)) {
         meshtastic_PositionLite selfPos;

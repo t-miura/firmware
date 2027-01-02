@@ -1,6 +1,7 @@
 #include "MQTT.h"
 #include "MeshService.h"
 #include "NodeDB.h"
+#include "PositionPrecision.h"
 #include "PowerFSM.h"
 #include "ServiceEnvelope.h"
 #include "UptimeClock.h"
@@ -12,6 +13,7 @@
 #include "mesh/generated/meshtastic/mqtt.pb.h"
 #include "mesh/generated/meshtastic/telemetry.pb.h"
 #include "modules/RoutingModule.h"
+#include <algorithm>
 #if defined(ARCH_ESP32)
 #include "../mesh/generated/meshtastic/paxcount.pb.h"
 #endif
@@ -172,6 +174,13 @@ inline void onReceiveProto(char *topic, byte *payload, size_t length)
         }
         if (p->decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
             LOG_INFO("Ignore decoded admin packet");
+            return;
+        }
+        // The PKI topic names no channel, so a decoded envelope on it would be stamped onto the primary
+        // channel below without that channel's downlink_enabled ever being checked. It only carries
+        // plaintext direct messages, so accept nothing that is not addressed to us.
+        if (strcmp(e.channel_id, "PKI") == 0 && !isToUs(p.get())) {
+            LOG_INFO("Ignore decoded PKI-topic msg not to us");
             return;
         }
         p->channel = ch.index;
@@ -789,6 +798,14 @@ void MQTT::onSend(const meshtastic_MeshPacket &mp_encrypted, const meshtastic_Me
     if (moduleConfig.mqtt.encryption_enabled) {
         p = &mp_encrypted;
         LOG_DEBUG("encrypted message");
+    } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+               mp_decoded.decoded.portnum == meshtastic_PortNum_ADMIN_APP) {
+        // Admin payloads carry channel keys and session passkeys: publish them only as sent over the air.
+        if (mp_encrypted.which_payload_variant != meshtastic_MeshPacket_encrypted_tag) {
+            LOG_DEBUG("MQTT onSend - drop decoded admin message");
+            return;
+        }
+        p = &mp_encrypted;
     } else if (mp_decoded.which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
         p = &mp_decoded;
         // A signed payload is published as sent: a coerced copy would no longer verify at downlink gateways.
@@ -855,6 +872,16 @@ void MQTT::perhapsReportToMap()
         map_position_precision = default_map_position_precision;
     }
 
+    // A privacy zone covers every way a position leaves this node, the map report included. Clamp 0 means the user
+    // asked to share nothing from here, so skip the report rather than publish a coarse pin. Kept in a local: the
+    // member is the configured setting and must survive leaving the zone.
+    const uint32_t privacyClamp = getPositionPrivacyClamp();
+    if (privacyClamp == 0) {
+        LOG_DEBUG("Skip MQTT map report: inside a privacy zone that withholds our position");
+        return;
+    }
+    const uint32_t reportPrecision = std::min(map_position_precision, privacyClamp);
+
     if (Throttle::isWithinTimespanMs(last_report_to_map, map_publish_interval_msecs) && last_report_to_map != 0)
         return;
 
@@ -890,13 +917,13 @@ void MQTT::perhapsReportToMap()
     mapReport.has_opted_report_location = true;
 
     // Set position with precision (same as in PositionModule)
-    mapReport.latitude_i = localPosition.latitude_i & (UINT32_MAX << (32 - map_position_precision));
-    mapReport.longitude_i = localPosition.longitude_i & (UINT32_MAX << (32 - map_position_precision));
-    mapReport.latitude_i += (1 << (31 - map_position_precision));
-    mapReport.longitude_i += (1 << (31 - map_position_precision));
+    mapReport.latitude_i = localPosition.latitude_i & (UINT32_MAX << (32 - reportPrecision));
+    mapReport.longitude_i = localPosition.longitude_i & (UINT32_MAX << (32 - reportPrecision));
+    mapReport.latitude_i += (1 << (31 - reportPrecision));
+    mapReport.longitude_i += (1 << (31 - reportPrecision));
 
     mapReport.altitude = localPosition.altitude;
-    mapReport.position_precision = map_position_precision;
+    mapReport.position_precision = reportPrecision;
 
     mapReport.num_online_local_nodes = nodeDB->getNumOnlineMeshNodes(true);
 

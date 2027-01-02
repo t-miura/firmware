@@ -1140,7 +1140,7 @@ ProcessMessage TrafficManagementModule::handleReceived(const meshtastic_MeshPack
                 // Re-enters this module: updateUser's write-through hook calls back into
                 // onNodeIdentityCommitted, which takes cacheLock - safe here because this
                 // call site never holds cacheLock.
-                nodeDB->updateUser(getFrom(&mp), requester, mp.channel, mp.xeddsa_signed);
+                nodeDB->updateUser(getFrom(&mp), requester, mp.channel, mp.xeddsa_signed, mp.pki_encrypted);
             }
             logAction("respond", &mp, "nodeinfo-cache");
             incrementStat(&stats.nodeinfo_cache_hits);
@@ -1319,7 +1319,8 @@ bool TrafficManagementModule::shouldDropPosition(const meshtastic_MeshPacket *p,
     // Precision is driven by the channel's own position_precision ceiling - the same
     // grid the channel uses for broadcast. Falls back to the firmware default (19-bit,
     // ~90m cells) when the channel has no precision configured (chanPrec == 0).
-    const uint32_t chanPrec = getPositionPrecisionForChannel(p->channel);
+    // Durable value: this grids OTHER nodes' positions, so our own privacy zone must not coarsen it.
+    const uint32_t chanPrec = getStoredPositionPrecisionForChannel(p->channel);
     uint8_t precision = sanitizePositionPrecision(
         chanPrec > 0 ? static_cast<uint8_t>(chanPrec) : static_cast<uint8_t>(default_traffic_mgmt_position_precision_bits));
 

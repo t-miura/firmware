@@ -196,7 +196,11 @@ static void lsIdle()
 #if HAS_BUTTON || defined(BUTTON_PIN)
                 uint32_t espBtnPin = getResolvedButtonPin();
                 if (espBtnPin != 0xFF)
+#ifdef BUTTON_WAKE_ACTIVE_HIGH
+                    pressed = pressed || digitalRead(espBtnPin) == HIGH; // idle-low button: LOW is not a press
+#else
                     pressed = pressed || !digitalRead(espBtnPin);
+#endif
 #endif
 #if defined(INPUTDRIVER_ENCODER_BTN)
 #if defined(INPUTDRIVER_ENCODER_BTN_ACTIVE_LOW) && !INPUTDRIVER_ENCODER_BTN_ACTIVE_LOW
