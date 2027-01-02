@@ -673,6 +673,7 @@ esp_sleep_wakeup_cause_t doLightSleep(uint64_t sleepMsec) // FIXME, use a more r
 #ifdef ROTARY_PRESS
     gpio_wakeup_disable((gpio_num_t)ROTARY_PRESS);
     gpio_intr_disable((gpio_num_t)ROTARY_PRESS);
+    gpio_set_intr_type((gpio_num_t)ROTARY_PRESS, GPIO_INTR_DISABLE);
 #endif
 #ifdef KB_INT
     gpio_wakeup_disable((gpio_num_t)KB_INT);
@@ -707,6 +708,7 @@ esp_sleep_wakeup_cause_t doLightSleep(uint64_t sleepMsec) // FIXME, use a more r
 #ifdef INPUTDRIVER_WAKE_BTN_PIN
     gpio_wakeup_disable((gpio_num_t)INPUTDRIVER_WAKE_BTN_PIN);
     gpio_intr_disable((gpio_num_t)INPUTDRIVER_WAKE_BTN_PIN);
+    gpio_set_intr_type((gpio_num_t)INPUTDRIVER_WAKE_BTN_PIN, GPIO_INTR_DISABLE);
 #undef INPUTDRIVER_WAKE_BTN_PIN
 #endif
 #if defined(WAKE_ON_TOUCH)
