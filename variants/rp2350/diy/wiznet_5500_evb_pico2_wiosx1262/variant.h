@@ -9,15 +9,9 @@
 // Onboard LED (GP25 on Pico 2)
 #define LED_POWER PIN_LED
 
-// Power monitoring
+// External power
 // GP24: VBUS sense - HIGH when USB is present (digital read)
-// GP29: ADC3 measures VSYS/3 (200 kΩ / 100 kΩ divider, same as standard Pico 2)
 #define EXT_PWR_DETECT 24
-#define BATTERY_PIN 29
-#define ADC_MULTIPLIER 3.0
-#define BATTERY_SENSE_RESOLUTION_BITS 12
-// No real battery - suppress false "battery at 100%" while USB powers VSYS
-#define NO_BATTERY_LEVEL_ON_CHARGE
 
 // Optional user button - connect a button between GP6 and GND
 #define BUTTON_PIN 6
