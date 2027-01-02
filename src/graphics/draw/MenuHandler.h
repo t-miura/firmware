@@ -36,6 +36,9 @@ class menuHandler
         BuzzerModeMenuPicker,
         NotificationsMenu,
         VibrationMenu,
+#ifdef AUDIO_SET_VOLUME
+        VolumeMenu,
+#endif
         MuiPicker,
         BrightnessPicker,
         RebootMenu,
@@ -122,6 +125,9 @@ class menuHandler
     static void BuzzerModeMenu();
     static void notificationsMenu();
     static void vibrationMenu();
+#ifdef AUDIO_SET_VOLUME
+    static void volumeMenu();
+#endif
     static void switchToMUIMenu();
     static void nodeListMenu();
     static void radarBearingsMenu();
