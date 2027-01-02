@@ -13,7 +13,7 @@ constexpr uint8_t EXP_PIN_BUTTON_LEFT = 2;
 constexpr uint8_t EXP_PIN_BUTTON_RIGHT = 3;
 constexpr uint8_t EXP_PIN_BUTTON_CONFIRM = 4;
 constexpr uint8_t EXP_PIN_BUTTON_RETURN = 5;
-constexpr uint8_t EXP_PIN_BUTTON_PWR = 6;
+constexpr uint8_t EXP_PIN_CHARGER_STAT = 6;
 constexpr uint8_t EXP_PIN_SD_DETECT = 7;
 constexpr uint8_t EXP_PIN_GNSS_RTC_INT = 8;
 constexpr uint8_t EXP_PIN_GNSS_SLEEP_INT = 9;
@@ -25,6 +25,7 @@ constexpr uint8_t EXP_PIN_GNSS_VRTC_EN = 15;
 constexpr uint8_t EXP_PIN_GNSS_PWR_EN = 16;
 constexpr uint8_t EXP_PIN_BAT_ADC_EN = 17;
 constexpr uint8_t EXP_PIN_PA_PWR_EN = 18;
+constexpr uint8_t EXP_PIN_USB_IN = 19;
 constexpr uint8_t EXP_PIN_PWR_HOLD = 20;
 constexpr uint8_t EXP_PIN_LCD_RST = 21;
 constexpr uint8_t EXP_PIN_LORA_RESET = 22;
@@ -32,6 +33,15 @@ constexpr uint8_t EXP_PIN_GNSS_RST = 23;
 } // namespace meshpager_x2
 bool readKeypadState(uint8_t &pressedKeys);
 void x2AudioAmpSet(bool on);
+int x2GetVolume();
+bool x2SetVolume(int volume); // 0-100 (about 0.75 dB/step), applied immediately and persisted to /prefs
+constexpr int X2_VOLUME_DEFAULT = 87;
+// ES8311 DAC_VOLUME for a 0-100 volume: 0.5 dB/step, 191 = 0 dB. 100 is +12 dB, full scale for the RTTTL square wave.
+constexpr uint8_t x2VolumeToDacReg(int volume)
+{
+    return volume <= 0 ? 0 : 215 - (3 * (100 - volume)) / 2;
+}
+static_assert(x2VolumeToDacReg(X2_VOLUME_DEFAULT) == 196, "the colour UI scales its tones to this level");
 uint32_t x2TakeCodecLeadInMs();
 
 void x2SetPlaybackPower(bool on);
@@ -49,6 +59,8 @@ int32_t x2ServiceFeedback(AudioOutputI2S &out);
 #ifdef X2_POWER_KEY_UI
 bool x2ChargeModeRequested();
 void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint8_t, bool));
+bool x2IsUsbIn();
+bool x2IsCharging();
 #endif
 #endif
 
@@ -87,7 +99,13 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define BATTERY_PIN 1              // GPIO 1, ADC for VBAT with 2:1 divider
 #define ADC_CHANNEL ADC_CHANNEL_0  // ADC1_GPIO1_CHANNEL
 #define ADC_MULTIPLIER 2.0 * 1.045 // 2.0 divider + 4.5% correction
+#ifdef X2_POWER_KEY_UI
+// USB_IN and the charger's STAT output sit on the IO expander.
+#define EXT_PWR_DETECT_FN x2IsUsbIn
+#define EXT_CHRG_DETECT_FN x2IsCharging
+#else
 #define USB_HOST_PWR_DETECT
+#endif
 
 // The last point sets the low-battery threshold.
 #define OCV_ARRAY 4308, 4141, 4026, 3916, 3821, 3751, 3703, 3672, 3629, 3548, 3300
@@ -192,9 +210,15 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 #define HAS_ES7243E
 #define ES7243E_I2C_ADDR 0x14 // A BMM350 strapped to 0x14 would answer here too, see es7243ePowerDown()
 
-// NS4150B amp rail on the expander: powered per playback with a short off-grace; the codec idles down when unused.
+// The codec volume carries the loudness range (see codecWriteVolume), so the software gain stays at unity.
+#define AUDIO_OUTPUT_GAIN 1.0f
+
+// NS4150B amp rail on the expander: powered per playback once the I2S clocks run, with a short off-grace; the codec idles down
+// when unused.
 #define AUDIO_AMP_ENABLE(on) x2AudioAmpSet(on)
 #define AUDIO_TAKE_LEAD_IN_MS() x2TakeCodecLeadInMs()
+#define AUDIO_GET_VOLUME() x2GetVolume()
+#define AUDIO_SET_VOLUME(volume) x2SetVolume(volume)
 
 // Sensors
 #define HAS_BMM350  // Magnetometer on I2C
@@ -203,6 +227,9 @@ void x2RunChargeMode(bool (*readPort)(uint8_t, uint8_t &), bool (*drivePin)(uint
 
 // The BMM350 positive Y axis points toward the bottom edge of the display.
 #define BMM350_HEADING_INVERT_Y
+// Tilt compensation as (top, left, up): mag reads (left, bottom, up), the LSM6DSO (right, bottom, into the back).
+#define BMM350_FUSION_MAG(x, y, z) -(y), (x), (z)
+#define BMM350_FUSION_ACCEL(x, y, z) -(y), -(x), -(z)
 
 // RTC
 #define YSN8900E_RTC 0x32
